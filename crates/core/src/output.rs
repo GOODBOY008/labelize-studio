@@ -19,6 +19,16 @@ pub struct RenderedPage {
 
 /// Commit rendered label documents or system raster pages through one output sink.
 pub fn render_job(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> {
+    if matches!(job.input, PrintJobInput::RasterPages { .. }) {
+        return render_job_inner(paths, job);
+    }
+    let engine = crate::engine::Client::pinned(paths, job.engine.as_ref())?;
+    let mut job = job.clone();
+    job.engine = Some(engine.identity.clone());
+    engine.scope(|| render_job_inner(paths, &job))
+}
+
+fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> {
     job.settings.validate_for(match &job.input {
         PrintJobInput::LabelFile { language, .. } => Some(*language),
         _ => None,
@@ -121,7 +131,8 @@ pub fn render_job(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> {
                 }
             }
         }
-        let receipt = sink.finish(&job.id)?;
+        let mut receipt = sink.finish(&job.id)?;
+        receipt.engine = job.engine.clone();
         atomic_write(
             &temp_dir.join(".labelize-job.json"),
             &serde_json::to_vec_pretty(&receipt)?,
@@ -272,6 +283,7 @@ impl PageSink {
             self.files.push(self.final_dir.join(name));
         }
         Ok(OutputReceipt {
+            engine: None,
             job_id: id.into(),
             page_count: self.count,
             files: self.files,

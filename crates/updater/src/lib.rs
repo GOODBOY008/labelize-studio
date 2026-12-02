@@ -1,4 +1,5 @@
 //! Update discovery and verified full installers. No window or GPU dependency.
+pub mod engine;
 pub mod handoff;
 pub mod platform;
 use anyhow::{ensure, Context, Result};
@@ -122,7 +123,7 @@ fn asset_url(url: &str, tag: &str) -> Result<()> {
     Ok(())
 }
 pub fn select_release(release: Release, current: &str, target: Target) -> Result<Option<Offer>> {
-    if release.draft || release.prerelease {
+    if release.draft || release.prerelease || release.tag_name.starts_with("engine-") {
         return Ok(None);
     }
     let version = Version::parse(

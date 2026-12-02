@@ -35,6 +35,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Serve,
+    /// Show or change the independently installed Labelize engine.
+    Engine {
+        #[arg(long, conflicts_with_all = ["rollback", "bundled"])]
+        activate: Option<String>,
+        #[arg(long, conflicts_with = "bundled")]
+        rollback: bool,
+        #[arg(long)]
+        bundled: bool,
+    },
     #[command(hide = true)]
     PrepareUpdate {
         token: String,
@@ -141,6 +150,27 @@ fn run() -> Result<()> {
     };
     let (request, wait) = match cli.command {
         Action::Serve => return serve(paths),
+        Action::Engine {
+            activate,
+            rollback,
+            bundled,
+        } => {
+            let request = if bundled {
+                Request::RestoreBundledEngine
+            } else if rollback {
+                Request::RollbackEngine
+            } else if let Some(package_id) = activate {
+                Request::ActivateEngine {
+                    package_id,
+                    expected_generation: None,
+                }
+            } else {
+                Request::EngineStatus
+            };
+            let status: engine::Status = ipc::request(&paths, request)?.decode()?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            return Ok(());
+        }
         Action::ExportTemplate {
             input,
             language,
@@ -152,12 +182,13 @@ fn run() -> Result<()> {
             if output.exists() && fs::canonicalize(&output)? == fs::canonicalize(&input)? {
                 bail!("Choose a different path from the editable design");
             }
-            return atomic_write(&output, &design.to_print_template(language, dpmm)?);
+            return engine::Client::new(&paths)?
+                .scope(|| atomic_write(&output, &design.to_print_template(language, dpmm)?));
         }
         Action::Preview { request, output } => {
             let request: document::PreviewRequest =
                 serde_json::from_slice(&document::read_input(&request)?)?;
-            document::preview(&request, &output)?;
+            engine::Client::new(&paths)?.scope(|| document::preview(&request, &output))?;
             return Ok(());
         }
         Action::Worker { id } => return worker(&paths, &id),
@@ -179,7 +210,9 @@ fn run() -> Result<()> {
             title,
         } => {
             let path = fs::canonicalize(path)?;
-            let kind = document::DocumentKind::detect(&path, &document::read_input(&path)?)?;
+            let bytes = document::read_input(&path)?;
+            let kind = engine::Client::new(&paths)?
+                .scope(|| document::DocumentKind::detect(&path, &bytes))?;
             if kind == document::DocumentKind::Zpl && format.is_none() {
                 (Request::SubmitZpl { path, title }, wait)
             } else {
@@ -190,6 +223,7 @@ fn run() -> Result<()> {
                 }
                 (
                     Request::SubmitDocument {
+                        engine: None,
                         path,
                         title,
                         language: kind,
@@ -275,6 +309,8 @@ fn wait_for_job(paths: &AppPaths, id: &str) -> Result<JobRecord> {
 
 struct Service {
     paths: AppPaths,
+    bundled_engine: Option<engine::protocol::Identity>,
+    engine_status: Mutex<Option<engine::Status>>,
     raw_listening: AtomicBool,
     platform: Mutex<PlatformStatus>,
     adapter: Mutex<Option<Child>>,
@@ -310,8 +346,17 @@ fn serve(paths: AppPaths) -> Result<()> {
         settings.ipp_port = available_port(settings.ipp_port, settings.raw_port)?;
     }
     store.save_settings(&settings)?;
+    // Complete the one executable probe before accepting IPC or installer handoff.
+    // Steady-state status reporting never starts child processes.
+    let bundled_engine = engine::bundled_binary()
+        .and_then(|p| engine::inspect(&p))
+        .ok();
+    let mut engine_cache = engine::StatusCache::default();
+    let engine_status = engine_cache.status(&paths, bundled_engine.as_ref()).ok();
     let listener = ipc::listener(&paths)?;
     let service = Arc::new(Service {
+        bundled_engine,
+        engine_status: Mutex::new(engine_status),
         platform: Mutex::new(platform::diagnostics(&paths)),
         paths: paths.clone(),
         raw_listening: AtomicBool::new(raw_listener.is_ok()),
@@ -319,6 +364,22 @@ fn serve(paths: AppPaths) -> Result<()> {
         configuration: Mutex::new(()),
         admission: Mutex::new(maintenance::Admission::default()),
         raw_listener: Mutex::new(None),
+    });
+    let engine_service = service.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(1));
+        let status = engine_cache
+            .status(
+                &engine_service.paths,
+                engine_service.bundled_engine.as_ref(),
+            )
+            .ok();
+        if status
+            .as_ref()
+            .is_none_or(|s| s.is_current(&engine_service.paths))
+        {
+            *engine_service.engine_status.lock().unwrap() = status;
+        }
     });
     if let Err(error) = start_adapter(&service, &settings) {
         service
@@ -418,6 +479,7 @@ fn snapshot(service: &Service) -> Result<Snapshot> {
         .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()));
     Ok(Snapshot {
         version: env!("CARGO_PKG_VERSION").into(),
+        engine: service.engine_status.lock().unwrap().clone(),
         settings: store.settings()?,
         jobs: store.jobs(100)?,
         raw_listening: service.raw_listening.load(Ordering::SeqCst),
@@ -463,6 +525,30 @@ fn handle_connection(
 }
 
 fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Value> {
+    // Engine activation must never hold print admission while render leases drain.
+    let engine_status = match &request {
+        Request::EngineStatus => Some(engine::status_from_metadata(
+            &service.paths,
+            service.bundled_engine.as_ref(),
+        )?),
+        Request::ActivateEngine {
+            package_id,
+            expected_generation,
+        } => Some(engine::activate_if_current(
+            &service.paths,
+            Some(package_id),
+            *expected_generation,
+        )?),
+        Request::RollbackEngine => Some(engine::rollback(&service.paths)?),
+        Request::RestoreBundledEngine => Some(engine::activate(&service.paths, None)?),
+        _ => None,
+    };
+    if let Some(status) = engine_status {
+        if status.is_current(&service.paths) {
+            *service.engine_status.lock().unwrap() = Some(status.clone());
+        }
+        return Ok(serde_json::to_value(status)?);
+    }
     // Serialize admission with update preparation, including imports before DB insertion.
     let mut admission = service.admission.lock().unwrap();
     if !matches!(
@@ -480,6 +566,12 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
     }
     let store = Store::open(service.paths.clone())?;
     Ok(match request {
+        Request::EngineStatus
+        | Request::ActivateEngine { .. }
+        | Request::RollbackEngine
+        | Request::RestoreBundledEngine => {
+            unreachable!()
+        }
         Request::Status => serde_json::to_value(snapshot(service)?)?,
         Request::RefreshPlatform => {
             *service.platform.lock().unwrap() = platform::diagnostics(&service.paths);
@@ -511,7 +603,10 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
             title,
             language,
             settings,
-        } => serde_json::to_value(store.import_document(&path, &title, language, settings)?)?,
+            engine,
+        } => serde_json::to_value(
+            store.import_document_with_engine(&path, &title, language, settings, engine)?,
+        )?,
         Request::SubmitRaster { manifest } => {
             serde_json::to_value(store.import_raster(&manifest)?)?
         }
@@ -832,8 +927,15 @@ fn worker(paths: &AppPaths, id: &str) -> Result<()> {
         .open(paths.job_dir(id)?.join("render.lock"))?;
     lock.lock_exclusive()?;
     let store = Store::open(paths.clone())?;
-    let job = store.job(id)?;
-    let receipt = output::render_job(paths, &job)?;
+    let mut job = store.job(id)?;
+    let receipt = if matches!(job.input, PrintJobInput::RasterPages { .. }) {
+        output::render_job(paths, &job)?
+    } else {
+        let engine = engine::Client::pinned(paths, job.engine.as_ref())?;
+        job.engine = Some(engine.identity.clone());
+        store.put(&job)?;
+        engine.scope(|| output::render_job(paths, &job))?
+    };
     atomic_write(
         &paths.job_dir(id)?.join("receipt.json"),
         &serde_json::to_vec(&receipt)?,

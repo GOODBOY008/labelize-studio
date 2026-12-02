@@ -1,9 +1,10 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use labelize_printer_core::{
     document::{
         DocumentKind, PreviewPage, PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB,
         TEMPLATE_REPORT,
     },
+    engine::protocol::Identity,
     ipc,
     paths::{atomic_write, private_dir},
     platform, AppPaths, JobRecord, JobState, Request, Settings, WORKER_TIMEOUT_SECONDS,
@@ -11,7 +12,6 @@ use labelize_printer_core::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -24,6 +24,7 @@ pub struct Preview {
     pub directory: Arc<tempfile::TempDir>,
     pub pages: Vec<PreviewPage>,
     pub template: Option<TemplateReport>,
+    pub engine: Identity,
 }
 
 pub fn preview(
@@ -37,8 +38,9 @@ pub fn preview(
     anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Preview cancelled");
     let cache = paths.root.join("previews");
     private_dir(&cache)?;
+    let engine = labelize_printer_core::engine::Client::new(paths)?;
     let directory = tempfile::Builder::new()
-        .prefix("document-")
+        .prefix(&format!("{}-", engine.identity.package_id()))
         .tempdir_in(cache)?;
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
@@ -53,18 +55,28 @@ pub fn preview(
             template,
         })?,
     )?;
-    let log = directory.path().join("renderer.log");
-    let mut command = Command::new(platform::sibling_binary("labelize-printer-daemon")?);
-    command
-        .arg("--data-dir")
-        .arg(&paths.root)
-        .arg("preview")
-        .arg("--request")
-        .arg(&request_path)
-        .arg("--output")
-        .arg(directory.path());
-    run_renderer(command, &log, Some(&cancelled))?;
-    let pages = serde_json::from_slice(&fs::read(directory.path().join("pages.json"))?)?;
+    let value = engine.call(
+        labelize_printer_core::engine::protocol::Operation::Preview {
+            request: request_path,
+            directory: directory.path().into(),
+        },
+        Some(&cancelled),
+    )?;
+    let pages: Vec<PreviewPage> = serde_json::from_value(value)?;
+    anyhow::ensure!(
+        pages.len() <= labelize_printer_core::MAX_PAGES,
+        "Invalid engine page count"
+    );
+    for page in &pages {
+        labelize_printer_core::validate_pixels(page.width, page.height)?;
+        labelize_printer_core::validate_media(page.width_mm, page.height_mm)?;
+        anyhow::ensure!(
+            page.file.components().count() == 1
+                && page.file.file_name().is_some()
+                && !page.file.is_absolute(),
+            "Invalid engine preview path"
+        );
+    }
     let template = if has_template {
         Some(serde_json::from_slice(&fs::read(
             directory.path().join(TEMPLATE_REPORT),
@@ -76,6 +88,7 @@ pub fn preview(
         directory: Arc::new(directory),
         pages,
         template,
+        engine: engine.identity.clone(),
     })
 }
 
@@ -85,72 +98,37 @@ pub fn export_template(
     language: labelize_printer_core::design::TemplateLanguage,
     dpmm: i32,
 ) -> Result<Vec<u8>> {
-    let directory = tempfile::Builder::new()
-        .prefix("template-")
-        .tempdir_in(&paths.root)?;
-    let input = directory.path().join("design.json");
-    let output = directory.path().join("export.tpl");
-    atomic_write(&input, &bytes)?;
-    let mut command = Command::new(platform::sibling_binary("labelize-printer-daemon")?);
-    command
-        .arg("--data-dir")
-        .arg(&paths.root)
-        .arg("export-template")
-        .arg(input)
-        .arg("--language")
-        .arg(language.extension())
-        .arg("--dpmm")
-        .arg(dpmm.to_string())
-        .arg("--output")
-        .arg(&output);
-    run_renderer(command, &directory.path().join("renderer.log"), None)?;
-    labelize_printer_core::document::read_input(&output)
-}
-
-fn run_renderer(mut command: Command, log: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(log)?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let child = command
-        .spawn()
-        .context("Cannot start the renderer. Install matching desktop and daemon versions.")?;
-    let mut guard = ChildGuard(child);
-    let child = &mut guard.0;
-    let start = Instant::now();
-    loop {
-        anyhow::ensure!(
-            !cancel.is_some_and(|c| c.load(Ordering::Acquire)),
-            "Preview cancelled"
-        );
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                bail!(
-                    "{}",
-                    fs::read_to_string(log)
-                        .unwrap_or_else(|_| format!("Renderer exited: {status}"))
-                );
-            }
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(WORKER_TIMEOUT_SECONDS) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Renderer timed out");
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
-    Ok(())
+    labelize_printer_core::engine::Client::new(paths)?.export_template(&bytes, language, dpmm)
 }
 
 pub enum ExportInput {
-    Source(Vec<u8>),
-    Filled(Arc<tempfile::TempDir>),
+    Source {
+        bytes: Vec<u8>,
+        preview_engine: Option<Identity>,
+    },
+    Filled(Arc<tempfile::TempDir>, Identity),
+}
+
+impl ExportInput {
+    fn stage(self, input: &Path, active_engine: &Identity) -> Result<Identity> {
+        match self {
+            Self::Source {
+                bytes,
+                preview_engine,
+            } => {
+                atomic_write(input, &bytes)?;
+                Ok(preview_engine.unwrap_or_else(|| active_engine.clone()))
+            }
+            Self::Filled(preview, expected) => {
+                anyhow::ensure!(
+                    active_engine == &expected,
+                    "Labelize engine changed; refresh the parameter preview before exporting"
+                );
+                fs::copy(preview.path().join(FILLED_JOB), input)?;
+                Ok(expected)
+            }
+        }
+    }
 }
 
 pub fn submit(
@@ -161,19 +139,16 @@ pub fn submit(
     title: String,
 ) -> Result<JobRecord> {
     platform::ensure_daemon(paths)?;
+    let engine = labelize_printer_core::engine::Client::new(paths)?;
     let directory = tempfile::Builder::new()
         .prefix("document-")
         .tempdir_in(paths.root.join("incoming"))?;
     let input = directory.path().join("input");
-    match source {
-        ExportInput::Source(bytes) => atomic_write(&input, &bytes)?,
-        ExportInput::Filled(preview) => {
-            fs::copy(preview.path().join(FILLED_JOB), &input)?;
-        }
-    }
+    let selected = source.stage(&input, &engine.identity)?;
     let job: JobRecord = ipc::request(
         paths,
         Request::SubmitDocument {
+            engine: Some(selected),
             path: input,
             title,
             language: kind,
@@ -203,11 +178,40 @@ pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {
     }
 }
 
-// Always reap a cancelled or failed renderer before the queue starts another.
-struct ChildGuard(std::process::Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use labelize_printer_core::engine::protocol::{target, CAPABILITIES, PROTOCOL};
+
+    #[test]
+    fn source_submission_keeps_the_preview_engine_across_an_activation() {
+        let preview_engine = Identity {
+            protocol: PROTOCOL,
+            labelize_version: "1.13.0".into(),
+            revision: 1,
+            target: target().into(),
+            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            design_versions: (1..=4).collect(),
+        };
+        let current = Identity {
+            revision: 2,
+            ..preview_engine.clone()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input");
+        let bytes = b"^XA^FO20,20^FDpreviewed^FS^XZ";
+
+        for (preview, expected) in [
+            (Some(preview_engine.clone()), &preview_engine),
+            (None, &current),
+        ] {
+            let source = ExportInput::Source {
+                bytes: bytes.to_vec(),
+                preview_engine: preview,
+            };
+            let selected = source.stage(&input, &current).unwrap();
+            assert_eq!(&selected, expected);
+            assert_eq!(fs::read(&input).unwrap(), bytes);
+        }
     }
 }

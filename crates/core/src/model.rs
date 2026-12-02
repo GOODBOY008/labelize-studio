@@ -201,6 +201,8 @@ pub struct JobRecord {
     pub output_files: Vec<PathBuf>,
     pub error: Option<String>,
     pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engine::protocol::Identity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +210,8 @@ pub struct OutputReceipt {
     pub job_id: String,
     pub page_count: usize,
     pub files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engine::protocol::Identity>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -222,6 +226,8 @@ pub struct PlatformStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
     pub version: String,
+    #[serde(default)]
+    pub engine: Option<crate::engine::Status>,
     pub settings: Settings,
     pub jobs: Vec<JobRecord>,
     pub raw_listening: bool,
@@ -231,6 +237,14 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
+    EngineStatus,
+    ActivateEngine {
+        package_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    RollbackEngine,
+    RestoreBundledEngine,
     Status,
     RefreshPlatform,
     SaveSettings {
@@ -245,6 +259,8 @@ pub enum Request {
         title: String,
         language: crate::document::DocumentKind,
         settings: Settings,
+        #[serde(default)]
+        engine: Option<crate::engine::protocol::Identity>,
     },
     SubmitRaster {
         manifest: PathBuf,

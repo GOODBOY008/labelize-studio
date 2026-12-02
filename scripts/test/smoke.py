@@ -4,11 +4,12 @@ import argparse, errno, http.client, json, os, pathlib, signal, socket, struct, 
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--profile', default='debug')
+parser.add_argument('--target-dir', type=pathlib.Path, default=pathlib.Path('target'))
 parser.add_argument('--skip-ipp', action='store_true')
 parser.add_argument('--disk-full-dir', type=pathlib.Path, help='Dedicated small tmpfs for real ENOSPC testing')
 args = parser.parse_args()
 root = pathlib.Path(__file__).resolve().parents[2]
-binary = root / 'target' / args.profile / ('labelize-printer-daemon.exe' if os.name == 'nt' else 'labelize-printer-daemon')
+binary = root / args.target_dir / args.profile / ('labelize-printer-daemon.exe' if os.name == 'nt' else 'labelize-printer-daemon')
 
 def eventually(fn, timeout=30):
     deadline = time.monotonic() + timeout
@@ -119,8 +120,7 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
         raw = socket.create_connection(('127.0.0.1', settings['raw_port']))
         for chunk in [b'^XA^PW400^LL240', b'^FO0,0^FDfirst^FS^PQ2', b'^XZ']:
             raw.sendall(chunk); time.sleep(.05)
-        time.sleep(.25)
-        receiving = [j for j in cli('status')['jobs'] if j['source'] == 'raw-tcp']
+        receiving = eventually(lambda: [j for j in cli('status')['jobs'] if j['source'] == 'raw-tcp'])
         assert len(receiving) == 1 and receiving[0]['state'] == 'receiving'
         raw.sendall(b'^XA^PW800^LL1200^FO0,0^FDsecond^FS^PQ1^XZ'); raw.close()
         raw_id = receiving[0]['id']

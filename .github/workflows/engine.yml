@@ -1,0 +1,206 @@
+name: Labelize engine packages
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/engine.yml'
+      - 'Cargo.*'
+      - 'crates/core/**'
+      - 'crates/engine/**'
+      - 'crates/updater/**'
+      - 'examples/print-templates/**'
+      - 'scripts/engine/**'
+      - 'scripts/package/collect-licenses.py'
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable Labelize version (blank selects latest)'
+        required: false
+        type: string
+      revision:
+        description: 'Engine adapter revision'
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.event.pull_request.number || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: '1.99.1'
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.discover.outputs.needed }}
+      version: ${{ steps.discover.outputs.version }}
+      revision: ${{ steps.discover.outputs.revision }}
+      tag: ${{ steps.discover.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED_REVISION: ${{ inputs.revision || '1' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 scripts/engine/release.py discover --locked
+          else
+            python3 scripts/engine/release.py discover --version "$REQUESTED_VERSION" --revision "$REQUESTED_REVISION"
+          fi
+      - run: python3 -m unittest discover -s scripts/engine -p 'test_*.py'
+      - if: github.event_name != 'pull_request' && steps.discover.outputs.needed == 'true'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - if: github.event_name != 'pull_request' && steps.discover.outputs.needed == 'true'
+        env:
+          ENGINE_VERSION: ${{ steps.discover.outputs.version }}
+        run: python3 scripts/engine/release.py prepare --version "$ENGINE_VERSION"
+      - if: steps.discover.outputs.needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-source-pin
+          if-no-files-found: error
+          path: |
+            Cargo.lock
+            crates/engine/Cargo.toml
+
+  native:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            suffix: ''
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            suffix: ''
+            target: x86_64-apple-darwin
+          - runner: windows-2022
+            suffix: '.exe'
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      LABELIZE_ENGINE_REVISION: ${{ needs.discover.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: engine-source-pin
+          path: .
+      - run: cargo build -p labelize-studio-engine --release --locked
+      - run: cargo test -p labelize-studio-engine --release --locked
+      - if: runner.os == 'macOS'
+        run: codesign --force --sign - target/release/labelize-studio-engine
+      - run: python scripts/package/collect-licenses.py
+      - run: python scripts/engine/release.py package --binary "target/release/labelize-studio-engine${{ matrix.suffix }}"
+      - name: Verify the generated native archive through the updater
+        env:
+          LABELIZE_ENGINE_PACKAGE: dist/engine/labelize-studio-engine-${{ matrix.target }}.tar.gz
+        run: cargo test -p labelize-studio-engine --release --locked --test protocol published_archive_round_trip -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-package-${{ matrix.runner }}
+          path: dist/engine/*
+          if-no-files-found: error
+
+  linux:
+    needs: discover
+    if: needs.discover.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LABELIZE_ENGINE_REVISION: ${{ needs.discover.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: engine-source-pin
+          path: .
+      - name: Build and test on the Debian 12 baseline
+        run: |
+          docker run --rm -e LABELIZE_ENGINE_REVISION -e GITHUB_SHA -v "$PWD:/build" -w /build rust:1.99.1-bookworm bash -ec '
+            cargo build -p labelize-studio-engine --release --locked
+            cargo test -p labelize-studio-engine --release --locked
+            python3 scripts/package/collect-licenses.py
+            python3 scripts/engine/release.py package --binary target/release/labelize-studio-engine
+            LABELIZE_ENGINE_PACKAGE=dist/engine/labelize-studio-engine-x86_64-unknown-linux-gnu.tar.gz cargo test -p labelize-studio-engine --release --locked --test protocol published_archive_round_trip -- --ignored
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-package-linux-x64
+          path: dist/engine/*
+          if-no-files-found: error
+
+  validate:
+    needs: [discover, native, linux]
+    runs-on: ubuntu-latest
+    env:
+      ENGINE_TAG: ${{ needs.discover.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: engine-package-*
+          path: dist/engine
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: engine-source-pin
+          path: .
+      - name: Validate the complete release and generate checksums
+        run: |
+          python3 scripts/engine/validate-release.py dist/engine "$ENGINE_TAG"
+          cd dist/engine
+          sha256sum *.tar.gz *.json > SHA256SUMS
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-release-assets
+          path: dist/engine/*
+          if-no-files-found: error
+
+  publish:
+    needs: [discover, validate]
+    if: github.repository == 'GOODBOY008/labelize-studio' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ENGINE_TAG: ${{ needs.discover.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: engine-release-assets
+          path: dist/engine
+      - name: Publish independently without replacing the latest Studio release
+        run: python3 scripts/engine/publish.py dist/engine "$ENGINE_TAG"

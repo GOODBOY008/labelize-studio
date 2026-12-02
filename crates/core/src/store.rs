@@ -97,6 +97,7 @@ impl Store {
         let settings = self.settings()?;
         settings.validate_for(None)?;
         let job = JobRecord {
+            engine: None,
             id,
             title: title.chars().take(200).collect(),
             source: source.into(),
@@ -121,6 +122,10 @@ impl Store {
         error: Option<String>,
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
+        if job.state == JobState::Failed && state == JobState::Queued {
+            // A user retry selects the current engine; crash recovery retains its pin.
+            job.engine = None;
+        }
         job.state = state;
         job.error = error;
         job.updated_at = Utc::now().to_rfc3339();
@@ -165,6 +170,19 @@ impl Store {
         language: crate::document::DocumentKind,
         settings: Settings,
     ) -> Result<JobRecord> {
+        self.import_document_with_engine(path, title, language, settings, None)
+    }
+    pub fn import_document_with_engine(
+        &self,
+        path: &Path,
+        title: &str,
+        language: crate::document::DocumentKind,
+        settings: Settings,
+        engine: Option<crate::engine::protocol::Identity>,
+    ) -> Result<JobRecord> {
+        if let Some(engine) = &engine {
+            engine.validate()?;
+        }
         settings.validate_for(Some(language))?;
         let metadata = fs::metadata(path).context("Cannot read label input")?;
         anyhow::ensure!(
@@ -181,6 +199,7 @@ impl Store {
             JobState::Receiving,
         )?;
         job.settings = settings;
+        job.engine = engine;
         let result = (|| -> Result<()> {
             copy_bounded(
                 path,
@@ -336,6 +355,7 @@ impl Store {
         job.state = JobState::Saved;
         job.page_count = receipt.page_count;
         job.output_files = receipt.files.clone();
+        job.engine = receipt.engine.clone();
         job.updated_at = Utc::now().to_rfc3339();
         job.error = None;
         self.put(&job)?;

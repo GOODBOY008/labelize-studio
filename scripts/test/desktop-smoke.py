@@ -47,7 +47,7 @@ def stop_daemon(cli):
 
 def open_and_check(desktop, source, expected, state, cli):
     log_path = state.parent / "desktop.log"
-    previous = set(state.glob("previews/document-*/pages.json"))
+    previous = set(state.glob("previews/*/pages.json"))
     env = dict(os.environ, LABELIZE_PRINTER_HOME=str(state))
     with log_path.open("w", encoding="utf-8") as log:
         app = subprocess.Popen([str(desktop), str(source)], env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -56,7 +56,7 @@ def open_and_check(desktop, source, expected, state, cli):
             while time.monotonic() < deadline:
                 if app.poll() is not None:
                     raise RuntimeError(f"Desktop exited with status {app.returncode}")
-                manifests = set(state.glob("previews/document-*/pages.json")) - previous
+                manifests = set(state.glob("previews/*/pages.json")) - previous
                 if any(check_preview(manifest, expected) for manifest in manifests):
                     status = subprocess.run([*cli, "status"], capture_output=True, timeout=5)
                     if status.returncode == 0 and json.loads(status.stdout)["raw_listening"]:

@@ -38,6 +38,6 @@ processing many records can keep the loaded `PrintTemplate` and call `fill`
 for each order. [Rust source](order.rs)
 
 ```sh
-cargo run --locked -p labelize-printer-core --example preview-order -- \
+cargo run --locked -p labelize-studio-engine --example preview-order -- \
   shipping.tpl.tspl first.json ../../output/sdk
 ```

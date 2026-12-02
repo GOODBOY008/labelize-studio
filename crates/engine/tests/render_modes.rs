@@ -6,6 +6,7 @@ use labelize_printer_core::{
     document::{self, DocumentKind},
     output, AppPaths, OutputFormat, RenderMode, Settings, Store,
 };
+use labelize_studio_engine as labelize_printer_core;
 use std::{
     fs,
     io::{BufReader, Cursor},

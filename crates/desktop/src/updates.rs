@@ -17,6 +17,22 @@ pub enum UpdateEvent {
     Prepared(Result<Ticket, String>),
     Recovery(Result<String, String>),
     Pending(String),
+    EngineReady(Result<labelize_printer_core::engine::Status, String>),
+    EngineChecked(
+        Result<
+            (
+                labelize_printer_core::engine::Status,
+                Option<updater::engine::Offer>,
+            ),
+            String,
+        >,
+    ),
+    EngineProgress(u64, u64),
+    EngineStaged {
+        generation: u64,
+        result: Result<String, String>,
+    },
+    EngineActivated(Result<labelize_printer_core::engine::Status, String>),
 }
 #[derive(PartialEq)]
 pub enum Phase {
@@ -26,6 +42,14 @@ pub enum Phase {
     Preparing,
 }
 pub struct Updates {
+    pub engine_status: Option<labelize_printer_core::engine::Status>,
+    pub engine_offer: Option<updater::engine::Offer>,
+    pub engine_phase: Phase,
+    pub engine_error: Option<String>,
+    pub engine_message: Option<crate::i18n::Message>,
+    pub engine_checked: bool,
+    pub engine_progress: (u64, u64),
+    pub engine_cancel: Arc<AtomicBool>,
     pub paths: AppPaths,
     pub events: async_channel::Sender<UpdateEvent>,
     pub source: InstallSource,
@@ -48,6 +72,12 @@ impl Updates {
         let send = tx.clone();
         let root = paths.clone();
         std::thread::spawn(move || {
+            if let Err(error) = updater::engine::cleanup(&root) {
+                log::warn!("Engine cache: {error:#}");
+            }
+            let _ = send.send_blocking(UpdateEvent::EngineReady(
+                labelize_printer_core::engine::status(&root).map_err(|e| format!("{e:#}")),
+            ));
             if let Err(error) = updater::cleanup_cache(&root) {
                 log::warn!("Update cache: {error:#}");
             }
@@ -69,6 +99,14 @@ impl Updates {
         });
         (
             Self {
+                engine_status: None,
+                engine_offer: None,
+                engine_phase: Phase::Idle,
+                engine_error: None,
+                engine_message: None,
+                engine_checked: false,
+                engine_progress: (0, 0),
+                engine_cancel: Arc::new(AtomicBool::new(false)),
                 paths,
                 events: tx,
                 source: InstallSource::Unknown,
@@ -102,6 +140,80 @@ impl Updates {
             let result =
                 updater::check(env!("CARGO_PKG_VERSION"), target).map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(UpdateEvent::Checked(result, manual));
+        });
+    }
+    pub fn check_engine(&mut self) {
+        if self.engine_phase != Phase::Idle {
+            return;
+        }
+        self.engine_phase = Phase::Checking;
+        self.engine_error = None;
+        self.engine_message = None;
+        let tx = self.events.clone();
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                let status = labelize_printer_core::engine::status(&paths)?;
+                let offer = updater::engine::check(&status.identity)?;
+                Ok((status, offer))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(UpdateEvent::EngineChecked(result));
+        });
+    }
+    pub fn install_engine(&mut self) {
+        if self.engine_phase != Phase::Idle {
+            return;
+        }
+        let (Some(offer), Some(status)) = (self.engine_offer.clone(), &self.engine_status) else {
+            return;
+        };
+        let generation = status.generation;
+        self.engine_phase = Phase::Downloading;
+        self.engine_error = None;
+        self.engine_message = None;
+        self.engine_progress = (0, offer.archive.size);
+        self.engine_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.engine_cancel.clone();
+        let tx = self.events.clone();
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let mut last = std::time::Instant::now();
+            let result = updater::engine::install(&paths, &offer, &cancel, |done, total| {
+                if last.elapsed().as_millis() >= 100 || done == total {
+                    let _ = tx.send_blocking(UpdateEvent::EngineProgress(done, total));
+                    last = std::time::Instant::now();
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(UpdateEvent::EngineStaged { generation, result });
+        });
+    }
+    pub fn activate_engine(&mut self, package_id: String, generation: u64) {
+        self.change_engine(labelize_printer_core::Request::ActivateEngine {
+            package_id,
+            expected_generation: Some(generation),
+        });
+    }
+    pub fn rollback_engine(&mut self) {
+        self.change_engine(labelize_printer_core::Request::RollbackEngine);
+    }
+    pub fn restore_bundled_engine(&mut self) {
+        self.change_engine(labelize_printer_core::Request::RestoreBundledEngine);
+    }
+    fn change_engine(&mut self, request: labelize_printer_core::Request) {
+        self.engine_phase = Phase::Preparing;
+        self.engine_error = None;
+        self.engine_message = None;
+        let tx = self.events.clone();
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                labelize_printer_core::platform::ensure_daemon(&paths)?;
+                labelize_printer_core::ipc::request(&paths, request)?.decode()
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(UpdateEvent::EngineActivated(result));
         });
     }
     pub fn download(&mut self) {
@@ -147,5 +259,6 @@ impl Updates {
 impl Drop for Updates {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.engine_cancel.store(true, Ordering::Release);
     }
 }

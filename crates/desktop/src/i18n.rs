@@ -111,6 +111,7 @@ pub struct Preferences {
     pub language: Language,
     pub automatic_updates: bool,
     pub last_update_check: Option<i64>,
+    pub last_engine_check: Option<i64>,
     pub update_source: Option<labelize_printer_updater::InstallSource>,
 }
 
@@ -120,6 +121,7 @@ impl Default for Preferences {
             language: Language::default(),
             automatic_updates: true,
             last_update_check: None,
+            last_engine_check: None,
             update_source: None,
         }
     }

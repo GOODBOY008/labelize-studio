@@ -2,6 +2,28 @@
 
 [README](../README.md) · [Architecture](architecture.md) · [Development](development.md)
 
+## Independent Labelize engines
+
+Settings → Software update contains separate application and **Labelize engine** sections. Engine checks use the automatic-check preference and their own 24-hour timestamp. Manual checks bypass the interval. Checking and downloading run in background workers. Labels and template values stay local.
+
+**Update engine** downloads a compatible stable package from `GOODBOY008/labelize-studio`, verifies the GitHub asset digest and `SHA256SUMS`, safely extracts it into the private per-user `engines/` directory, verifies its binary and protocol metadata, and performs a bounded sample render. A package is staged before it is selected. Failed or cancelled downloads retain the current engine.
+
+Activation is coordinated by the daemon. A cross-process gate pauses new rendering while existing usage leases finish; RAW/IPP/local admission continues and print jobs remain durable. The active package pointer changes atomically. Open documents invalidate their preview and image caches, including late callbacks. Exports submitted from Studio retain the exact engine identity, so an accepted export can finish using the engine that produced its preview. Retrying a failed job selects the current engine.
+
+The previous package and the engine included in the installer remain available. **Restore previous engine** and **Restore bundled engine** use the same safe switch. A missing, damaged or incompatible selected engine falls back to the previous working engine, then the bundled engine; the update page shows the recovery detail. A damaged selection record is retained for diagnosis when restoring the bundled engine. Full application installation and engine activation share the installation lock.
+
+The daemon CLI exposes `engine`, `engine --activate PACKAGE_ID`, `engine --rollback`, and `engine --bundled`; use the usual `--data-dir` to target an isolated instance. Engine information is also included in status snapshots and rendered job records.
+
+### Engine publishing
+
+The [engine workflow](../.github/workflows/engine.yml) checks upstream stable Labelize releases every six hours, waits for the crates.io version, and resolves one shared lockfile before building the exact pinned dependency from one workflow commit. Manual dispatch accepts a stable version and positive adapter revision. The Windows x64, macOS ARM64/x64 and Debian 12 amd64 jobs must pass the engine regression and protocol tests before publication.
+
+Packages use `engine-p1-vX.Y.Z-rN` tags and contain the executable, `engine.json`, the build lockfile and dependency notices. Per-target manifests and `SHA256SUMS` accompany the archives. Every engine release is explicitly non-latest, keeping `/releases/latest` on the Studio installer channel. Studio's application updater ignores engine tags; engine discovery requires protocol 1, the running architecture, existing design versions and all required operations. An incompatible upstream change blocks engine publication until the adapter is fixed; it does not force an application release.
+
+New Studio interface features and breaking host protocol changes still require an application update.
+
+## Full application installers
+
 The first updater-enabled version is **Labelize Studio v0.4.0**. To upgrade from v0.3.0 or earlier, install the current version through an installer or Homebrew. Follow [Migration](migration.md) to stop the old background service before installation and reopen Studio afterward.
 
 ## User flow

@@ -267,12 +267,16 @@ impl Studio {
     pub fn is_submitting(&self) -> bool {
         self.submitting
     }
+    fn fresh_preview(&self) -> Option<&Preview> {
+        self.preview
+            .as_ref()
+            .filter(|preview| !self.stale && !preview.pages.is_empty())
+    }
     pub fn can_export(&self) -> bool {
         !self.submitting
             && !self.loading
             && !self.unsupported_bartender
-            && (!self.parameter_mode
-                || !self.stale && self.preview.as_ref().is_some_and(|p| !p.pages.is_empty()))
+            && (!self.parameter_mode || self.fresh_preview().is_some())
     }
     pub fn snapshot(&self, cx: &App) -> Draft {
         let mut d = Draft::new(self.options.clone());
@@ -371,6 +375,14 @@ impl Studio {
         self.rendering.cancel();
         self.due = Some(Instant::now() + Duration::from_millis(500));
         cx.notify();
+    }
+    pub fn engine_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_preview(cx);
+        self.forget_preview();
+        self.preview = None;
+        self.release_images(cx);
+        self.image_request += 1;
+        self.image_loading = false;
     }
     fn values(&self) -> Vec<String> {
         let o = self
@@ -719,12 +731,21 @@ impl Studio {
         let (input, kind) = if self.parameter_mode {
             let Some(preview) = &self.preview else { return };
             (
-                studio_worker::ExportInput::Filled(preview.directory.clone()),
+                studio_worker::ExportInput::Filled(
+                    preview.directory.clone(),
+                    preview.engine.clone(),
+                ),
                 self.template_language.document_kind(),
             )
         } else {
             match self.payload(cx) {
-                Ok(bytes) => (studio_worker::ExportInput::Source(bytes), self.kind),
+                Ok(bytes) => (
+                    studio_worker::ExportInput::Source {
+                        bytes,
+                        preview_engine: self.fresh_preview().map(|p| p.engine.clone()),
+                    },
+                    self.kind,
+                ),
                 Err(e) => {
                     self.fail(e, cx);
                     return;
