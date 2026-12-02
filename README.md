@@ -85,6 +85,8 @@ Direct installations download the matching full installer and verify its size an
 
 Before installation, the app retains your workspace drafts, waits for file operations, and requires the print queue to be idle. **Quit and install** pauses printing and hands off to the system installer. Finish or cancel installation, then reopen the app to verify the installed components and restore your workspace. Trial packages remain unsigned. See [Software updates](docs/updates.md) for recovery and release requirements.
 
+The **Labelize engine** section updates parsing, rendering, barcodes and templates independently of Studio. Studio checks for compatible stable engines automatically; choose **Update engine** to download and verify one. Current rendering finishes before the switch, previews refresh automatically, and the previous or bundled engine can be restored. The bundled engine also works offline.
+
 ### First system print
 
 1. Open **Labelize Studio** and choose an output folder and format in **Settings → Output defaults**.

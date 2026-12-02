@@ -3685,7 +3685,6 @@ dependencies = [
 name = "labelize-printer-core"
 version = "0.6.0"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "base64 0.22.1",
  "chrono",
@@ -3693,10 +3692,7 @@ dependencies = [
  "flate2",
  "fs2",
  "image",
- "imageproc",
  "interprocess",
- "krilla",
- "labelize",
  "libc",
  "lopdf",
  "png 0.18.1",
@@ -3704,8 +3700,8 @@ dependencies = [
  "rxing",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
- "tiny-skia 0.12.0",
  "uuid",
  "widestring",
 ]
@@ -3732,6 +3728,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "fs2",
  "labelize-printer-core",
  "libc",
@@ -3740,10 +3737,36 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "labelize-studio-engine"
+version = "0.6.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "flate2",
+ "image",
+ "imageproc",
+ "krilla",
+ "labelize",
+ "labelize-printer-core",
+ "labelize-printer-updater",
+ "lopdf",
+ "png 0.18.1",
+ "rxing",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tiny-skia 0.12.0",
 ]
 
 [[package]]
@@ -6797,6 +6820,16 @@ dependencies = [
  "core-foundation-sys",
  "libc",
  "objc",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

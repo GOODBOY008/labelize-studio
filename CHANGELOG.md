@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added independent Labelize engine updates with verified downloads, compatible-version checks, switching after current rendering finishes, and previous/bundled engine recovery.
+- Separated the native parser, renderer, barcode and template implementations from Studio and the daemon. Previews and exports record the selected engine version.
+- Added a separate four-platform engine package workflow that follows stable Labelize releases without publishing a new Studio installer.
+
 ## [v0.6.0] — 2026-11-26
 
 - Added reusable printer templates for ZPL, TSPL/TSC, EPL2, CPCL, and DPL. The shipping-label examples show how to fill a template with Labelize 1.13.0 through the CLI, HTTP API, or Rust SDK.

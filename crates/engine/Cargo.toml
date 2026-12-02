@@ -1,0 +1,40 @@
+[package]
+name = "labelize-studio-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["render"]
+render = []
+
+[dependencies]
+labelize-printer-core = { workspace = true, features = ["render"] }
+labelize = { version = "=1.13.0", default-features = false, features = ["vector"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+image.workspace = true
+ab_glyph = "0.2"
+base64 = "0.22"
+imageproc = "0.27"
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
+tiny-skia = "0.12"
+tempfile.workspace = true
+lopdf.workspace = true
+flate2.workspace = true
+png = "0.18"
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+labelize-printer-updater = { path = "../updater" }
+tar = { version = "0.4", default-features = false }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "oned", "qrcode", "datamatrix", "pdf417", "aztec", "encoding_rs"] }
+
+[[example]]
+name = "preview-order"
+path = "../../examples/print-templates/order.rs"

@@ -1,0 +1,130 @@
+//! Protocol 1 deliberately carries portable documents and settings, never Rust ASTs or database handles.
+use crate::{document::DocumentKind, Settings};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const PROTOCOL: u32 = 1;
+pub const CAPABILITIES: &[&str] = &[
+    "detect",
+    "render",
+    "vector_pdf",
+    "preview",
+    "design_zpl",
+    "export_template",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub protocol: u32,
+    pub labelize_version: String,
+    pub revision: u32,
+    pub target: String,
+    pub capabilities: Vec<String>,
+    pub design_versions: Vec<u32>,
+}
+impl Identity {
+    pub fn package_id(&self) -> String {
+        format!(
+            "engine-p{}-v{}-r{}",
+            self.protocol, self.labelize_version, self.revision
+        )
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.protocol == PROTOCOL && self.revision > 0,
+            "Incompatible engine protocol"
+        );
+        ensure!(
+            self.target == target(),
+            "Engine platform does not match Studio"
+        );
+        ensure!(
+            self.labelize_version.len() <= 64
+                && self
+                    .labelize_version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)),
+            "Invalid engine version"
+        );
+        ensure!(
+            CAPABILITIES
+                .iter()
+                .all(|c| self.capabilities.iter().any(|v| v == c)),
+            "Engine is missing required capabilities"
+        );
+        ensure!(
+            (1..=4).all(|v| self.design_versions.contains(&v)),
+            "Engine cannot read existing design documents"
+        );
+        Ok(())
+    }
+}
+pub fn target() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(windows, target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "unsupported"
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Envelope {
+    pub protocol: u32,
+    pub operation: Operation,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum Operation {
+    Detect {
+        input: PathBuf,
+        source_name: PathBuf,
+    },
+    Render {
+        input: PathBuf,
+        kind: DocumentKind,
+        settings: Settings,
+        directory: PathBuf,
+    },
+    VectorPdf {
+        input: PathBuf,
+        kind: DocumentKind,
+        settings: Settings,
+        output: PathBuf,
+    },
+    Preview {
+        request: PathBuf,
+        directory: PathBuf,
+    },
+    DesignZpl {
+        input: PathBuf,
+        dpmm: i32,
+        output: PathBuf,
+    },
+    ExportTemplate {
+        input: PathBuf,
+        language: String,
+        dpmm: i32,
+        output: PathBuf,
+    },
+}
+#[derive(Serialize, Deserialize)]
+pub struct Response {
+    pub engine: Identity,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct PageArtifact {
+    pub file: PathBuf,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub dpi_x: f64,
+    pub dpi_y: f64,
+}

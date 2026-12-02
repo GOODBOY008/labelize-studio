@@ -8,4 +8,4 @@ vendor/gpui/** whitespace=-space-before-tab
 *.tpl.epl binary
 *.tpl.cpcl binary
 *.tpl.dpl binary
-crates/core/tests/fixtures/print-templates/* binary
+crates/engine/tests/fixtures/print-templates/* binary

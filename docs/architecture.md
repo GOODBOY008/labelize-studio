@@ -33,17 +33,19 @@ flowchart TD
 | `crates/desktop` | GPUI setup, output settings, recent jobs, file editing, visual design, and preview controls. |
 | `crates/daemon` | RAW reception, authenticated local IPC, job scheduling, isolated render workers, and the PAPPL process lifecycle. |
 | `crates/updater` | Release verification, download, and installer handoff using shared paths, state, and IPC. |
-| `crates/core` | Settings, SQLite persistence, input snapshots, typed job boundaries, platform integration, document rendering, and output commits. |
+| `crates/core` | Settings, SQLite persistence, input snapshots, typed job boundaries, platform integration, portable design schema, engine client, and output commits. |
 | `native/ipp` | PAPPL job/page callbacks, raster validation and normalization, copy expansion, and reporting completion after files are saved. |
-| Labelize | Language parsers, barcode encoders, and renderer from the crates.io release pinned in the [core manifest](../crates/core/Cargo.toml). |
+| `crates/engine` | Independently packaged Labelize parser, renderer, barcode encoders, template filling and native template export. Its [manifest](../crates/engine/Cargo.toml) pins the bundled Labelize version. |
 | `platform` | System queue and login-service integration, icons, and installer definitions. |
 | [`scripts/build`](../scripts/build) | Native dependencies, Linux build image, and icon generation. |
 | [`scripts/package`](../scripts/package) | Installers, version metadata, and license collection. |
 | [`scripts/test`](../scripts/test) | Background smoke tests, system printing checks, and migration tests. |
 
-Within core, the default `render` feature provides label parsing, design rendering, and output encoding for the desktop and daemon. The standalone updater builds with the shared state and IPC APIs. `core::platform` dispatches to target-specific modules for macOS, Linux, and Windows. The macOS and Linux modules share CUPS queue operations.
+Core's default `render` feature provides the portable schema, isolated engine client and output encoding. It has no Labelize dependency. The desktop and daemon share those host APIs; only `crates/engine` links the native Labelize implementation. Pure design models, validation and editing helpers have one source compiled on both sides of the JSON boundary. Rust parser ASTs and database handles never cross that boundary.
 
-`document` dispatches label files to the appropriate parser and renderer. `design` composes visual objects and Labelize barcode output, preserving semantic drawing operations in vector mode. `output` accepts normalized raster pages or encoded native PDF and commits files with the same atomic directory/receipt protocol. Operating-system integration and job management stay outside the Labelize dependency.
+The engine protocol provides detection, page rendering, vector PDF, parameter previews, static ZPL and printer-template export. It operates on input snapshots and temporary output files. The host validates output manifests and retains the existing atomic directory/receipt commit. System raster pages continue through the host's raster adapter and output encoder.
+
+Engine identity includes the Labelize version, adapter revision, platform, protocol, capabilities and supported design versions. Per-user selection is shared by desktop, daemon and CLI through cross-process render leases. A writer gate prevents starvation during activation; accepting/spooling jobs remains separate. See [independent engine updates](updates.md#independent-labelize-engines).
 
 ## Input boundaries and copies
 
@@ -68,7 +70,7 @@ If `job-pages-per-set` indicates that the client already expanded copies, the ad
 For parameter previews, the isolated renderer exports the current design snapshot or reads the original template bytes. The Labelize SDK returns the field list and per-object validation problems. A valid record produces a native job in the private preview directory. The preview and subsequent PNG/PDF export use that job. Each tab keeps its preview record separate from the design and recovery snapshot.
 
 
-The legacy `Zpl` input representation remains supported for RAW and previously stored jobs. Other printer-language copy semantics follow the embedded Labelize engine; the integration does not add its own expansion for those languages.
+The legacy `Zpl` input representation remains supported for RAW and previously stored jobs. Other printer-language copy semantics follow the selected Labelize engine; the integration does not add its own expansion for those languages.
 
 ## Persistence and recovery
 

@@ -266,6 +266,17 @@ impl PrinterApp {
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Status(Ok(snapshot)) => {
+                if self.updates.engine_phase == crate::updates::Phase::Idle
+                    && self.updates.phase != crate::updates::Phase::Preparing
+                    && self.updates.engine_status.is_some()
+                    && labelize_printer_updater::check_due(
+                        self.preferences.automatic_updates,
+                        self.preferences.last_engine_check,
+                        chrono::Utc::now().timestamp(),
+                    )
+                {
+                    self.check_engine(cx);
+                }
                 if self.connection_error.is_none() && self.snapshot.as_ref() == Some(&snapshot) {
                     return;
                 }
@@ -323,6 +334,9 @@ impl PrinterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(status) = snapshot.engine.clone() {
+            self.apply_engine_status(status, window, cx);
+        }
         self.studio.update(cx, |studio, cx| {
             studio.configure(Some(&snapshot.settings), window, cx)
         });
@@ -1489,7 +1503,9 @@ impl Render for PrinterApp {
         let narrow = window.viewport_size().width < px(700.);
         let mut content = div().flex_1().min_w_0().min_h_0().flex().flex_col();
         if self.page != Page::Updates
-            && (self.updates.offer.is_some() || self.updates.recovery.is_some())
+            && (self.updates.offer.is_some()
+                || self.updates.engine_offer.is_some()
+                || self.updates.recovery.is_some())
         {
             content = content.child(
                 div()

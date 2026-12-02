@@ -39,7 +39,7 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
@@ -49,16 +49,18 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
       - run: brew install pkg-config
       - run: bash scripts/build/openssl.sh
-      - run: cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+      - run: cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
       - run: cargo build -p labelize-printer-updater --release --locked
       - run: bash scripts/build/native.sh release
       - run: cargo test -p labelize-printer-updater --release --locked
+      - run: cargo test -p labelize-printer-daemon --release --locked
+      - run: cargo test -p labelize-studio-engine --release --locked
       - run: cargo test -p labelize-printer-core --release --locked
       - name: Compare Studio parameter previews with Labelize CLI
         if: matrix.arch == 'arm64'
         run: |
           cargo install labelize --version '=1.13.0' --features cli --locked --debug
-          LABELIZE_CLI=labelize cargo test -p labelize-printer-core --release --locked --test print_templates template_previews_match_native_jobs_and_scan
+          LABELIZE_CLI=labelize cargo test -p labelize-studio-engine --release --locked --test print_templates template_previews_match_native_jobs_and_scan
       - run: cargo test -p labelize-printer --lib --bins --release --locked
       - run: python3 scripts/test/update-smoke.py --profile release
       - run: python3 scripts/test/smoke.py --profile release
@@ -74,24 +76,26 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
-      - run: cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+      - run: cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
       - run: cargo build -p labelize-printer-updater --release --locked
       - name: Check Windows runtime dependencies
         run: |
           $objdump = Join-Path $env:ProgramFiles 'LLVM\bin\llvm-objdump.exe'
-          foreach ($binary in @('labelize-printer', 'labelize-printer-daemon', 'labelize-printer-updater')) {
+          foreach ($binary in @('labelize-printer', 'labelize-printer-daemon', 'labelize-printer-updater', 'labelize-studio-engine')) {
             $imports = & $objdump -p "target\release\$binary.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $runtime = $imports | Select-String 'DLL Name:\s+(vcruntime|msvcp|msvcr|concrt)[0-9][^\s]*\.dll'
             if ($runtime) { throw "$binary needs a separate Visual C++ runtime ($runtime)" }
           }
       - run: cargo test -p labelize-printer-updater --release --locked
+      - run: cargo test -p labelize-printer-daemon --release --locked
+      - run: cargo test -p labelize-studio-engine --release --locked
       - run: cargo test -p labelize-printer-core --release --locked
       - run: cargo test -p labelize-printer --lib --release --locked
       - run: python scripts/test/update-smoke.py --profile release
@@ -128,11 +132,13 @@ jobs:
       - name: Build, test and package
         run: |
           docker run --rm -v "$PWD:/build" labelize-printer-build bash -ec '
-            cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+            cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
             cargo build -p labelize-printer-updater --release --locked
             bash scripts/build/openssl.sh
             bash scripts/build/native.sh release
             cargo test -p labelize-printer-updater --release --locked
+            cargo test -p labelize-printer-daemon --release --locked
+            cargo test -p labelize-studio-engine --release --locked
             cargo test -p labelize-printer-core --release --locked
             cargo test -p labelize-printer --lib --release --locked
             python3 scripts/test/update-smoke.py --profile release

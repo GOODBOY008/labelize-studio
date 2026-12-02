@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/core", "crates/daemon", "crates/desktop", "crates/updater"]
-default-members = ["crates/core", "crates/daemon", "crates/updater"]
+members = ["crates/core", "crates/daemon", "crates/desktop", "crates/updater", "crates/engine"]
+default-members = ["crates/core", "crates/daemon", "crates/updater", "crates/engine"]
 exclude = ["vendor/xattr", "vendor/gpui"]
 resolver = "2"
 

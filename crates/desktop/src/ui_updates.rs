@@ -11,6 +11,71 @@ impl PrinterApp {
         cx: &mut Context<Self>,
     ) {
         match event {
+            UpdateEvent::EngineReady(result) => match result {
+                Ok(status) => {
+                    self.apply_engine_status(status, window, cx);
+                    if updater::check_due(
+                        self.preferences.automatic_updates,
+                        self.preferences.last_engine_check,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        self.check_engine(cx);
+                    }
+                }
+                Err(error) => self.updates.engine_error = Some(error),
+            },
+            UpdateEvent::EngineChecked(result) => {
+                self.updates.engine_phase = Phase::Idle;
+                match result {
+                    Ok((status, offer)) => {
+                        if self.apply_engine_status(status, window, cx) {
+                            self.updates.engine_offer = offer;
+                            self.updates.engine_checked = true;
+                        }
+                        self.updates.engine_error = None;
+                    }
+                    Err(error) => self.updates.engine_error = Some(error),
+                }
+            }
+            UpdateEvent::EngineProgress(done, total) => {
+                self.updates.engine_progress = (done, total)
+            }
+            UpdateEvent::EngineStaged { generation, result } => match result {
+                Ok(id) if !self.updates.engine_cancel.load(Ordering::Acquire) => {
+                    self.updates.activate_engine(id, generation)
+                }
+                Ok(_) => {
+                    self.updates.engine_phase = Phase::Idle;
+                    self.updates.engine_message = Some(Text::DownloadCancelled.into());
+                }
+                Err(error) => {
+                    self.updates.engine_phase = Phase::Idle;
+                    if self.updates.engine_cancel.load(Ordering::Acquire) {
+                        self.updates.engine_error = None;
+                        self.updates.engine_message = Some(Text::DownloadCancelled.into());
+                    } else {
+                        self.updates.engine_error = Some(error);
+                    }
+                }
+            },
+            UpdateEvent::EngineActivated(result) => {
+                self.updates.engine_phase = Phase::Idle;
+                match result {
+                    Ok(status) => {
+                        let installed_latest = self
+                            .updates
+                            .engine_offer
+                            .as_ref()
+                            .is_some_and(|offer| offer.installed.identity == status.identity);
+                        self.apply_engine_status(status, window, cx);
+                        self.updates.engine_offer = None;
+                        self.updates.engine_error = None;
+                        self.updates.engine_checked = installed_latest;
+                        self.updates.engine_message = Some(Text::EngineChanged.into());
+                    }
+                    Err(error) => self.updates.engine_error = Some(error),
+                }
+            }
             UpdateEvent::Detected(source, target, manual) => {
                 self.updates.source = self.preferences.update_source.clone().unwrap_or(source);
                 self.updates.manual_install = manual;
@@ -139,7 +204,11 @@ impl PrinterApp {
         })
     }
     pub(super) fn confirm_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.updates.phase != Phase::Idle || self.modal || self.activity.is_some() {
+        if self.updates.phase != Phase::Idle
+            || self.updates.engine_phase != Phase::Idle
+            || self.modal
+            || self.activity.is_some()
+        {
             return;
         }
         if self.settings_dirty(cx) {
@@ -554,7 +623,8 @@ impl PrinterApp {
                                 || self.modal
                                 || self.activity.is_some()
                                 || !self.connected()
-                                || self.updates.recovery.is_some(),
+                                || self.updates.recovery.is_some()
+                                || self.updates.engine_phase != Phase::Idle,
                         )
                         .on_click(cx.listener(|s, _, w, cx| s.confirm_update(w, cx))),
                 );
@@ -567,6 +637,154 @@ impl PrinterApp {
             );
             page = page.child(release);
         }
-        page
+        page.child(self.engine_update_card(compact, cx))
+    }
+    pub(super) fn apply_engine_status(
+        &mut self,
+        status: labelize_printer_core::engine::Status,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !status.is_current(&self.updates.paths) {
+            return false;
+        }
+        if self.updates.engine_status.as_ref().is_some_and(|old| {
+            old.identity != status.identity || old.generation != status.generation
+        }) {
+            self.updates.engine_offer = None;
+            self.updates.engine_checked = false;
+            self.studio.update(cx, |s, cx| s.engine_changed(window, cx));
+        }
+        self.updates.engine_status = Some(status);
+        true
+    }
+    pub(super) fn check_engine(&mut self, cx: &mut Context<Self>) {
+        if self.updates.engine_phase != Phase::Idle {
+            return;
+        }
+        let mut prefs = self.preferences.clone();
+        prefs.last_engine_check = Some(chrono::Utc::now().timestamp());
+        match prefs.save(&self.preferences_path) {
+            Ok(()) => {
+                self.preferences = prefs;
+                self.updates.check_engine();
+            }
+            Err(error) => self.updates.engine_error = Some(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+    fn engine_update_card(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let idle = self.updates.engine_phase == Phase::Idle
+            && self.updates.phase != Phase::Preparing
+            && self.updates.recovery.is_none();
+        let mut card = card(compact)
+            .child(section_title(self.text(Text::LabelizeEngine)))
+            .child(div().text_sm().child(self.text(Text::EngineUpdateHelp)));
+        if let Some(status) = &self.updates.engine_status {
+            card = card.child(div().text_sm().child(format!(
+                "Labelize {} · r{}",
+                status.identity.labelize_version, status.identity.revision
+            )));
+            if let Some(error) = &status.recovery {
+                card = card.child(banner(self.preferences.language.diagnostic(error), true));
+            }
+            if status.rollback_available {
+                card = card.child(
+                    Button::new("rollback-engine")
+                        .ghost()
+                        .label(self.text(Text::RestoreEngine))
+                        .disabled(!idle)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.updates.rollback_engine();
+                            cx.notify();
+                        })),
+                );
+            }
+            if status.rollback_available || status.recovery.is_some() {
+                card = card.child(
+                    Button::new("restore-bundled-engine")
+                        .ghost()
+                        .label(self.text(Text::RestoreBundledEngine))
+                        .disabled(!idle)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.updates.restore_bundled_engine();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        let last = self
+            .preferences
+            .last_engine_check
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| self.text(Text::NotChecked).into());
+        card = card.child(
+            div().text_xs().text_color(rgb(MUTED)).child(
+                self.preferences
+                    .language
+                    .format(Text::LastCheck, &[("time", &last)]),
+            ),
+        );
+        let state = match self.updates.engine_phase {
+            Phase::Checking => self.text(Text::CheckingUpdate),
+            Phase::Downloading => self.text(Text::DownloadingVerified),
+            Phase::Preparing => self.text(Text::EngineWaiting),
+            Phase::Idle if self.updates.engine_offer.is_some() => self.text(Text::UpdateAvailable),
+            Phase::Idle if self.updates.engine_checked => self.text(Text::UpToDate),
+            _ => self.text(Text::CheckStableUpdates),
+        };
+        card = card.child(div().text_sm().child(state)).child(
+            Button::new("check-engine")
+                .label(self.text(Text::CheckUpdates))
+                .disabled(!idle)
+                .on_click(cx.listener(|s, _, _, cx| s.check_engine(cx))),
+        );
+        if let Some(offer) = &self.updates.engine_offer {
+            card = card
+                .child(div().text_sm().child(format!(
+                    "Labelize {} · r{}",
+                    offer.installed.identity.labelize_version, offer.installed.identity.revision
+                )))
+                .child(div().text_sm().child(offer.notes.clone()))
+                .child(
+                    Button::new("install-engine")
+                        .primary()
+                        .label(self.text(Text::InstallEngine))
+                        .disabled(!idle)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.updates.install_engine();
+                            cx.notify();
+                        })),
+                );
+        }
+        if self.updates.engine_phase == Phase::Downloading {
+            let (done, total) = self.updates.engine_progress;
+            card = card
+                .child(div().text_sm().child(format!(
+                    "{:.1} / {:.1} MB",
+                    done as f64 / 1048576.,
+                    total as f64 / 1048576.
+                )))
+                .child(
+                    Button::new("cancel-engine")
+                        .label(self.text(Text::CancelDownload))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.updates.engine_cancel.store(true, Ordering::Release);
+                            cx.notify();
+                        })),
+                );
+        }
+        if let Some(error) = &self.updates.engine_error {
+            card = card.child(banner(self.preferences.language.diagnostic(error), true));
+        }
+        if let Some(message) = &self.updates.engine_message {
+            card = card.child(banner(message.display(self.preferences.language), false));
+        }
+        card
     }
 }

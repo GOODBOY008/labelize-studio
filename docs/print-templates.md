@@ -6,7 +6,7 @@ Choose **Export print template…** to bundle the layout with an application. Yo
 
 ## Fill a template with Labelize
 
-Studio uses Labelize **1.13.0**. Keep the template and filled job as bytes, including any binary artwork. Supply string values for all declared fields to preserve identifiers such as `000123`. These examples use the bundled 100 × 50 mm shipping labels at 8 dots/mm. [Runnable CLI, HTTP and Rust SDK examples](../examples/print-templates/README.md) · [Labelize SDK and format reference](https://github.com/GOODBOY008/labelize/blob/v1.13.0/docs/PRINT_TEMPLATES.md)
+The bundled engine uses Labelize **1.13.0**; compatible engines can be updated independently in Software update. Keep the template and filled job as bytes, including any binary artwork. Supply string values for all declared fields to preserve identifiers such as `000123`. These examples use the bundled 100 × 50 mm shipping labels at 8 dots/mm. [Runnable CLI, HTTP and Rust SDK examples](../examples/print-templates/README.md) · [Labelize SDK and format reference](https://github.com/GOODBOY008/labelize/blob/v1.13.0/docs/PRINT_TEMPLATES.md)
 
 ```sh
 cd examples/print-templates

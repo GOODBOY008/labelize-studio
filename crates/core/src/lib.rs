@@ -1,6 +1,7 @@
 #[cfg(feature = "render")]
 pub mod design;
 pub mod document;
+pub mod engine;
 pub mod ipc;
 pub mod maintenance;
 pub mod model;

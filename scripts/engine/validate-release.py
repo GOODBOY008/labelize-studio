@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Fail publication unless every supported platform has one matching package."""
+import hashlib
+import json
+import pathlib
+import os
+import sys
+import tarfile
+
+root = pathlib.Path(sys.argv[1])
+tag = sys.argv[2]
+targets = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu']
+expected = {f'engine-{target}.json' for target in targets} | {f'labelize-studio-engine-{target}.tar.gz' for target in targets}
+assert {file.name for file in root.iterdir()} == expected, 'Incomplete or unexpected release assets'
+for target in targets:
+    manifest = json.loads((root / f'engine-{target}.json').read_text())
+    identity = manifest['identity']
+    if os.environ.get('GITHUB_SHA'):
+        assert manifest['source_commit'] == os.environ['GITHUB_SHA'], 'Adapter commit mismatch'
+    assert manifest['lock_sha256'] == hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest(), 'Build lock mismatch'
+    assert identity['target'] == target
+    assert f"engine-p{identity['protocol']}-v{identity['labelize_version']}-r{identity['revision']}" == tag
+    binary = 'labelize-studio-engine' + ('.exe' if 'windows' in target else '')
+    with tarfile.open(root / f'labelize-studio-engine-{target}.tar.gz') as archive:
+        assert json.load(archive.extractfile('engine.json')) == manifest
+        assert hashlib.sha256(archive.extractfile('Cargo.lock').read()).hexdigest() == manifest['lock_sha256']
+        assert hashlib.sha256(archive.extractfile(binary).read()).hexdigest() == manifest['binary_sha256']
+print('Verified four engine packages and manifests')

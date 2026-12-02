@@ -29,7 +29,7 @@ bash scripts/build/native.sh
 target/debug/labelize-printer
 ```
 
-The native build writes `labelize-printer-ipp` beside the desktop, daemon, and `labelize-printer-updater` binaries. Keep those binaries together when running or packaging the app.
+The native build writes `labelize-printer-ipp` beside the desktop, daemon, `labelize-printer-updater`, and `labelize-studio-engine` binaries. Keep those binaries together when running or packaging the app.
 
 ### Windows
 
@@ -82,7 +82,7 @@ Since v0.2.0, the daemon accepts ZPL, EPL, TSPL/TSC, CPCL, DPL, and `.labelize.j
 
 Since v0.6.0, `submit --format` overrides the output format for one job. Choose `pdf` or `png` for any label document, or `zpl` for a design template. The job uses the configured output directory and resolution.
 
-To export a host-filled template, run `target/debug/labelize-printer-daemon export-template examples/print-templates/shipping.labelize.json --language tspl --dpmm 8 --output shipping.tpl.tspl`. The accepted languages are `zpl` (default), `tspl` (`tsc`), `epl` (`epl2`), `cpcl` and `dpl`. The desktop uses the same exporter in an isolated worker. Studio pins the crates.io release of Labelize 1.13.0. Run `cargo test -p labelize-printer-core --locked --test zpl_templates --test print_templates` for fixed native jobs, pixel comparisons and independent barcode decoding. Set `LABELIZE_CLI` to the 1.13.0 executable to compare all 20 parameter previews against the CLI. [Application integration](print-templates.md)
+To export a host-filled template, run `target/debug/labelize-printer-daemon export-template examples/print-templates/shipping.labelize.json --language tspl --dpmm 8 --output shipping.tpl.tspl`. The accepted languages are `zpl` (default), `tspl` (`tsc`), `epl` (`epl2`), `cpcl` and `dpl`. The desktop uses the same exporter in an isolated worker. The bundled engine pins Labelize 1.13.0; compatible engine packages update independently of Studio. Run `cargo test -p labelize-studio-engine --locked --test zpl_templates --test print_templates` for fixed native jobs, pixel comparisons and independent barcode decoding. Set `LABELIZE_CLI` to the 1.13.0 executable to compare all 20 parameter previews against the CLI. [Application integration](print-templates.md)
 
 | Command | Behavior |
 | --- | --- |
@@ -113,13 +113,14 @@ cargo fmt --all --check
 cargo test -p labelize-printer-updater --locked
 cargo test -p labelize-printer-core --no-default-features --locked
 cargo test -p labelize-printer-core --locked
+cargo test -p labelize-studio-engine --locked
 cargo test -p labelize-printer --lib --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 The desktop library tests cover draft recovery (including extended styles and incomplete property input), write failures, source conflicts, stale preview callbacks, cancellation/priority scheduling, and preview-cache reuse, revision isolation, cancellation, and byte-budget eviction without a GPU. These run in each package CI job. The core tests cover job persistence, output commits, raster metadata, file-language previews, and portable designs. Consult the [acceptance record](acceptance.md) for what has actually been run on each platform.
 
-`cargo test -p labelize-printer-core --test designer --locked` exercises all ten barcode formats through an independent decoder at 8/12 dots/mm and four rotations (80 combinations). It also checks style-dependent pixels, strict barcode validation, rotated geometry and locking, template serialization, PNG/PDF embedded-pixel equality, and a version-1 fixture captured from the previous implementation. Barcode decoding uses the object rectangle, including its quiet zone and optional caption. See [fixture provenance](../crates/core/tests/fixtures/README.md); do not regenerate the compatibility image to conceal a rendering regression.
+`cargo test -p labelize-studio-engine --test designer --locked` exercises all ten barcode formats through an independent decoder at 8/12 dots/mm and four rotations (80 combinations). It also checks style-dependent pixels, strict barcode validation, rotated geometry and locking, template serialization, PNG/PDF embedded-pixel equality, and a version-1 fixture captured from the previous implementation. Barcode decoding uses the object rectangle, including its quiet zone and optional caption. See [fixture provenance](../crates/engine/tests/fixtures/README.md); do not regenerate the compatibility image to conceal a rendering regression.
 
 On a Mac with an available Metal device, the vendored atlas regression exercises repeated eviction and reuse while a neighboring image stays live. It is ignored by default because headless CI runners may not expose a GPU. Runtime shader compilation avoids requiring the optional offline Metal toolchain:
 
@@ -137,7 +138,7 @@ PDF, PNG resolution metadata and preview equality, designer barcode decoding,
 legacy settings, and atomic failure at the scaled canvas limit:
 
 ```sh
-cargo test -p labelize-printer-core --test render_modes --locked
+cargo test -p labelize-studio-engine --test render_modes --locked
 ```
 
 Per-job settings accept `render_mode: "raster" | "vector"`, `antialias: true | false`,
@@ -188,7 +189,7 @@ First build the package in Debian 12:
 ```sh
 docker build --platform linux/amd64 -f scripts/build/linux.Dockerfile -t labelize-printer-build .
 docker run --rm --platform linux/amd64 -v "$PWD:/build" labelize-printer-build bash -ec '
-  cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+  cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
   cargo build -p labelize-printer-updater --release --locked
   bash scripts/build/openssl.sh
   bash scripts/build/native.sh release
@@ -215,7 +216,7 @@ Installer versions come from the workspace version in `Cargo.toml`. Output goes 
 ### macOS
 
 ```sh
-cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
 cargo build -p labelize-printer-updater --release --locked
 bash scripts/build/openssl.sh
 bash scripts/build/native.sh release
@@ -230,7 +231,7 @@ This produces a PKG for the build host's architecture. The script signs the app 
 Build on Debian 12 x64, either natively or using the container recipe above:
 
 ```sh
-cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
 cargo build -p labelize-printer-updater --release --locked
 bash scripts/build/openssl.sh
 bash scripts/build/native.sh release
@@ -243,7 +244,7 @@ bash scripts/package/linux.sh
 Build Windows installers from the release profile. Run the commands below from PowerShell with MSVC, the Windows SDK and `makensis` available. Set `GPUI_FXC_PATH` to the full SDK path to `fxc.exe` if GPUI cannot find it.
 
 ```powershell
-cargo build -p labelize-printer -p labelize-printer-daemon --release --locked
+cargo build -p labelize-printer -p labelize-printer-daemon -p labelize-studio-engine --release --locked
 cargo build -p labelize-printer-updater --release --locked
 python scripts/package/collect-licenses.py
 New-Item -ItemType Directory -Force dist | Out-Null

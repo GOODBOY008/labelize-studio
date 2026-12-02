@@ -5,6 +5,7 @@ use labelize_printer_core::{
     document::{self, DocumentKind, PreviewRequest, UnsupportedBarTender},
     *,
 };
+use labelize_studio_engine as labelize_printer_core;
 use std::{fs, io::Cursor, path::Path};
 
 fn settings(path: &Path) -> Settings {

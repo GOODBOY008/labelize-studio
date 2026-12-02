@@ -8,16 +8,11 @@ rust-version.workspace = true
 [features]
 default = ["render"]
 render = [
-    "dep:ab_glyph",
     "dep:base64",
     "dep:flate2",
     "dep:image",
-    "dep:imageproc",
-    "dep:krilla",
-    "dep:labelize",
     "dep:lopdf",
     "dep:png",
-    "dep:tiny-skia",
 ]
 
 [dependencies]
@@ -27,9 +22,7 @@ serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 image = { workspace = true, optional = true }
-ab_glyph = { version = "0.2", optional = true }
 base64 = { version = "0.22", optional = true }
-imageproc = { version = "0.27", optional = true }
 lopdf = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }
@@ -38,18 +31,12 @@ directories.workspace = true
 interprocess.workspace = true
 fs2.workspace = true
 libc.workspace = true
-labelize = { version = "=1.13.0", default-features = false, features = ["vector"], optional = true }
-krilla = { version = "0.8.2", default-features = false, features = ["raster-images"], optional = true }
-tiny-skia = { version = "0.12", optional = true }
+tempfile.workspace = true
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile.workspace = true
 rxing = { version = "0.9", default-features = false, features = ["decoders", "oned", "qrcode", "datamatrix", "pdf417", "aztec", "encoding_rs"] }
-
-[[example]]
-name = "preview-order"
-path = "../../examples/print-templates/order.rs"
-required-features = ["render"]
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"

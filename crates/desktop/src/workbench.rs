@@ -341,6 +341,13 @@ impl Workbench {
     pub fn update_previews(&self) -> Arc<PreviewQueue<Preview>> {
         self.queue.clone()
     }
+    pub fn engine_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.update(cx, |s, cx| s.engine_changed(cx));
+        }
+        self.set_visible(self.visible, window, cx);
+        cx.notify();
+    }
     pub fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let pending: Vec<_> = self
             .tabs

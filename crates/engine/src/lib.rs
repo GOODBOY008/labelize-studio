@@ -1,0 +1,100 @@
+//! Independently packaged native implementation of Studio's engine protocol.
+pub use labelize_printer_core::*;
+pub mod design;
+pub mod document;
+use anyhow::{ensure, Result};
+use engine::protocol::{Identity, Operation, PageArtifact, CAPABILITIES, PROTOCOL};
+use std::{fs, path::Path};
+
+pub fn identity() -> Identity {
+    Identity {
+        protocol: PROTOCOL,
+        labelize_version: env!("LABELIZE_ENGINE_VERSION").into(),
+        revision: env!("LABELIZE_ENGINE_REVISION").parse().unwrap(),
+        target: engine::protocol::target().into(),
+        capabilities: CAPABILITIES.iter().map(|v| (*v).into()).collect(),
+        design_versions: (1..=4).collect(),
+    }
+}
+pub fn execute(operation: Operation) -> Result<serde_json::Value> {
+    use serde_json::json;
+    match operation {
+        Operation::Detect { input, source_name } => Ok(serde_json::to_value(document::detect(
+            &source_name,
+            &read_bounded(&input, MAX_INPUT_BYTES)?,
+        )?)?),
+        Operation::Render {
+            input,
+            kind,
+            settings,
+            directory,
+        } => {
+            fs::create_dir_all(&directory)?;
+            let mut pages = Vec::new();
+            document::render(&document::read_input(&input)?, kind, &settings, |page| {
+                let file = format!("page-{}.png", pages.len() + 1);
+                page.pixels.save(directory.join(&file))?;
+                pages.push(PageArtifact {
+                    file: file.into(),
+                    width_mm: page.width_mm,
+                    height_mm: page.height_mm,
+                    dpi_x: page.dpi_x,
+                    dpi_y: page.dpi_y,
+                });
+                Ok(())
+            })?;
+            Ok(serde_json::to_value(pages)?)
+        }
+        Operation::VectorPdf {
+            input,
+            kind,
+            settings,
+            output,
+        } => {
+            let (bytes, count) =
+                document::vector_pdf(&document::read_input(&input)?, kind, &settings)?;
+            paths::atomic_write(&output, &bytes)?;
+            Ok(json!(count))
+        }
+        Operation::Preview { request, directory } => {
+            let request: document::PreviewRequest =
+                serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
+            Ok(serde_json::to_value(document::preview(
+                &request, &directory,
+            )?)?)
+        }
+        Operation::DesignZpl {
+            input,
+            dpmm,
+            output,
+        } => {
+            let design: design::DesignDocument =
+                serde_json::from_slice(&document::read_input(&input)?)?;
+            paths::atomic_write(&output, design.to_zpl(dpmm)?.as_bytes())?;
+            Ok(json!({"written": true}))
+        }
+        Operation::ExportTemplate {
+            input,
+            language,
+            dpmm,
+            output,
+        } => {
+            let design: design::DesignDocument =
+                serde_json::from_slice(&document::read_input(&input)?)?;
+            paths::atomic_write(&output, &design.to_print_template(language.parse()?, dpmm)?)?;
+            Ok(json!({"written": true}))
+        }
+    }
+}
+pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "Engine metadata exceeds size limit"
+    );
+    Ok(bytes)
+}
