@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [v0.6.1] — 2026-12-03
 
 - Added independent Labelize engine updates with verified downloads, compatible-version checks, switching after current rendering finishes, and previous/bundled engine recovery.
 - Separated the native parser, renderer, barcode and template implementations from Studio and the daemon. Previews and exports record the selected engine version.
@@ -51,6 +51,7 @@
 - The IPP adapter converted sRGB pages from CUPS to grayscale while preserving their size and order.
 - Bundled the Windows runtime through static linking and updated the installer to stop the existing background service during upgrades.
 
+[v0.6.1]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.6.1
 [v0.6.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.6.0
 [v0.5.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.5.0
 [v0.4.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.4.0

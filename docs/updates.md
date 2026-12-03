@@ -4,7 +4,7 @@
 
 ## Independent Labelize engines
 
-Settings → Software update contains separate application and **Labelize engine** sections. Engine checks use the automatic-check preference and their own 24-hour timestamp. Manual checks bypass the interval. Checking and downloading run in background workers. Labels and template values stay local.
+Starting with Studio v0.6.1, Settings → Software update contains separate application and **Labelize engine** sections. Engine checks use the automatic-check preference and their own 24-hour timestamp. Manual checks bypass the interval. Checking and downloading run in background workers. Labels and template values stay local.
 
 **Update engine** downloads a compatible stable package from `GOODBOY008/labelize-studio`, verifies the GitHub asset digest and `SHA256SUMS`, safely extracts it into the private per-user `engines/` directory, verifies its binary and protocol metadata, and performs a bounded sample render. A package is staged before it is selected. Failed or cancelled downloads retain the current engine.
 

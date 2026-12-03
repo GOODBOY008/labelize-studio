@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "labelize-printer"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "labelize-printer-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "labelize-printer-daemon"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "labelize-printer-updater"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "labelize-studio-engine"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
