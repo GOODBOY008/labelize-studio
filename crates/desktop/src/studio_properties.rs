@@ -10,16 +10,24 @@ impl Studio {
         change: fn(&mut ObjectStyle, T),
         cx: &mut Context<Self>,
     ) -> Div {
-        row().children(options.into_iter().enumerate().map(|(i, (value, title))| {
-            Button::new((id, i))
-                .small()
-                .label(title)
-                .selected(selected == value)
-                .disabled(self.selected_object().is_some_and(|o| o.style.locked))
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.change_style(w, cx, |style| change(style, value))
-                }))
-        }))
+        let locked = self.selected_object().is_some_and(|o| o.style.locked);
+        row()
+            .gap_1()
+            .children(options.into_iter().enumerate().map(|(i, (value, title))| {
+                Button::new((id, i))
+                    .small()
+                    .compact()
+                    .flex_grow()
+                    .label(title)
+                    .selected(selected == value)
+                    .when(selected == value && !locked, |b| {
+                        b.text_color(rgb(ACCENT)).font_weight(FontWeight::MEDIUM)
+                    })
+                    .disabled(locked)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.change_style(w, cx, |style| change(style, value))
+                    }))
+            }))
     }
     pub(super) fn object_properties(&self, cx: &mut Context<Self>) -> Div {
         let Some(o) = self.selected_object() else {
@@ -30,12 +38,10 @@ impl Studio {
             .flex()
             .flex_col()
             .gap_3()
-            .child(section(self.t(Text::ObjectProperties)))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.object_name(o.kind)),
+                panel_heading(IconName::Inspector, self.t(Text::ObjectProperties))
+                    .flex_wrap()
+                    .child(div().text_color(rgb(MUTED)).child(self.object_name(o.kind))),
             )
             .child(self.field(9, self.t(Text::Name)))
             .child(
@@ -43,6 +49,8 @@ impl Studio {
                     .child(
                         Button::new("object-visible")
                             .small()
+                            .compact()
+                            .flex_1()
                             .icon(if style.visible {
                                 IconName::Eye
                             } else {
@@ -62,6 +70,8 @@ impl Studio {
                     .child(
                         Button::new("object-lock")
                             .small()
+                            .compact()
+                            .flex_1()
                             .selected(style.locked)
                             .label(if style.locked {
                                 self.t(Text::Unlock)
@@ -94,11 +104,13 @@ impl Studio {
                     .child(self.field(5, self.t(Text::HeightMm))),
             )
             .child(section(self.t(Text::Rotation)))
-            .child(row().children([0, 90, 180, 270].into_iter().map(|angle| {
-                Button::new(("object-rotation", angle as usize))
-                    .small()
-                    .label(format!("{angle}°"))
-                    .selected(style.rotation == angle)
+            .child(
+                segments().children([0, 90, 180, 270].into_iter().map(|angle| {
+                    segment(
+                        ("object-rotation", angle as usize),
+                        format!("{angle}°"),
+                        style.rotation == angle,
+                    )
                     .disabled(style.locked)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         let result = s.edit_design(w, cx, |d, i| {
@@ -109,7 +121,8 @@ impl Studio {
                             s.fail(e, cx);
                         }
                     }))
-            })));
+                })),
+            );
         if o.kind.has_content() {
             content = content
                 .child(
@@ -361,7 +374,7 @@ impl Studio {
             ))
             .child(section(self.t(Text::AlignToLabel)))
             .child(
-                row().children(
+                div().grid().grid_cols(3).gap_1().children(
                     [
                         (Alignment::Left, self.t(Text::Left)),
                         (Alignment::Center, self.t(Text::HorizontalCenter)),
@@ -375,6 +388,7 @@ impl Studio {
                     .map(|(i, (alignment, title))| {
                         Button::new(("align-object", i))
                             .small()
+                            .compact()
                             .label(title)
                             .disabled(style.locked)
                             .on_click(
@@ -385,7 +399,7 @@ impl Studio {
             )
             .child(section(self.t(Text::LayerOrder)))
             .child(
-                row().children(
+                field_row().gap_1().children(
                     [
                         (LayerOrder::Front, self.t(Text::BringToFront)),
                         (LayerOrder::Raise, self.t(Text::MoveForward)),
@@ -397,6 +411,7 @@ impl Studio {
                     .map(|(i, (order, title))| {
                         Button::new(("layer-order", i))
                             .small()
+                            .compact()
                             .label(title)
                             .disabled(style.locked)
                             .on_click(cx.listener(move |s, _, w, cx| s.reorder_layer(order, w, cx)))
@@ -408,6 +423,8 @@ impl Studio {
                     .child(
                         Button::new("duplicate-object")
                             .small()
+                            .compact()
+                            .flex_1()
                             .icon(IconName::Copy)
                             .label(self.t(Text::Duplicate))
                             .on_click(cx.listener(|s, _, w, cx| s.duplicate(w, cx))),
@@ -415,6 +432,8 @@ impl Studio {
                     .child(
                         Button::new("delete-object")
                             .small()
+                            .compact()
+                            .flex_1()
                             .ghost()
                             .icon(IconName::Delete)
                             .label(self.t(Text::Delete))

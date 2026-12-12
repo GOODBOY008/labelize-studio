@@ -45,11 +45,21 @@ actions!(
     ]
 );
 
-pub(crate) const ACCENT: u32 = 0x315efb;
-pub(crate) const TEXT: u32 = 0x17243b;
-pub(crate) const MUTED: u32 = 0x57657a;
-pub(crate) const BORDER: u32 = 0xe0e6ef;
-pub(crate) const SURFACE: u32 = 0xf5f7fb;
+pub(crate) const ACCENT: u32 = 0x1363df;
+pub(crate) const TINT: u32 = 0xe8f1ff;
+pub(crate) const TEXT: u32 = 0x172b46;
+pub(crate) const MUTED: u32 = 0x536982;
+pub(crate) const BORDER: u32 = 0xdce5ef;
+pub(crate) const SURFACE: u32 = 0xf3f7fc;
+
+pub(crate) fn sidebar_width(width: Pixels) -> Pixels {
+    // Keep enough space for the canvas when both designer panels are docked.
+    if width < px(1120.) {
+        px(56.)
+    } else {
+        px(188.)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -630,27 +640,29 @@ impl PrinterApp {
         }
     }
 
-    fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = width == px(56.);
         let current_language = self.preferences.language;
         let app = cx.weak_entity();
         let mut nav = div()
-            .w(px(if compact { 56. } else { 188. }))
+            .w(width)
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
             .p_2()
-            .gap_2()
-            .bg(rgb(0xf8faff))
+            .gap_1()
+            .bg(rgb(0xffffff))
             .border_r_1()
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .h(px(64.))
+                    .h(px(if compact { 48. } else { 68. }))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_1()
+                    .when(compact, |d| d.justify_center())
                     .child(img(self.logo.clone()).size(px(32.)).flex_shrink_0())
                     .when(!compact, |d| {
                         d.child(
@@ -678,12 +690,8 @@ impl PrinterApp {
             (2, Page::Jobs, IconName::Inbox),
         ] {
             nav = nav.child(
-                Button::new(("nav", index as usize))
-                    .ghost()
-                    .w_full()
-                    .justify_start()
+                nav_button(("nav", index as usize), compact, self.page == page)
                     .icon(icon)
-                    .selected(self.page == page)
                     .tooltip(page.title(self.preferences.language))
                     .when(!compact, |b| b.label(page.title(self.preferences.language)))
                     .on_click(cx.listener(move |app, _, w, cx| app.change_page(page, w, cx))),
@@ -691,34 +699,26 @@ impl PrinterApp {
         }
         nav = nav.child(div().flex_1());
         let ready = self.queue_installed() && self.connected();
+        let status = self.text(if ready {
+            Text::PrinterReady
+        } else {
+            Text::PrinterNotReady
+        });
         nav = nav
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .when(!compact, |d| d.bg(rgb(0xedf3fc)))
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(if ready {
-                        0x25a675
+                nav_button("printer-status", compact, false)
+                    .tooltip(format!("{} · {}", self.text(Text::SystemPrinter), status))
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(if ready {
+                        0x1ba57d
                     } else {
-                        0xa1aaba
+                        0x95a6bc
                     })))
-                    .when(!compact, |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(if ready {
-                                    self.text(Text::PrinterReady)
-                                } else {
-                                    self.text(Text::PrinterNotReady)
-                                }),
-                        )
-                    }),
+                    .when(!compact, |b| {
+                        b.child(div().text_xs().text_color(rgb(MUTED)).child(status))
+                    })
+                    .on_click(cx.listener(|app, _, w, cx| app.change_page(Page::Setup, w, cx))),
             )
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(language_picker(
                 current_language,
                 compact,
@@ -728,77 +728,17 @@ impl PrinterApp {
                 },
             ))
             .child(
-                Button::new("nav-settings")
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .icon(IconName::Settings2)
-                    .tooltip(self.text(Text::Settings))
-                    .selected(matches!(self.page, Page::Setup | Page::Settings))
-                    .when(!compact, |b| b.label(self.text(Text::Settings)))
-                    .on_click(cx.listener(|app, _, w, cx| app.change_page(Page::Settings, w, cx))),
+                nav_button(
+                    "nav-settings",
+                    compact,
+                    matches!(self.page, Page::Setup | Page::Settings | Page::Updates),
+                )
+                .icon(IconName::Settings2)
+                .tooltip(self.text(Text::Settings))
+                .when(!compact, |b| b.label(self.text(Text::Settings)))
+                .on_click(cx.listener(|app, _, w, cx| app.change_page(Page::Settings, w, cx))),
             );
         nav
-    }
-
-    fn recent_files(&self, cx: &mut Context<Self>) -> AnyElement {
-        let files = self.studio.read(cx).recent.clone();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .rounded_lg()
-            .bg(rgb(0xffffff))
-            .border_1()
-            .border_color(rgb(BORDER));
-        if files.is_empty() {
-            list = list.child(
-                div()
-                    .p_6()
-                    .text_color(rgb(MUTED))
-                    .child(self.text(Text::RecentEmptyHint)),
-            );
-        }
-        for (i, path) in files.into_iter().enumerate() {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            list = list.child(
-                div()
-                    .id(("recent", i))
-                    .p_4()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0xeef3ff)))
-                    .child(Icon::new(IconName::File).text_color(rgb(ACCENT)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(path.to_string_lossy().into_owned()),
-                            ),
-                    )
-                    .child(Icon::new(IconName::ChevronRight).text_color(rgb(MUTED)))
-                    .on_click(cx.listener(move |s, _, w, cx| s.open_document(path.clone(), w, cx))),
-            );
-        }
-        list.into_any_element()
     }
 
     fn refresh_button(&self, cx: &mut Context<Self>) -> Button {
@@ -823,9 +763,8 @@ impl PrinterApp {
         .into_iter()
         .fold(button_row(), |row, (id, format, label)| {
             row.child(
-                Button::new(id)
+                choice_button(id, self.draft.format == format)
                     .outline()
-                    .selected(self.draft.format == format)
                     .label(label)
                     .disabled(disabled)
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -842,9 +781,8 @@ impl PrinterApp {
             .into_iter()
             .fold(button_row(), |row, (dpmm, label)| {
                 row.child(
-                    Button::new(("dpmm", dpmm as usize))
+                    choice_button(("dpmm", dpmm as usize), self.draft.dpmm == dpmm)
                         .outline()
-                        .selected(self.draft.dpmm == dpmm)
                         .label(label)
                         .disabled(disabled || fixed_resolution.is_some())
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -885,10 +823,9 @@ impl PrinterApp {
                     .into_iter()
                     .enumerate()
                     .map(|(i, (mode, label))| {
-                        Button::new(("default-render-mode", i))
+                        choice_button(("default-render-mode", i), self.draft.render_mode == mode)
                             .outline()
                             .label(self.text(label))
-                            .selected(self.draft.render_mode == mode)
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.draft.render_mode = mode;
@@ -899,9 +836,8 @@ impl PrinterApp {
             ))
             .child(
                 button_row().child(
-                    Button::new("default-antialias")
+                    choice_button("default-antialias", self.draft.antialias)
                         .outline()
-                        .selected(self.draft.antialias)
                         .disabled(disabled)
                         .label(self.text(if self.draft.antialias {
                             Text::AntialiasOn
@@ -921,15 +857,19 @@ impl PrinterApp {
                     panel.child(field(
                         self.text(Text::PngScale),
                         button_row().children((1..=4u32).map(|scale| {
-                            Button::new(("default-png-scale", scale as usize))
-                                .outline()
-                                .label(format!("{scale}×"))
-                                .selected(self.draft.png_scale == scale)
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |app, _, _, cx| {
+                            choice_button(
+                                ("default-png-scale", scale as usize),
+                                self.draft.png_scale == scale,
+                            )
+                            .outline()
+                            .label(format!("{scale}×"))
+                            .disabled(disabled)
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
                                     app.draft.png_scale = scale;
                                     cx.notify();
-                                }))
+                                },
+                            ))
                         })),
                     ))
                 },
@@ -977,9 +917,8 @@ impl PrinterApp {
             )
             .child(
                 button_row().child(
-                    Button::new("autostart")
+                    choice_button("autostart", self.draft.autostart)
                         .outline()
-                        .selected(self.draft.autostart)
                         .label(if self.draft.autostart {
                             self.text(Text::AutostartOn)
                         } else {
@@ -1144,11 +1083,10 @@ impl PrinterApp {
                     ]
                     .into_iter()
                     .map(|(filter, label)| {
-                        Button::new(("jobs-filter", filter as usize))
+                        choice_button(("jobs-filter", filter as usize), self.jobs_filter == filter)
                             .small()
                             .ghost()
                             .label(label)
-                            .selected(self.jobs_filter == filter)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.jobs_filter = filter;
                                 cx.notify();
@@ -1414,6 +1352,109 @@ impl PrinterApp {
     }
 }
 
+pub(crate) fn file_icon(path: &Path) -> IconName {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        IconName::Frame
+    } else {
+        IconName::File
+    }
+}
+
+pub(crate) fn recent_list<T: 'static>(
+    files: &[PathBuf],
+    language: Language,
+    cx: &Context<T>,
+    open: impl Fn(&mut T, PathBuf, &mut Window, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .p_1()
+        .rounded_lg()
+        .bg(rgb(0xffffff))
+        .border_1()
+        .border_color(rgb(BORDER));
+    if files.is_empty() {
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_5()
+                .text_sm()
+                .child(Icon::new(IconName::Inbox).size(px(18.)))
+                .text_color(rgb(MUTED))
+                .child(language.text(Text::RecentEmptyHint)),
+        );
+    }
+    for (i, path) in files.iter().cloned().enumerate() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let open = open.clone();
+        let full_path = SharedString::from(path.to_string_lossy().into_owned());
+        list = list.child(
+            div()
+                .id(("recent", i))
+                .rounded_md()
+                .px_3()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(TINT)))
+                .child(
+                    div()
+                        .size(px(34.))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(rgb(TINT))
+                        .child(
+                            Icon::new(file_icon(&path))
+                                .size(px(17.))
+                                .text_color(rgb(ACCENT)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .truncate()
+                                .child(full_path.clone()),
+                        ),
+                )
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(full_path.clone())
+                        .max_w(px(400.))
+                        .build(w, cx)
+                })
+                .child(Icon::new(IconName::ChevronRight).text_color(rgb(MUTED)))
+                .on_click(cx.listener(move |s, _, w, cx| open(s, path.clone(), w, cx))),
+        );
+    }
+    list.into_any_element()
+}
+
 fn button_row() -> Div {
     div().flex().flex_wrap().min_w_0().gap_2()
 }
@@ -1446,16 +1487,32 @@ fn field(label: &'static str, content: impl IntoElement) -> Div {
         .child(content)
 }
 
+fn choice_button(id: impl Into<ElementId>, selected: bool) -> Button {
+    Button::new(id).selected(selected).when(selected, |b| {
+        b.text_color(rgb(ACCENT)).font_weight(FontWeight::MEDIUM)
+    })
+}
+
+fn nav_button(id: impl Into<ElementId>, compact: bool, selected: bool) -> Button {
+    Button::new(id)
+        .ghost()
+        .w_full()
+        .h(px(36.))
+        .when(compact, |b| b.px_0().justify_center())
+        .when(!compact, |b| b.px_3().justify_start())
+        .selected(selected)
+        .when(selected, |b| {
+            b.text_color(rgb(ACCENT)).font_weight(FontWeight::SEMIBOLD)
+        })
+}
+
 fn language_picker(
     current: Language,
     compact: bool,
     disabled: bool,
     choose: impl Fn(Language, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    Button::new("switch-language")
-        .ghost()
-        .w_full()
-        .justify_start()
+    nav_button("switch-language", compact, false)
         .icon(IconName::Globe)
         .tooltip(current.text(Text::InterfaceLanguage))
         .when(!compact, |button| button.label(current.name()))
@@ -1499,7 +1556,7 @@ fn banner(text: String, error: bool) -> Div {
 
 impl Render for PrinterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = window.viewport_size().width < px(1000.);
+        let nav_width = sidebar_width(window.viewport_size().width);
         let narrow = window.viewport_size().width < px(700.);
         let mut content = div().flex_1().min_w_0().min_h_0().flex().flex_col();
         if self.page != Page::Updates
@@ -1515,7 +1572,7 @@ impl Render for PrinterApp {
                     .gap_2()
                     .px_3()
                     .py_2()
-                    .bg(rgb(0xeef3ff))
+                    .bg(rgb(TINT))
                     .text_xs()
                     .child(div().flex_1().child(if self.updates.recovery.is_some() {
                         self.text(Text::VerifyInstallationHint)
@@ -1534,7 +1591,10 @@ impl Render for PrinterApp {
             );
         }
         if self.page == Page::Studio {
-            if !self.queue_installed() && !self.studio.read(cx).setup_dismissed {
+            if !self.queue_installed()
+                && !self.studio.read(cx).setup_dismissed
+                && self.studio.read(cx).is_empty()
+            {
                 content = content.child(
                     div()
                         .flex()
@@ -1543,7 +1603,7 @@ impl Render for PrinterApp {
                         .gap_2()
                         .px_3()
                         .py_2()
-                        .bg(rgb(0xeef3ff))
+                        .bg(rgb(TINT))
                         .text_xs()
                         .child(
                             div()
@@ -1580,7 +1640,12 @@ impl Render for PrinterApp {
             );
         } else {
             let page_content = match self.page {
-                Page::Recent => self.recent_files(cx),
+                Page::Recent => recent_list(
+                    &self.studio.read(cx).recent,
+                    self.preferences.language,
+                    cx,
+                    Self::open_document,
+                ),
                 Page::Setup => self.setup(narrow, cx).into_any_element(),
                 Page::Settings => self.settings(narrow, cx).into_any_element(),
                 Page::Updates => self.update_page(narrow, cx).into_any_element(),
@@ -1615,34 +1680,23 @@ impl Render for PrinterApp {
                 );
             if matches!(self.page, Page::Setup | Page::Settings | Page::Updates) {
                 body = body.child(
-                    button_row()
-                        .child(
-                            Button::new("settings-output-tab")
+                    button_row().children(
+                        [
+                            ("settings-output-tab", Page::Settings, Text::OutputDefaults),
+                            ("settings-printer-tab", Page::Setup, Text::SystemPrinter),
+                            ("settings-update-tab", Page::Updates, Text::SoftwareUpdate),
+                        ]
+                        .into_iter()
+                        .map(|(id, page, title)| {
+                            choice_button(id, self.page == page)
                                 .ghost()
-                                .selected(self.page == Page::Settings)
-                                .label(self.text(Text::OutputDefaults))
+                                .when(narrow, |b| b.small().compact())
+                                .label(self.text(title))
                                 .on_click(
-                                    cx.listener(|s, _, w, cx| s.change_page(Page::Settings, w, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("settings-printer-tab")
-                                .ghost()
-                                .selected(self.page == Page::Setup)
-                                .label(self.text(Text::SystemPrinter))
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.change_page(Page::Setup, w, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("settings-update-tab")
-                                .ghost()
-                                .selected(self.page == Page::Updates)
-                                .label(self.text(Text::SoftwareUpdate))
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.change_page(Page::Updates, w, cx)),
-                                ),
-                        ),
+                                    cx.listener(move |s, _, w, cx| s.change_page(page, w, cx)),
+                                )
+                        }),
+                    ),
                 );
             }
             if let Some(notice) = &self.notice {
@@ -1778,7 +1832,7 @@ impl Render for PrinterApp {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(self.sidebar(compact, cx))
+                    .child(self.sidebar(nav_width, cx))
                     .child(content),
             )
     }

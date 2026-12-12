@@ -1,14 +1,15 @@
 use crate::{
     i18n::{Language, Message, Text},
     studio_worker::{self, Preview},
-    ui::{ScrollPageDown, ScrollPageUp, ACCENT, BORDER, MUTED},
+    ui::{sidebar_width, ScrollPageDown, ScrollPageUp, ACCENT, BORDER, MUTED, SURFACE, TEXT, TINT},
 };
 use anyhow::{ensure, Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    Disableable, IconName, Selectable, Sizable,
+    scroll::{ScrollableElement, ScrollbarAxis},
+    ActiveTheme, Disableable, IconName, Selectable, Sizable,
 };
 use labelize_printer::{
     preview_images::{self, PreviewCache, PreviewImages, PreviewKey},
@@ -1339,14 +1340,20 @@ impl Studio {
             self.fail(e, cx);
         }
     }
-    fn scroll_drawer(&self, direction: f32, cx: &mut Context<Self>) {
-        let scroll = if self.inspector_open {
-            &self.inspector_scroll
-        } else if self.layers_open {
-            &self.layers_scroll
-        } else {
+    pub(crate) fn drawer_open(&self, window: &Window) -> bool {
+        let width = window.viewport_size().width;
+        (width < px(700.) && self.inspector_open) || (width < px(1000.) && self.layers_open)
+    }
+
+    fn scroll_drawer(&self, direction: f32, window: &Window, cx: &mut Context<Self>) {
+        if !self.drawer_open(window) {
             cx.propagate();
             return;
+        }
+        let scroll = if self.inspector_open {
+            &self.inspector_scroll
+        } else {
+            &self.layers_scroll
         };
         let mut offset = scroll.offset();
         offset.y = (offset.y + direction * scroll.bounds().size.height * 0.8)
@@ -1405,6 +1412,41 @@ impl Studio {
     }
 }
 
+const PIXELS_PER_MM: f32 = 96. / 25.4;
+
+fn fit_zoom(viewport: Size<Pixels>, width_mm: f32, height_mm: f32, padding: f32) -> f32 {
+    let width = (f32::from(viewport.width) - padding).max(1.);
+    let height = (f32::from(viewport.height) - padding).max(1.);
+    (width / width_mm).min(height / height_mm) / PIXELS_PER_MM
+}
+
+// A fitted page can lie outside the manual 10–400% range. Only enable a
+// step when it actually moves in the requested direction.
+fn zoom_step(current: f32, delta: f32) -> Option<f32> {
+    let next = (current + delta).clamp(0.1, 4.);
+    ((next - current) * delta > 0.).then_some(next)
+}
+
+fn canvas_grid() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            // Screen-space guide only. It never enters the page or exported image.
+            for y in (12..f32::from(bounds.size.height) as usize).step_by(24) {
+                for x in (12..f32::from(bounds.size.width) as usize).step_by(24) {
+                    let origin = bounds.origin + point(px(x as f32), px(y as f32));
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(px(1.5), px(1.5))),
+                        rgb(0xcddcec),
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn number(value: f64) -> String {
     let s = format!("{value:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -1429,12 +1471,74 @@ fn editable_source(bytes: &[u8]) -> bool {
                 .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         })
 }
+fn scrolling_panel(id: &'static str, scroll: &ScrollHandle, content: Div) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .size_full()
+        .relative()
+        .child(
+            div()
+                .id("panel-body")
+                .size_full()
+                .track_scroll(scroll)
+                .overflow_y_scroll()
+                .child(content),
+        )
+        .vertical_scrollbar(scroll)
+        .into_any_element()
+}
+
 fn section(title: &'static str) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(MUTED))
         .child(title)
+}
+
+fn panel_heading(icon: IconName, title: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT))
+        .child(
+            gpui_component::Icon::new(icon)
+                .size(px(15.))
+                .text_color(rgb(ACCENT)),
+        )
+        .child(title)
+}
+
+fn segments() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(8.))
+        .bg(rgb(SURFACE))
+}
+
+fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .px_0()
+        .rounded(px(5.))
+        .flex_1()
+        .min_w_0()
+        .label(label)
+        .selected(selected)
+        .when(selected, |b| {
+            b.bg(rgb(0xffffff))
+                .border_color(rgb(BORDER))
+                .text_color(rgb(ACCENT))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
 }
 
 impl Studio {
@@ -1493,23 +1597,26 @@ impl Studio {
         let mut content = div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .p_4()
-            .child(section(self.t(Text::PageSettings)))
+            .child(panel_heading(IconName::File, self.t(Text::PageSettings)))
             .child(
                 field_row()
                     .child(self.field(0, self.t(Text::WidthMm)))
                     .child(self.field(1, self.t(Text::HeightMm))),
             )
-            .child(row().children([8, 12].into_iter().map(|dpmm| {
-                Button::new(("document-dpmm", dpmm as usize))
-                    .small()
-                    .label(format!("{dpmm} dpmm"))
-                    .selected(self.options.dpmm == dpmm)
-                    .on_click(cx.listener(move |s, _, _, cx| {
+            .child(segments().children([8, 12].into_iter().map(|dpmm| {
+                segment(
+                    ("document-dpmm", dpmm as usize),
+                    format!("{dpmm} dpmm"),
+                    self.options.dpmm == dpmm,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.options.dpmm != dpmm {
                         s.options.dpmm = dpmm;
                         s.render_options_changed(cx);
-                    }))
+                    }
+                }))
             })));
         if self.parameter_mode {
             content = content.child(self.record_panel());
@@ -1522,16 +1629,16 @@ impl Studio {
                         .child(self.t(Text::FileMediaHelp)),
                 )
                 .child(
-                    row().children(DocumentKind::LANGUAGES.into_iter().enumerate().map(
+                    segments().children(DocumentKind::LANGUAGES.into_iter().enumerate().map(
                         |(i, kind)| {
-                            Button::new(("file-language", i))
-                                .small()
-                                .ghost()
-                                .label(kind.name())
-                                .selected(self.kind == kind)
+                            segment(("file-language", i), kind.name(), self.kind == kind)
+                                .xsmall()
+                                .h_6()
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.kind = kind;
-                                    s.changed(cx);
+                                    if s.kind != kind {
+                                        s.kind = kind;
+                                        s.changed(cx);
+                                    }
                                 }))
                         },
                     )),
@@ -1551,7 +1658,10 @@ impl Studio {
         }
         content = content
             .child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(section(self.t(Text::ExportSection)))
+            .child(panel_heading(
+                IconName::ArrowDown,
+                self.t(Text::ExportSection),
+            ))
             .when(self.design.is_some(), |panel| {
                 panel.child(
                     Button::new("export-print-template")
@@ -1562,7 +1672,7 @@ impl Studio {
                 )
             })
             .child(
-                row().children(
+                segments().children(
                     [
                         (OutputFormat::Pdf, "PDF"),
                         (OutputFormat::Png, "PNG"),
@@ -1575,10 +1685,7 @@ impl Studio {
                     })
                     .enumerate()
                     .map(|(i, (format, label))| {
-                        Button::new(("export-format", i))
-                            .flex_1()
-                            .label(label)
-                            .selected(self.options.format == format)
+                        segment(("export-format", i), label, self.options.format == format)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.options.format == format {
                                     return;
@@ -1599,9 +1706,6 @@ impl Studio {
                     }),
                 ),
             )
-            .when(self.options.format != OutputFormat::Zpl, |panel| {
-                panel.child(self.render_controls(cx))
-            })
             .child(
                 div()
                     .text_xs()
@@ -1612,24 +1716,33 @@ impl Studio {
                         OutputFormat::Zpl => self.t(Text::BitmapZplHelp),
                     }),
             )
+            .when(self.options.format != OutputFormat::Zpl, |panel| {
+                panel.child(self.render_controls(cx))
+            })
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(self.t(Text::SaveTo)),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(panel_heading(IconName::Folder, self.t(Text::SaveTo)))
+                    .child(
+                        Button::new("document-folder")
+                            .debug_selector(|| "document-folder".into())
+                            .xsmall()
+                            .h_6()
+                            .ghost()
+                            .text_color(rgb(ACCENT))
+                            .label(self.t(Text::ChangeFolder))
+                            .tooltip(self.options.output_dir.to_string_lossy().into_owned())
+                            .on_click(cx.listener(|s, _, w, cx| s.folder(w, cx))),
+                    ),
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(13.))
                     .overflow_hidden()
                     .child(self.options.output_dir.to_string_lossy().into_owned()),
-            )
-            .child(
-                Button::new("document-folder")
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .label(self.t(Text::ChangeFolder))
-                    .on_click(cx.listener(|s, _, w, cx| s.folder(w, cx))),
             )
             .child(
                 div()
@@ -1652,25 +1765,42 @@ impl Studio {
                         .on_click(cx.listener(|s, _, w, cx| s.relink(w, cx))),
                 );
         }
-        div()
-            .id("document-inspector-scroll")
-            .track_scroll(&self.inspector_scroll)
-            .h_full()
-            .overflow_y_scroll()
-            .child(content)
-            .into_any_element()
+        scrolling_panel("document-inspector-scroll", &self.inspector_scroll, content)
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::i18n::Text;
         div()
             .flex()
             .flex_col()
             .gap_2()
             .min_w_0()
-            .child(section(self.language.text(Text::RenderMode)))
             .child(
-                row().children(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section(self.t(Text::RenderMode)))
+                    .child(
+                        Button::new("document-antialias")
+                            .small()
+                            .compact()
+                            .child(div().text_xs().child(self.t(if self.options.antialias {
+                                Text::AntialiasOn
+                            } else {
+                                Text::AntialiasOff
+                            })))
+                            .selected(self.options.antialias)
+                            .when(self.options.antialias, |b| {
+                                b.icon(IconName::Check).text_color(rgb(ACCENT))
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.options.antialias = !s.options.antialias;
+                                s.render_options_changed(cx);
+                            })),
+                    ),
+            )
+            .child(
+                segments().children(
                     [
                         (RenderMode::Raster, Text::RasterMode),
                         (RenderMode::Vector, Text::VectorMode),
@@ -1678,52 +1808,40 @@ impl Studio {
                     .into_iter()
                     .enumerate()
                     .map(|(i, (mode, label))| {
-                        Button::new(("document-render-mode", i))
-                            .small()
-                            .flex_1()
-                            .label(self.language.text(label))
-                            .selected(self.options.render_mode == mode)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.options.render_mode != mode {
-                                    s.options.render_mode = mode;
-                                    s.render_options_changed(cx);
-                                }
-                            }))
+                        segment(
+                            ("document-render-mode", i),
+                            self.t(label),
+                            self.options.render_mode == mode,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.options.render_mode != mode {
+                                s.options.render_mode = mode;
+                                s.render_options_changed(cx);
+                            }
+                        }))
                     }),
                 ),
-            )
-            .child(
-                Button::new("document-antialias")
-                    .small()
-                    .label(self.language.text(if self.options.antialias {
-                        Text::AntialiasOn
-                    } else {
-                        Text::AntialiasOff
-                    }))
-                    .selected(self.options.antialias)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.options.antialias = !s.options.antialias;
-                        s.render_options_changed(cx);
-                    })),
             )
             .when(
                 self.options.render_mode == RenderMode::Vector
                     && self.options.format == OutputFormat::Png,
                 |panel| {
                     panel
-                        .child(section(self.language.text(Text::PngScale)))
-                        .child(row().children((1..=4u32).map(|scale| {
-                            Button::new(("document-png-scale", scale as usize))
-                                .small()
-                                .flex_1()
-                                .label(format!("{scale}×"))
-                                .selected(self.options.png_scale == scale)
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                        .child(section(self.t(Text::PngScale)))
+                        .child(segments().children((1..=4u32).map(|scale| {
+                            segment(
+                                ("document-png-scale", scale as usize),
+                                format!("{scale}×"),
+                                self.options.png_scale == scale,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
                                     if s.options.png_scale != scale {
                                         s.options.png_scale = scale;
                                         s.render_options_changed(cx);
                                     }
-                                }))
+                                },
+                            ))
                         })))
                 },
             )
@@ -1747,8 +1865,9 @@ impl Studio {
             .flex_col()
             .gap_3()
             .p_3()
-            .child(section(self.t(Text::AddObject)));
-        let mut tools = div().grid().grid_cols(2).gap_2();
+            .pr_4()
+            .child(panel_heading(IconName::Plus, self.t(Text::AddObject)));
+        let mut tools = field_row().gap(px(6.));
         for (i, kind) in [
             ObjectKind::Text,
             ObjectKind::Rectangle,
@@ -1761,57 +1880,98 @@ impl Studio {
             tools = tools.child(
                 Button::new(("add-object", i))
                     .small()
+                    .compact()
                     .label(self.object_name(kind))
                     .on_click(cx.listener(move |s, _, w, cx| s.add(kind, w, cx))),
             );
         }
-        content = content.child(tools).child(
-            Button::new("add-image")
-                .small()
-                .icon(IconName::Plus)
-                .label(self.t(Text::AddImage))
-                .disabled(self.loading)
-                .on_click(cx.listener(|s, _, w, cx| s.pick_file(1, w, cx))),
-        );
-        content = content
-            .child(section(self.t(Text::Barcodes)))
+        tools = tools
             .child(
-                div().grid().grid_cols(2).gap_2().children(
-                    ObjectKind::BARCODES
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, kind)| {
-                            Button::new(("add-barcode", i))
-                                .small()
-                                .label(self.object_name(kind))
-                                .on_click(cx.listener(move |s, _, w, cx| s.add(kind, w, cx)))
-                        }),
-                ),
+                Button::new("add-image")
+                    .small()
+                    .compact()
+                    .label(self.t(Text::AddImage))
+                    .disabled(self.loading)
+                    .on_click(cx.listener(|s, _, w, cx| s.pick_file(1, w, cx))),
             )
-            .child(section(self.t(Text::Layers)));
+            .child(
+                Button::new("import-font")
+                    .small()
+                    .px_0()
+                    .label(self.t(Text::ImportFont))
+                    .disabled(self.loading)
+                    .on_click(cx.listener(|s, _, w, cx| s.pick_file(2, w, cx))),
+            );
+        content =
+            content
+                .child(tools)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(self.t(Text::ImportCjkFont)),
+                )
+                .child(div().h(px(1.)).bg(rgb(BORDER)))
+                .child(panel_heading(IconName::Frame, self.t(Text::Barcodes)))
+                .child(
+                    field_row().gap(px(6.)).children(
+                        ObjectKind::BARCODES
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, kind)| {
+                                Button::new(("add-barcode", i))
+                                    .small()
+                                    .compact()
+                                    .label(self.object_name(kind))
+                                    .on_click(cx.listener(move |s, _, w, cx| s.add(kind, w, cx)))
+                            }),
+                    ),
+                )
+                .child(div().h(px(1.)).bg(rgb(BORDER)));
         if let Some(d) = &self.design {
+            content = content.child(
+                panel_heading(IconName::GalleryVerticalEnd, self.t(Text::Layers)).child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(d.objects.len().to_string()),
+                ),
+            );
+            let mut layers = div().flex().flex_col().gap_1();
             for (i, o) in d.objects.iter().enumerate().rev() {
-                content = content.child(
+                let kind = self.object_name(o.kind);
+                let name = if o.style.name.is_empty() {
+                    format!("{:02}  {kind}", i + 1)
+                } else {
+                    o.style.name.clone()
+                };
+                let selected = self.selected == Some(i);
+                layers = layers.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
                         .min_w_0()
+                        .rounded_md()
+                        .when(selected, |d| d.bg(rgb(TINT)))
                         .child(
                             Button::new(("layer", i))
                                 .ghost()
                                 .small()
+                                .compact()
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .justify_start()
-                                .selected(self.selected == Some(i))
-                                .label(if o.style.name.is_empty() {
-                                    format!("{:02}  {}", i + 1, self.object_name(o.kind))
-                                } else {
-                                    o.style.name.clone()
+                                .selected(selected)
+                                .when(selected, |b| {
+                                    b.text_color(rgb(ACCENT)).font_weight(FontWeight::SEMIBOLD)
                                 })
-                                .tooltip(self.object_name(o.kind))
+                                .tooltip(if o.style.name.is_empty() {
+                                    kind.to_owned()
+                                } else {
+                                    format!("{name} · {kind}")
+                                })
+                                .child(div().truncate().text_size(px(13.)).child(name))
                                 .on_click(cx.listener(move |s, _, w, cx| s.select(i, w, cx))),
                         )
                         .child(
@@ -1830,7 +1990,9 @@ impl Studio {
                         )
                         .child(
                             Button::new(("layer-lock", i))
-                                .small()
+                                .xsmall()
+                                .h_6()
+                                .w(px(52.))
                                 .ghost()
                                 .label(if o.style.locked {
                                     self.t(Text::Unlock)
@@ -1838,6 +2000,7 @@ impl Studio {
                                     self.t(Text::Lock)
                                 })
                                 .selected(o.style.locked)
+                                .when(o.style.locked, |b| b.text_color(rgb(ACCENT)))
                                 .tooltip(self.t(Text::ToggleLock))
                                 .on_click(
                                     cx.listener(move |s, _, w, cx| s.layer_flag(i, true, w, cx)),
@@ -1845,31 +2008,87 @@ impl Studio {
                         ),
                 );
             }
+            if !d.objects.is_empty() {
+                content = content.child(layers);
+            }
         }
-        content = content
-            .child(
-                Button::new("import-font")
-                    .small()
-                    .ghost()
-                    .label(self.t(Text::ImportFont))
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|s, _, w, cx| s.pick_file(2, w, cx))),
-            )
+        scrolling_panel("document-layers-scroll", &self.layers_scroll, content)
+    }
+    fn zoom_button(&self, increase: bool, zoom: f32, cx: &mut Context<Self>) -> Button {
+        let (id, icon, label, delta) = if increase {
+            ("zoom-in", IconName::Plus, Text::ZoomIn, 0.1)
+        } else {
+            ("zoom-out", IconName::Minus, Text::ZoomOut, -0.1)
+        };
+        let next = zoom_step(zoom, delta);
+        Button::new(id)
+            .small()
+            .ghost()
+            .icon(icon)
+            .tooltip(self.t(label))
+            .disabled(next.is_none() || self.display.is_none())
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.zoom = next;
+                s.persist_version += 1;
+                cx.notify();
+            }))
+    }
+
+    pub fn page_info(&self) -> Div {
+        let pages = self.preview.as_ref().map_or(&[][..], |p| &p.pages[..]);
+        let dimensions = pages.get(self.page).map_or_else(
+            || {
+                format!(
+                    "{} × {} mm",
+                    number(self.options.width_mm),
+                    number(self.options.height_mm)
+                )
+            },
+            |p| {
+                format!(
+                    "{} × {} mm  ·  {} × {} px",
+                    number(p.width_mm),
+                    number(p.height_mm),
+                    p.width,
+                    p.height
+                )
+            },
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(self.t(Text::ImportCjkFont)),
-            );
-        div()
-            .id("document-layers-scroll")
-            .track_scroll(&self.layers_scroll)
-            .h_full()
-            .overflow_y_scroll()
-            .child(content)
-            .into_any_element()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(TINT))
+                    .text_color(rgb(ACCENT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if self.parameter_mode {
+                        format!(
+                            "{} · {} dpmm",
+                            self.template_language.name(),
+                            self.options.dpmm
+                        )
+                    } else {
+                        self.kind.name().to_owned()
+                    }),
+            )
+            .child(div().flex_1().truncate().child(dimensions))
+            .when(pages.len() > 1, |d| {
+                d.child(
+                    div()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(rgb(BORDER))
+                        .child(format!("{} / {}", self.page + 1, pages.len())),
+                )
+            })
     }
-    fn preview_canvas(&self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+
+    fn preview_canvas(&self, zoom: f32, padding: f32, cx: &mut Context<Self>) -> AnyElement {
         let mut area = div()
             .id("label-canvas-scroll")
             .size_full()
@@ -1878,10 +2097,7 @@ impl Studio {
         if let Some(display) = &self.display {
             let image = &display.image;
             let page = &display.page;
-            let padding = if height < 220. { 16. } else { 48. };
-            let fit = ((width - padding).max(1.) / page.width_mm as f32)
-                .min((height - padding).max(1.) / page.height_mm as f32);
-            let scale = self.zoom.map_or(fit, |z| z * 96. / 25.4);
+            let scale = zoom * PIXELS_PER_MM;
             let w = page.width_mm as f32 * scale;
             let h = page.height_mm as f32 * scale;
             let mut canvas = div()
@@ -1912,9 +2128,9 @@ impl Studio {
                             .when(!o.style.locked, |d| d.cursor_move())
                             .border_1()
                             .border_color(if self.selected == Some(i) {
-                                rgba(0x315efbff)
+                                rgb(ACCENT)
                             } else {
-                                rgba(0x315efb00)
+                                rgba(0)
                             })
                             .when(self.selected == Some(i) && !o.style.locked, |d| {
                                 d.child(
@@ -1930,9 +2146,10 @@ impl Studio {
                                 .child(
                                     div()
                                         .absolute()
-                                        .size(px(6.))
-                                        .bottom(px(-3.))
-                                        .right(px(-3.))
+                                        .size(px(9.))
+                                        .rounded(px(2.))
+                                        .bottom(px(-5.))
+                                        .right(px(-5.))
                                         .bg(rgb(0xffffff))
                                         .border_1()
                                         .border_color(rgb(ACCENT))
@@ -2019,7 +2236,10 @@ impl Studio {
                     .text_color(rgb(MUTED))
                     .child(gpui_component::Icon::new(IconName::File).size(px(32.)))
                     .child(div().text_sm().child(
-                        if self.rendering.is_running() || self.image_loading {
+                        if self.rendering.is_running()
+                            || self.image_loading
+                            || (self.stale && self.preview_error.is_none())
+                        {
                             self.t(Text::RenderingPreview)
                         } else {
                             self.t(Text::EmptyPreview)
@@ -2027,7 +2247,15 @@ impl Studio {
                     )),
             );
         }
-        area.into_any_element()
+        div()
+            .id("preview-viewport")
+            .size_full()
+            .relative()
+            .child(area)
+            .when(self.zoom.is_some(), |d| {
+                d.scrollbar(&self.canvas_scroll, ScrollbarAxis::Both)
+            })
+            .into_any_element()
     }
 }
 impl Render for Studio {
@@ -2056,7 +2284,7 @@ impl Render for Studio {
         let wide = width >= 1000.;
         let inspector_width = 260.;
         let layers_width = 224.;
-        let sidebar = if width >= 1000. { 188. } else { 56. };
+        let sidebar = f32::from(sidebar_width(window.viewport_size().width));
         let canvas_width = width
             - sidebar
             - if narrow { 0. } else { inspector_width }
@@ -2065,6 +2293,22 @@ impl Render for Studio {
             } else {
                 0.
             };
+        let viewport = if self.canvas_size.width > px(0.) && self.canvas_size.height > px(0.) {
+            self.canvas_size
+        } else {
+            size(px(canvas_width), px((height - 240.).max(1.)))
+        };
+        let padding = if viewport.height < px(220.) { 16. } else { 48. };
+        let current_zoom = self.zoom.unwrap_or_else(|| {
+            self.display.as_ref().map_or(1., |d| {
+                fit_zoom(
+                    viewport,
+                    d.page.width_mm as f32,
+                    d.page.height_mm as f32,
+                    padding,
+                )
+            })
+        });
         let page_count = self.preview.as_ref().map_or(0, |p| p.pages.len());
         let mut toolbar = div()
             .flex()
@@ -2072,24 +2316,29 @@ impl Render for Studio {
             .justify_between()
             .gap_2()
             .h(px(if short { 36. } else { 44. }))
-            .px_3()
+            .px_2()
             .flex_shrink_0()
             .bg(rgb(0xffffff))
             .border_b_1()
             .border_color(rgb(BORDER));
         let mut modes = div().flex().items_center().gap_1();
-        if self.design.is_some() {
+        if let Some(design) = &self.design {
+            let can_preview =
+                self.parameter_mode || design.objects.iter().any(|o| o.variable && o.style.visible);
+            let compact = canvas_width < 460.;
             modes = modes.child(
                 Button::new("parameter-preview")
                     .small()
-                    .label(self.t(Text::ParameterPreview))
+                    .compact()
+                    .tooltip(self.t(if can_preview {
+                        Text::ParameterPreview
+                    } else {
+                        Text::BindVisibleField
+                    }))
+                    .when(compact, |b| b.icon(IconName::Eye))
+                    .when(!compact, |b| b.label(self.t(Text::ParameterPreview)))
                     .selected(self.parameter_mode)
-                    .disabled(
-                        !self.parameter_mode
-                            && !self.design.as_ref().is_some_and(|d| {
-                                d.objects.iter().any(|o| o.variable && o.style.visible)
-                            }),
-                    )
+                    .disabled(!can_preview)
                     .on_click(cx.listener(|s, _, w, cx| s.toggle_parameters(w, cx))),
             );
         }
@@ -2097,9 +2346,13 @@ impl Render for Studio {
             if !wide {
                 modes = modes.child(
                     Button::new("toggle-layers")
+                        .debug_selector(|| "toggle-layers".into())
                         .small()
                         .ghost()
                         .icon(IconName::GalleryVerticalEnd)
+                        .compact()
+                        .label(self.t(Text::Layers))
+                        .tooltip(self.t(Text::AddObject))
                         .selected(self.layers_open)
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.focus.focus(w);
@@ -2129,94 +2382,76 @@ impl Render for Studio {
                         .on_click(cx.listener(|s, _, w, cx| s.history(true, w, cx))),
                 );
         } else if self.design.is_none() && !self.parameter_mode {
-            modes = modes
+            modes = segments()
+                .w(px(158.))
+                .items_center()
                 .child(
-                    Button::new("preview-mode")
-                        .small()
-                        .ghost()
-                        .label(self.t(Text::Preview))
-                        .selected(!self.source_mode)
-                        .on_click(cx.listener(|s, _, w, cx| {
+                    segment("preview-mode", self.t(Text::Preview), !self.source_mode).on_click(
+                        cx.listener(|s, _, w, cx| {
                             s.focus.focus(w);
                             s.source_mode = false;
                             s.persist_version += 1;
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 )
                 .child(
-                    Button::new("source-mode")
-                        .small()
-                        .ghost()
-                        .label(self.t(Text::Source))
-                        .selected(self.source_mode)
-                        .on_click(cx.listener(|s, _, w, cx| {
+                    segment("source-mode", self.t(Text::Source), self.source_mode).on_click(
+                        cx.listener(|s, _, w, cx| {
                             s.source_mode = true;
                             s.focus_editor(w, cx);
                             s.persist_version += 1;
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 );
         }
-        let zoom =
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    Button::new("zoom-out")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Minus)
-                        .tooltip(self.t(Text::ZoomOut))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.zoom = Some((s.zoom.unwrap_or(1.) - 0.1).max(0.1));
-                            s.persist_version += 1;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("zoom-fit")
-                        .small()
-                        .ghost()
-                        .label(self.zoom.map_or_else(
-                            || self.t(Text::Fit).into(),
-                            |z| format!("{:.0}%", z * 100.),
-                        ))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.zoom = None;
-                            s.canvas_scroll.set_offset(Point::default());
-                            s.persist_version += 1;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("zoom-in")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .tooltip(self.t(Text::ZoomIn))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.zoom = Some((s.zoom.unwrap_or(1.) + 0.1).min(4.));
-                            s.persist_version += 1;
-                            cx.notify();
-                        })),
-                )
-                .when(narrow, |d| {
-                    d.child(
-                        Button::new("toggle-inspector")
+        let zoom = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(!self.source_mode, |d| {
+                d.child(self.zoom_button(false, current_zoom, cx))
+                    .child(
+                        Button::new("zoom-fit")
                             .small()
                             .ghost()
-                            .icon(IconName::Settings2)
-                            .selected(self.inspector_open)
-                            .tooltip(self.t(Text::PropertiesAndExport))
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.focus.focus(w);
-                                s.inspector_open = !s.inspector_open;
-                                s.layers_open = false;
+                            .compact()
+                            .min_w(px(56.))
+                            .icon(IconName::Frame)
+                            .tooltip(self.t(Text::FitToCanvas))
+                            .when(self.zoom.is_none(), |b| b.text_color(rgb(ACCENT)))
+                            .label(if self.display.is_some() {
+                                format!("{:.0}%", current_zoom * 100.)
+                            } else {
+                                self.t(Text::Fit).to_owned()
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.zoom = None;
+                                s.canvas_scroll.set_offset(Point::default());
+                                s.persist_version += 1;
                                 cx.notify();
                             })),
                     )
-                });
+                    .child(self.zoom_button(true, current_zoom, cx))
+            })
+            .when(narrow, |d| {
+                d.child(
+                    Button::new("toggle-inspector")
+                        .debug_selector(|| "toggle-inspector".into())
+                        .small()
+                        .ghost()
+                        .icon(IconName::Settings2)
+                        .selected(self.inspector_open)
+                        .tooltip(self.t(Text::PropertiesAndExport))
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.focus.focus(w);
+                            s.inspector_open = !s.inspector_open;
+                            s.layers_open = false;
+                            cx.notify();
+                        })),
+                )
+            });
         toolbar = toolbar.child(modes).child(zoom);
         let canvas = if self.source_mode && self.design.is_none() {
             if self.editable {
@@ -2224,7 +2459,12 @@ impl Render for Studio {
                     .size_full()
                     .p_4()
                     .bg(rgb(0xffffff))
-                    .child(Input::new(&self.editor).size_full())
+                    .child(
+                        Input::new(&self.editor)
+                            .size_full()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(cx.theme().mono_font_size),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -2236,19 +2476,7 @@ impl Render for Studio {
                     .into_any_element()
             }
         } else {
-            self.preview_canvas(
-                if self.canvas_size.width > px(0.) {
-                    f32::from(self.canvas_size.width)
-                } else {
-                    canvas_width
-                },
-                if self.canvas_size.height > px(0.) {
-                    f32::from(self.canvas_size.height)
-                } else {
-                    height - 350.
-                },
-                cx,
-            )
+            self.preview_canvas(current_zoom, padding, cx)
         };
         let mut center = div()
             .flex()
@@ -2264,6 +2492,8 @@ impl Render for Studio {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
+                .bg(rgb(SURFACE))
+                .when(!self.source_mode, |d| d.child(canvas_grid()))
                 .child(canvas)
                 .child(
                     gpui::canvas(
@@ -2283,7 +2513,10 @@ impl Render for Studio {
                     .inset_0(),
                 )
                 .when(
-                    self.stale || self.image_loading || self.preview_error.is_some(),
+                    self.preview_error.is_some()
+                        || (!self.source_mode
+                            && self.display.is_some()
+                            && (self.stale || self.image_loading)),
                     |area| {
                         area.child(
                             div()
@@ -2306,7 +2539,7 @@ impl Render for Studio {
                                 .bg(rgb(if self.preview_error.is_some() {
                                     0xfff0f0
                                 } else {
-                                    0xeef3ff
+                                    TINT
                                 }))
                                 .child(if let Some(e) = &self.preview_error {
                                     self.language.format(
@@ -2320,9 +2553,9 @@ impl Render for Studio {
                     },
                 ),
         );
-        if page_count > 0 && !self.source_mode {
+        if page_count > 1 && !self.source_mode {
             let mut pages = div()
-                .h(px(if short { 32. } else { 84. }))
+                .h(px(if short { 32. } else { 76. }))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -2331,7 +2564,7 @@ impl Render for Studio {
                 .px_2()
                 .border_t_1()
                 .border_color(rgb(BORDER))
-                .bg(rgb(0xfafdff))
+                .bg(rgb(0xffffff))
                 .child(
                     Button::new("previous-page")
                         .small()
@@ -2370,8 +2603,8 @@ impl Render for Studio {
                     div()
                         .id(("page-thumbnail", i))
                         .cursor_pointer()
-                        .w(px(40.))
-                        .h(px(68.))
+                        .w(px(44.))
+                        .h(px(64.))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -2380,17 +2613,18 @@ impl Render for Studio {
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(if i == self.page { ACCENT } else { BORDER }))
-                        .bg(rgb(0xffffff))
+                        .bg(rgb(if i == self.page { TINT } else { 0xffffff }))
+                        .hover(|d| d.border_color(rgb(ACCENT)))
                         .child(
                             img(image.clone())
                                 .w(px(29.))
-                                .h(px(44.))
+                                .h(px(38.))
                                 .object_fit(ObjectFit::Contain),
                         )
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(if i == self.page { ACCENT } else { MUTED }))
                                 .child((i + 1).to_string()),
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -2446,7 +2680,7 @@ impl Render for Studio {
                     .child(self.inspector(cx)),
             );
         }
-        if narrow && self.inspector_open || !wide && self.layers_open {
+        if self.drawer_open(window) {
             let inspector = self.inspector_open;
             content = content
                 .child(
@@ -2511,12 +2745,12 @@ impl Render for Studio {
                         })),
                 );
         }
-        let root = div()
+        div()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|s, _: &ScrollPageDown, _, cx| s.scroll_drawer(-1., cx)))
-            .on_action(cx.listener(|s, _: &ScrollPageUp, _, cx| s.scroll_drawer(1., cx)))
+            .on_action(cx.listener(|s, _: &ScrollPageDown, w, cx| s.scroll_drawer(-1., w, cx)))
+            .on_action(cx.listener(|s, _: &ScrollPageUp, w, cx| s.scroll_drawer(1., w, cx)))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" && (s.inspector_open || s.layers_open) {
+                if e.keystroke.key == "escape" && s.drawer_open(w) {
                     s.inspector_open = false;
                     s.layers_open = false;
                     s.focus.focus(w);
@@ -2554,54 +2788,32 @@ impl Render for Studio {
             .min_w_0()
             .min_h_0()
             .child(content)
-            .children(self.operation_notice(short, cx));
-        root.child(
-            div()
-                .h(px(26.))
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(0xffffff))
-                .text_size(px(11.))
-                .text_color(rgb(MUTED))
-                .child(format!(
-                    "{} · {}",
-                    if self.parameter_mode {
-                        format!(
-                            "{} · {} dpmm",
-                            self.template_language.name(),
-                            self.options.dpmm
-                        )
-                    } else {
-                        self.kind.name().to_owned()
-                    },
-                    self.preview
-                        .as_ref()
-                        .and_then(|p| p.pages.get(self.page))
-                        .map_or_else(
-                            || format!(
-                                "{} × {} mm",
-                                number(self.options.width_mm),
-                                number(self.options.height_mm)
-                            ),
-                            |p| format!(
-                                "{} × {} mm · {} × {} px",
-                                number(p.width_mm),
-                                number(p.height_mm),
-                                p.width,
-                                p.height
-                            )
-                        )
-                ))
-                .child(format!(
-                    "{} / {}",
-                    if page_count == 0 { 0 } else { self.page + 1 },
-                    page_count
-                )),
-        )
+            .children(self.operation_notice(short, cx))
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::{fit_zoom, zoom_step};
+    use gpui::{px, size};
+
+    #[test]
+    fn fit_respects_both_edges_and_zoom_starts_at_the_displayed_scale() {
+        for (width, height, expected) in [(240., 144., 0.5), (432., 528., 2.)] {
+            let fitted = fit_zoom(size(px(width), px(height)), 50.8, 50.8, 48.);
+            assert!((fitted - expected).abs() < 1e-5);
+            assert!(zoom_step(fitted, 0.1).unwrap() > fitted);
+            assert!(zoom_step(fitted, -0.1).unwrap() < fitted);
+        }
+    }
+
+    #[test]
+    fn manual_zoom_never_reverses_at_or_beyond_limits() {
+        for (low, high) in [(0.1, 4.), (0.04, 6.)] {
+            assert_eq!(zoom_step(low, -0.1), None);
+            assert_eq!(zoom_step(high, 0.1), None);
+            assert!((0.1..=4.).contains(&zoom_step(low, 0.1).unwrap()));
+            assert!((0.1..=4.).contains(&zoom_step(high, -0.1).unwrap()));
+        }
     }
 }

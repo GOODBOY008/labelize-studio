@@ -2,12 +2,13 @@ use crate::{
     i18n::{Language, Message, Text},
     studio::Studio,
     studio_worker::Preview,
-    ui::{ACCENT, BORDER, MUTED},
+    ui::{self, ACCENT, BORDER, MUTED, SURFACE, TEXT, TINT},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
-    Disableable, IconName, Sizable,
+    tooltip::Tooltip,
+    Disableable, Icon, IconName, Selectable, Sizable,
 };
 use labelize_printer::{
     preview_images::PreviewCache,
@@ -254,9 +255,10 @@ impl Workbench {
         self.activate(&id, window, cx);
     }
     fn activate(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.iter().any(|t| t.read(cx).id == id) {
+        let Some(index) = self.tabs.iter().position(|t| t.read(cx).id == id) else {
             return;
-        }
+        };
+        self.tab_scroll.scroll_to_item(index);
         let changed = self.active.as_deref() != Some(id);
         self.active = Some(id.into());
         self.queue.activate(self.active.clone());
@@ -283,6 +285,8 @@ impl Workbench {
             .position(|t| t.read(cx).id == id)
             .unwrap_or(0);
         self.queue.cancel(id);
+        self.menu = false;
+        self.documents_menu = false;
         self.tabs.retain(|t| t.read(cx).id != id);
         self.versions.remove(id);
         if self.active.as_deref() == Some(id) {
@@ -535,136 +539,260 @@ impl Workbench {
         let id = self.tabs[i].read(cx).id.clone();
         self.activate(&id, window, cx);
     }
-    pub fn recent_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().flex().flex_col().gap_1();
-        if self.recent.is_empty() {
-            list = list.child(
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    fn start_page(&self, narrow: bool, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = narrow || short;
+        let intro = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(
                 div()
-                    .p_4()
+                    .text_size(px(if compact { 21. } else { 27. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.t(Text::StartWithLabel)),
+            )
+            .child(
+                div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(self.t(Text::NoRecentFiles)),
-            );
-        }
-        for (i, path) in self.recent.iter().enumerate() {
-            let path = path.clone();
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            list = list.child(
+                    .child(self.t(Text::OpenOrDesignHint)),
+            )
+            .child(
                 div()
-                    .id(("recent-file", i))
-                    .p_3()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .hover(|d| d.bg(rgb(0xeef3ff)))
                     .flex()
-                    .items_center()
+                    .flex_wrap()
                     .gap_3()
-                    .child(gpui_component::Icon::new(IconName::File).text_color(rgb(ACCENT)))
+                    .mt(if compact { px(4.) } else { px(12.) })
+                    .child(
+                        Button::new("empty-open")
+                            .primary()
+                            .icon(IconName::FolderOpen)
+                            .label(self.t(Text::OpenFileDialog))
+                            .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
+                    )
+                    .child(
+                        Button::new("empty-new")
+                            .debug_selector(|| "empty-new".into())
+                            .icon(IconName::Plus)
+                            .label(self.t(Text::NewDesign))
+                            .disabled(self.restoring)
+                            .on_click(cx.listener(|s, _, w, cx| s.new_design(w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("ZPL · EPL · TSPL · CPCL · DPL · .labelize.json"),
+            );
+        div()
+            .id("empty-workspace-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(828.))
+                    .mx_auto()
+                    .px(if compact { px(16.) } else { px(32.) })
+                    .py(if compact { px(16.) } else { px(48.) })
+                    .flex()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().child(name))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(path.to_string_lossy().into_owned()),
-                            ),
+                            .flex()
+                            .items_center()
+                            .p(if compact { px(18.) } else { px(32.) })
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(0xffffff))
+                            .child(intro)
+                            .when(!compact, |d| d.child(label_illustration())),
                     )
-                    .on_click(cx.listener(move |s, _, w, cx| s.open_path(path.clone(), w, cx))),
-            );
-        }
-        list.into_any_element()
+                    .child(
+                        div()
+                            .mt_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(px(16.))
+                                    .text_color(rgb(ACCENT)),
+                            )
+                            .child(self.t(Text::RecentFiles)),
+                    )
+                    .child(ui::recent_list(
+                        &self.recent,
+                        self.language,
+                        cx,
+                        Self::open_path,
+                    )),
+            )
     }
 }
+
+// A sample label in the same selection frame as the designer. Pure decoration,
+// drawn with the workspace palette without loading a document or running the engine.
+fn label_illustration() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let rect =
+                |x, y, w, h| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+            for x in (12..228).step_by(16) {
+                for y in (8..156).step_by(16) {
+                    window.paint_quad(fill(rect(x as f32, y as f32, 2., 2.), rgb(0xd5e5fc)));
+                }
+            }
+            window.paint_quad(fill(rect(58., 40., 148., 100.), rgb(TINT)).corner_radii(px(8.)));
+            window.paint_quad(quad(
+                rect(44., 24., 148., 100.),
+                px(7.),
+                rgb(0xffffff),
+                px(1.),
+                rgb(ACCENT),
+                BorderStyle::Solid,
+            ));
+            for x in [44., 192.] {
+                for y in [24., 124.] {
+                    window.paint_quad(quad(
+                        rect(x - 3., y - 3., 7., 7.),
+                        px(1.),
+                        rgb(0xffffff),
+                        px(1.),
+                        rgb(ACCENT),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+            window.paint_quad(fill(rect(60., 42., 60., 7.), rgb(ACCENT)).corner_radii(px(2.)));
+            window.paint_quad(fill(rect(60., 56., 85., 4.), rgb(0xb3cbee)).corner_radii(px(2.)));
+            let mut x = 60.;
+            for width in [
+                3., 1., 4., 2., 2., 1., 4., 3., 1., 2., 3., 1., 1., 4., 2., 1., 3., 2., 3., 1., 4.,
+                1., 2., 4., 1., 2., 3., 2.,
+            ] {
+                window.paint_quad(fill(rect(x, 76., width, 30.), rgb(TEXT)));
+                x += width + 2.;
+            }
+        },
+    )
+    .w(px(224.))
+    .h(px(160.))
+    .flex_shrink_0()
+}
+
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width < px(700.);
         let short = window.viewport_size().height < px(500.);
         let active = self.active_tab(cx);
-        let mut tabs = div()
+        let tab_height = px(if short { 32. } else { 40. });
+        let toolbar_height = px(if short { 36. } else { 46. });
+        // GPUI scroll_to_item uses the previous frame's overflow and bounds.
+        // A restored workspace can populate the entire strip on its first frame.
+        if self.tabs.len() > 1 && self.tab_scroll.bounds().size.width == px(0.) {
+            cx.defer_in(window, |s, _, cx| {
+                if s.tab_scroll.bounds().size.width == px(0.) {
+                    return;
+                }
+                if let Some(i) = s
+                    .tabs
+                    .iter()
+                    .position(|t| Some(&t.read(cx).id) == s.active.as_ref())
+                {
+                    s.tab_scroll.scroll_to_item(i);
+                    cx.notify();
+                }
+            });
+        }
+        let tabs = div()
             .id("document-tabs-scroll")
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .child({
-                let mut row = div().flex().h_full();
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    let doc = tab.read(cx);
-                    let id = doc.id.clone();
-                    let close = tab.clone();
-                    row = row.child(
-                        div()
-                            .id(("document-tab", i))
-                            .h_full()
-                            .min_w(px(140.))
-                            .max_w(px(228.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .border_r_1()
-                            .border_b_2()
-                            .border_color(rgb(if Some(&id) == self.active.as_ref() {
-                                ACCENT
-                            } else {
-                                BORDER
-                            }))
-                            .bg(rgb(if Some(&id) == self.active.as_ref() {
-                                0xffffff
-                            } else {
-                                0xf6f8fc
-                            }))
-                            .child(
-                                gpui_component::Icon::new(IconName::File)
-                                    .size(px(14.))
-                                    .text_color(rgb(ACCENT)),
-                            )
-                            .child(div().text_sm().truncate().flex_1().child(doc.title()))
-                            .when(doc.dirty, |d| {
-                                d.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
-                            })
-                            .child(
-                                Button::new(("close-tab", i))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .tooltip(self.t(Text::CloseTab))
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        close.update(cx, |s, cx| s.request_tab_close(w, cx));
-                                    }),
-                            )
-                            .on_click(cx.listener(move |s, _, w, cx| s.activate(&id, w, cx))),
-                    );
-                }
-                row
-            });
-        if self.tabs.is_empty() {
-            tabs = tabs.child(
+            .flex()
+            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                let doc = tab.read(cx);
+                let id = doc.id.clone();
+                let close = tab.clone();
+                let current = Some(&id) == self.active.as_ref();
+                let title = doc.title();
+                let path = doc
+                    .file
+                    .as_ref()
+                    .map_or_else(|| title.clone(), |p| p.to_string_lossy().into_owned());
+                // Keep the distinctive part of long design names visible. The
+                // tooltip and document menu still show the complete filename.
+                let label = title
+                    .strip_suffix(".labelize.json")
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(title);
                 div()
-                    .px_4()
-                    .py_2()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.t(Text::Studio)),
-            );
-        }
+                    .id(("document-tab", i))
+                    .tooltip(move |w, cx| Tooltip::new(path.clone()).max_w(px(400.)).build(w, cx))
+                    .flex_shrink_0()
+                    .h_full()
+                    .min_w(px(140.))
+                    .max_w(px(228.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .border_b_2()
+                    .border_color(if current { rgb(ACCENT) } else { rgb(SURFACE) })
+                    .text_color(rgb(if current { TEXT } else { MUTED }))
+                    .when(current, |d| {
+                        d.bg(rgb(0xffffff)).font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!current, |d| {
+                        d.hover(|d| d.bg(rgb(TINT)).text_color(rgb(TEXT)))
+                    })
+                    .child(
+                        Icon::new(doc.file.as_deref().map_or(IconName::Frame, ui::file_icon))
+                            .size(px(15.))
+                            .text_color(rgb(if current { ACCENT } else { MUTED })),
+                    )
+                    .child(div().text_sm().min_w_0().truncate().flex_1().child(label))
+                    .when(doc.dirty, |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                    })
+                    .child(
+                        Button::new(("close-tab", i))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(self.t(Text::CloseTab))
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                close.update(cx, |s, cx| s.request_tab_close(w, cx));
+                            }),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.activate(&id, w, cx)))
+            }));
         let tabbar = div()
-            .h(px(40.))
+            .h(tab_height)
             .flex()
             .items_center()
             .flex_shrink_0()
-            .bg(rgb(0xf6f8fc))
+            .bg(rgb(SURFACE))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(tabs)
@@ -682,6 +810,7 @@ impl Render for Workbench {
                     .small()
                     .ghost()
                     .icon(IconName::ChevronDown)
+                    .selected(self.documents_menu)
                     .tooltip(self.t(Text::AllTabs))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.documents_menu = !s.documents_menu;
@@ -689,46 +818,37 @@ impl Render for Workbench {
                         cx.notify();
                     })),
             );
-        let mut actions = div().flex().items_center().gap_2();
-        if !narrow {
-            actions = actions
-                .child(
-                    Button::new("open-label")
-                        .small()
-                        .ghost()
-                        .icon(IconName::FolderOpen)
-                        .label(self.t(Text::OpenFile))
-                        .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
-                )
-                .child(
-                    Button::new("new-design")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .label(self.t(Text::NewDesign))
-                        .disabled(self.restoring)
-                        .on_click(cx.listener(|s, _, w, cx| s.new_design(w, cx))),
-                );
-        }
-        actions = actions
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("open-label")
+                    .small()
+                    .ghost()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(self.t(Text::OpenFile))
+                    .when(!narrow, |b| b.label(self.t(Text::OpenFile)))
+                    .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
+            )
+            .child(
+                Button::new("new-design")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .tooltip(self.t(Text::NewDesign))
+                    .when(!narrow, |b| b.label(self.t(Text::NewDesign)))
+                    .disabled(self.restoring)
+                    .on_click(cx.listener(|s, _, w, cx| s.new_design(w, cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(BORDER)))
             .child(
                 Button::new("save-label")
                     .small()
+                    .ghost()
                     .label(self.t(Text::Save))
                     .disabled(active.as_ref().is_none_or(|t| t.read(cx).is_saving()))
                     .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
-            )
-            .child(
-                Button::new("document-menu")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Ellipsis)
-                    .tooltip(self.t(Text::MoreActions))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.menu = !s.menu;
-                        s.documents_menu = false;
-                        cx.notify();
-                    })),
             );
         let format = active
             .as_ref()
@@ -738,16 +858,32 @@ impl Render for Workbench {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(if short { 40. } else { 52. }))
+            .h(toolbar_height)
             .px_3()
             .flex_shrink_0()
             .bg(rgb(0xffffff))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(actions)
+            .child(div().flex_1())
+            .child(
+                Button::new("document-menu")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Ellipsis)
+                    .selected(self.menu)
+                    .tooltip(self.t(Text::MoreActions))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.menu = !s.menu;
+                        s.documents_menu = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("export-document")
                     .small()
+                    .h(px(30.))
+                    .icon(IconName::ArrowDown)
                     .primary()
                     .label(match format {
                         OutputFormat::Pdf => self.t(Text::ExportPdf),
@@ -774,8 +910,7 @@ impl Render for Workbench {
             .flex_col()
             .min_h_0()
             .min_w_0()
-            .child(tabbar)
-            .child(toolbar);
+            .when(active.is_some(), |d| d.child(tabbar).child(toolbar));
         if let Some(error) = &self.session_error {
             root = root.child(
                 div()
@@ -843,7 +978,7 @@ impl Render for Workbench {
                     .px_3()
                     .py_1()
                     .text_xs()
-                    .bg(rgb(0xeef3ff))
+                    .bg(rgb(TINT))
                     .child(div().flex_1().child(message.to_owned()))
                     .child(
                         Button::new("dismiss-workspace-notice")
@@ -857,98 +992,63 @@ impl Render for Workbench {
                     ),
             );
         }
+        let page_info = active.as_ref().map(|tab| tab.read(cx).page_info());
         if let Some(active) = active {
             root = root.child(div().flex_1().min_h_0().min_w_0().child(active));
         } else {
+            root = root.child(self.start_page(narrow, short, cx));
+        }
+        let busy = self.restoring || !self.loading.is_empty();
+        let status = if self.restoring {
+            self.t(Text::RestoringWorkspaceProgress)
+        } else if !self.loading.is_empty() {
+            self.t(Text::OpeningFilesProgress)
+        } else if self.last_saved {
+            self.t(Text::WorkspaceSaved)
+        } else {
+            self.t(Text::DraftAutosave)
+        };
+        if page_info.is_some() || busy {
             root = root.child(
                 div()
-                    .id("empty-workspace-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(700.))
-                            .mx_auto()
-                            .px_6()
-                            .py_8()
-                            .flex()
-                            .flex_col()
-                            .gap_5()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.t(Text::StartWithLabel)),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(self.t(Text::OpenOrDesignHint)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_3()
-                                    .child(
-                                        Button::new("empty-open")
-                                            .primary()
-                                            .icon(IconName::FolderOpen)
-                                            .label(self.t(Text::OpenFileDialog))
-                                            .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
-                                    )
-                                    .child(
-                                        Button::new("empty-new")
-                                            .icon(IconName::Plus)
-                                            .label(self.t(Text::NewDesign))
-                                            .disabled(self.restoring)
-                                            .on_click(
-                                                cx.listener(|s, _, w, cx| s.new_design(w, cx)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("ZPL · EPL · TSPL · CPCL · DPL · .labelize.json"),
-                            )
-                            .child(
-                                div()
-                                    .pt_3()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.t(Text::RecentFiles)),
-                            )
-                            .child(self.recent_view(cx)),
-                    ),
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .bg(rgb(0xffffff))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .when_some(page_info, |d, info| d.child(info))
+                    .child(div().flex_1())
+                    .when(self.session_error.is_none(), |d| {
+                        d.child(
+                            div()
+                                .id("draft-status")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Icon::new(if busy {
+                                        IconName::LoaderCircle
+                                    } else if self.last_saved {
+                                        IconName::CircleCheck
+                                    } else {
+                                        IconName::Info
+                                    })
+                                    .size(px(13.)),
+                                )
+                                .when(!narrow || busy, |d| d.child(status))
+                                .when(narrow && !busy, |d| {
+                                    d.tooltip(move |w, cx| Tooltip::new(status).build(w, cx))
+                                }),
+                        )
+                    }),
             );
         }
-        root = root.child(
-            div()
-                .h(px(24.))
-                .flex_shrink_0()
-                .px_3()
-                .flex()
-                .items_center()
-                .bg(rgb(0xf9fbff))
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .text_size(px(11.))
-                .text_color(rgb(MUTED))
-                .child(if self.restoring {
-                    self.t(Text::RestoringWorkspaceProgress)
-                } else if !self.loading.is_empty() {
-                    self.t(Text::OpeningFilesProgress)
-                } else if self.last_saved {
-                    self.t(Text::WorkspaceSaved)
-                } else {
-                    self.t(Text::DraftAutosave)
-                }),
-        );
         if self.menu || self.documents_menu {
             root = root.child(div().absolute().inset_0().occlude().on_mouse_down(
                 MouseButton::Left,
@@ -962,13 +1062,11 @@ impl Render for Workbench {
             let mut menu = div()
                 .id("workspace-menu")
                 .absolute()
-                .top(px(if self.documents_menu {
-                    40.
-                } else if short {
-                    80.
+                .top(if self.documents_menu {
+                    tab_height
                 } else {
-                    92.
-                }))
+                    tab_height + toolbar_height
+                })
                 .right(px(12.))
                 .w(px(260.))
                 .max_h((window.viewport_size().height - px(150.)).min(px(320.)))
@@ -987,18 +1085,23 @@ impl Render for Workbench {
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let doc = tab.read(cx);
                     let id = doc.id.clone();
-                    menu = menu.child(
-                        Button::new(("switch-document", i))
-                            .ghost()
-                            .w_full()
-                            .justify_start()
-                            .label(format!(
-                                "{}{}",
-                                doc.title(),
-                                if doc.dirty { " •" } else { "" }
-                            ))
-                            .on_click(cx.listener(move |s, _, w, cx| s.activate(&id, w, cx))),
-                    );
+                    menu =
+                        menu.child(
+                            Button::new(("switch-document", i))
+                                .ghost()
+                                .w_full()
+                                .justify_start()
+                                .selected(self.active.as_ref() == Some(&id))
+                                .tooltip(doc.file.as_ref().map_or_else(
+                                    || doc.title(),
+                                    |p| p.to_string_lossy().into_owned(),
+                                ))
+                                .child(div().max_w(px(200.)).truncate().child(doc.title()))
+                                .when(doc.dirty, |b| {
+                                    b.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                                })
+                                .on_click(cx.listener(move |s, _, w, cx| s.activate(&id, w, cx))),
+                        );
                 }
             } else {
                 menu = menu
@@ -1054,5 +1157,94 @@ impl Render for Workbench {
                 s.open_path(path.clone(), w, cx);
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppPaths, Language, Workbench};
+    use gpui::{px, size, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    fn small_workspace(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<Workbench>, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(directory.path().to_owned()).unwrap();
+        let mut workbench = None;
+        let (_, cx) = cx.add_window_view(|w, cx| {
+            let view = cx.new(|cx| Workbench::new(paths, Language::English, w, cx));
+            view.update(cx, |s, cx| s.configure(None, w, cx));
+            workbench = Some(view.clone());
+            gpui_component::Root::new(view, w, cx)
+        });
+        // The navigation rail and title bar take 56 and 34 pixels respectively.
+        cx.simulate_resize(size(px(424.), px(326.)));
+        cx.run_until_parked();
+        (directory, workbench.unwrap(), cx)
+    }
+
+    #[gpui::test]
+    fn cycling_documents_reveals_the_active_tab(cx: &mut TestAppContext) {
+        let (_directory, workbench, cx) = small_workspace(cx);
+        let scroll = cx.update(|w, cx| {
+            workbench.update(cx, |s, cx| {
+                assert!(s.is_empty());
+                for _ in 0..5 {
+                    s.new_design(w, cx);
+                }
+                s.tab_scroll.clone()
+            })
+        });
+        cx.run_until_parked();
+        assert!(scroll.offset().x < px(0.));
+        let last = scroll.bounds_for_item(4).unwrap();
+        assert!(last.right() + scroll.offset().x <= scroll.bounds().right() + px(1.));
+        cx.update(|w, cx| workbench.update(cx, |s, cx| s.cycle_tab(false, w, cx)));
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().x, px(0.));
+    }
+
+    #[gpui::test]
+    fn wheel_scroll_reaches_output_folder_in_docked_inspector(cx: &mut TestAppContext) {
+        let (_directory, workbench, cx) = small_workspace(cx);
+        cx.simulate_resize(size(px(1092.), px(786.)));
+        cx.update(|w, cx| workbench.update(cx, |s, cx| s.new_design(w, cx)));
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("document-inspector-scroll").unwrap();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: panel.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-3000.))),
+            ..Default::default()
+        });
+        let folder = cx.debug_bounds("document-folder").unwrap();
+        assert!(panel.contains(&folder.center()));
+    }
+
+    #[gpui::test]
+    fn start_and_open_drawers_in_small_windows(cx: &mut TestAppContext) {
+        let (_directory, workbench, cx) = small_workspace(cx);
+        let drawer_open = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| {
+                workbench
+                    .read(cx)
+                    .active_tab(cx)
+                    .unwrap()
+                    .read(cx)
+                    .drawer_open(w)
+            })
+        };
+        for id in ["empty-new", "toggle-layers", "toggle-inspector"] {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+            if id != "empty-new" {
+                assert!(drawer_open(cx), "{id}");
+                cx.simulate_keystrokes("escape");
+                assert!(!drawer_open(cx));
+            }
+        }
     }
 }
