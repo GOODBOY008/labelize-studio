@@ -211,13 +211,14 @@ impl DesignDocument {
                 if ink {
                     let graphic = pack(&image, 0, 0);
                     let row = graphic.row_bytes;
-                    let header = if epl {
-                        format!("GW0,0,{row},{height},")
+                    if epl {
+                        prefix.extend_from_slice(format!("GW0,0,{row},{height},").as_bytes());
+                        // EPL GW prints cleared bits. CPCL CG and pack() use set bits for ink.
+                        prefix.extend(graphic.data.into_iter().map(|byte| !byte));
                     } else {
-                        format!("CG {row} {height} 0 0 ")
-                    };
-                    prefix.extend_from_slice(header.as_bytes());
-                    prefix.extend(graphic.data);
+                        prefix.extend_from_slice(format!("CG {row} {height} 0 0 ").as_bytes());
+                        prefix.extend(graphic.data);
+                    }
                     prefix.extend_from_slice(b"\r\n");
                 }
                 Ok((

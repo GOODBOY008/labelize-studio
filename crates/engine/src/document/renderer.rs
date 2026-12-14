@@ -86,7 +86,7 @@ pub fn parse(bytes: &[u8], kind: DocumentKind, settings: &Settings) -> Result<Ve
         "Input must be 1 byte to 64 MiB"
     );
     check_input_format(bytes)?;
-    let labels = match kind {
+    let mut labels = match kind {
         DocumentKind::Design => {
             vec![serde_json::from_slice::<DesignDocument>(bytes)?.to_label(settings.dpmm)?]
         }
@@ -110,6 +110,16 @@ pub fn parse(bytes: &[u8], kind: DocumentKind, settings: &Settings) -> Result<Ve
         !labels.is_empty() && labels.len() <= MAX_PAGES,
         "Document must contain 1 to 1000 printable labels"
     );
+    // Labelize 1.13.1 fixed GW polarity. Keep the bundled 1.13.0 parser
+    // consistent with printers and newer engines without changing the job bytes.
+    if kind == DocumentKind::Epl && env!("LABELIZE_ENGINE_VERSION") == "1.13.0" {
+        use labelize::elements::label_element::LabelElement;
+        for element in labels.iter_mut().flat_map(|label| &mut label.elements) {
+            if let LabelElement::GraphicField(graphic) = element {
+                graphic.zero_bits_black = true;
+            }
+        }
+    }
     Ok(labels)
 }
 

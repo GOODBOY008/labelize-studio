@@ -569,7 +569,9 @@ fn shipping_fields_and_retail_captions() {
         design.objects.insert(0, square);
         let bytes = design.to_print_template(lang, 8).unwrap();
         let job = fill_order(lang, &bytes, "000123", "{{order_no}} ^^~");
-        assert_eq!(printed(&job, lang, 8, 100., 50.).get_pixel(5, 5)[0], 0);
+        let page = printed(&job, lang, 8, 100., 50.);
+        assert_eq!(page.get_pixel(5, 5)[0], 0, "{lang:?} square");
+        assert_eq!(page.get_pixel(20, 5)[0], 255, "{lang:?} background");
         let mut retail = symbol(ObjectKind::Ean13, "012345678901");
         retail.objects[0].style.human_readable = true;
         let template = load_template(lang, &retail.to_print_template(lang, 8).unwrap());
@@ -583,6 +585,35 @@ fn shipping_fields_and_retail_captions() {
             .elements
             .iter()
             .any(|e| matches!(e, LabelElement::Text(t) if t.text == "0123456789012")));
+    }
+}
+
+#[test]
+fn epl_and_cpcl_encode_opposite_bitmap_polarities() {
+    let mut design = shipping();
+    let mut mark = DesignObject::new(ObjectKind::Rectangle);
+    mark.x = 0.25;
+    mark.y = 0.;
+    mark.width = 1.25;
+    mark.height = 1.;
+    mark.style.filled = true;
+    design.objects.insert(0, mark);
+
+    // The first row starts with two white dots, ten black dots, then white.
+    // Check the printer bytes independently of the preview decoder.
+    for (lang, prefix) in [
+        (
+            TemplateLanguage::Epl,
+            b"GW0,0,100,400,\xc0\x0f\xff".as_slice(),
+        ),
+        (
+            TemplateLanguage::Cpcl,
+            b"CG 100 400 0 0 \x3f\xf0\x00".as_slice(),
+        ),
+    ] {
+        let template = design.to_print_template(lang, 8).unwrap();
+        let job = fill_order(lang, &template, "000123", "Thermal labels");
+        assert!(job.windows(prefix.len()).any(|w| w == prefix), "{lang:?}");
     }
 }
 
