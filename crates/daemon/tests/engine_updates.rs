@@ -391,3 +391,56 @@ fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> 
     assert_eq!(store.jobs(10)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn scheduler_revisits_a_surviving_worker_without_interrupting_live_reception() -> Result<()> {
+    use labelize_printer_core::{delivery::JobLock, PrintJobInput};
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("state"))?;
+    let store = Store::open(paths.clone())?;
+    let mut settings = Settings {
+        output_dir: tmp.path().join("out"),
+        autostart: false,
+        raw_port: port(),
+        ipp_port: port(),
+        ..Default::default()
+    };
+    while settings.raw_port == settings.ipp_port {
+        settings.ipp_port = port();
+    }
+    store.save_settings(&settings)?;
+    let source = tmp.path().join("queue.zpl");
+    fs::write(&source, b"^XA^FO4,4^GB10,10,2^FS^XZ")?;
+    let mut abandoned = store.import_zpl(&source, "previous", "test")?;
+    store.claim(&mut abandoned)?;
+    let previous = JobLock::acquire(&paths, &abandoned.id)?;
+    let _service = start_service(&paths)?;
+    let receiving = store.create(
+        "live",
+        "test",
+        PrintJobInput::Zpl {
+            file: "input.zpl".into(),
+        },
+        JobState::Receiving,
+    )?;
+    let later = store.import_zpl(&source, "later", "test")?;
+    assert_eq!(finished(&paths, &later.id)?.state, JobState::Saved);
+    assert_eq!(store.job(&abandoned.id)?.state, JobState::Processing);
+    drop(previous);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.job(&abandoned.id)?.lifecycle.revision == abandoned.lifecycle.revision {
+        ensure!(
+            Instant::now() < deadline,
+            "Released attempt was never revisited"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let recovered = finished(&paths, &abandoned.id)?;
+    assert_eq!(recovered.state, JobState::Saved, "{recovered:?}");
+    assert_eq!(recovered.attempts, 2);
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 2);
+    assert_eq!(store.job(&receiving.id)?.state, JobState::Receiving);
+    store.transition(&receiving.id, JobState::Failed, Some("Test stopped".into()))?;
+    assert!(!store.has_active_jobs()?);
+    Ok(())
+}
