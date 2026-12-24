@@ -109,7 +109,7 @@ To export a host-filled template, run `target/debug/labelize-printer-daemon expo
 | --- | --- |
 | `settings` | Print settings as JSON. |
 | `settings --file config.json` | Validate and save settings for new jobs. |
-| `watch` | Stream job snapshots. |
+| `watch` | Stream snapshots from a running service. A local export runner sends one last snapshot on drain and closes the stream. |
 | `refresh` | Detect installed drivers, queues, and platform state again. |
 | `install` | Register or repair the local printer and configured login service. |
 | `uninstall` | Remove the queue and the current user's login service. |
@@ -304,7 +304,7 @@ Keep the provenance of bundled sources intact:
 - [xattr patch](../vendor/xattr/PATCH.md): Linux/Android compatibility.
 - [Third-party notices](../THIRD_PARTY_NOTICES.md): licenses and packaged notices.
 
-Parser fixes belong upstream in Labelize and require its rendering regression suite before updating the version in the [core manifest](../crates/core/Cargo.toml). Platform integration and job management belong in this repository.
+Parser fixes belong upstream in Labelize and require its rendering regression suite before updating the version in the [engine manifest](../crates/engine/Cargo.toml). Platform integration and job management belong in this repository.
 
 ## Upgrades and diagnostics
 

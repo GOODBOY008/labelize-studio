@@ -156,7 +156,7 @@ Queue setup first attempts the user's existing permissions, then requests macOS 
 
 A fresh workspace needs no daemon or print ports. A local submission starts the existing background executable with `run`. A startup lock spans admission and the last idle check. A separate data-directory lock permits one scheduler. Pending approvals and uncertain deliveries do not keep the process alive. A verified printer profile keeps only its system input active. The explicit `serve` command supports local RAW and IPP diagnostics.
 
-Login startup uses a Windows scheduled task, macOS LaunchAgent or Linux user service. Queue setup verifies the profile and endpoint before changing a previous registration. A conflict on a saved port requires repair. Removing the queue stops reception and retains local history and files.
+Login startup uses a Windows scheduled task, macOS LaunchAgent or Linux user service. Queue setup verifies the profile and endpoint before changing a previous registration. A busy port on startup leaves the registered endpoint unchanged. The runner retries that port while the printer is enabled. A persistent conflict requires repair. Removing the queue stops reception and retains local history and files.
 
 ## Resource limits and retention
 

@@ -76,9 +76,11 @@ fn engine_switch_keeps_raw_and_local_admission_open() -> Result<()> {
     let (sent, result) = mpsc::channel();
     let activation = thread::spawn(move || {
         sent.send(
-            ipc::request(&background, Request::RestoreBundledEngine)
-                .and_then(|r| r.decode::<labelize_printer_core::engine::Status>())
-                .map_err(|e| e.to_string()),
+            labelize_printer_core::control::engine_request(
+                &background,
+                &Request::RestoreBundledEngine,
+            )
+            .map_err(|e| e.to_string()),
         )
         .unwrap();
     });
@@ -89,7 +91,7 @@ fn engine_switch_keeps_raw_and_local_admission_open() -> Result<()> {
     let (sent, submitted) = mpsc::channel();
     thread::spawn(move || {
         sent.send(
-            ipc::request(
+            labelize_printer_core::platform::request_work(
                 &local_paths,
                 Request::SubmitDocument {
                     path: source,
@@ -442,5 +444,53 @@ fn scheduler_revisits_a_surviving_worker_without_interrupting_live_reception() -
     assert_eq!(store.job(&receiving.id)?.state, JobState::Receiving);
     store.transition(&receiving.id, JobState::Failed, Some("Test stopped".into()))?;
     assert!(!store.has_active_jobs()?);
+    Ok(())
+}
+
+#[test]
+fn engine_commands_cross_an_idle_shutdown_without_replaying_activation() -> Result<()> {
+    use labelize_printer_core::{control, platform};
+    let home = tempfile::tempdir()?;
+    let paths = AppPaths::new(home.path().join("profile"))?;
+    let child = Command::new(env!("CARGO_BIN_EXE_labelize-printer-daemon"))
+        .arg("--data-dir")
+        .arg(&paths.root)
+        .arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let mut service = Service {
+        child,
+        paths: paths.clone(),
+    };
+    let ready = Instant::now() + Duration::from_secs(30);
+    while ipc::request(&paths, Request::Status).is_err() {
+        ensure!(Instant::now() < ready, "Local runner did not start");
+        thread::sleep(Duration::from_millis(25));
+    }
+    // Hold the startup lock past the idle deadline. The pending command
+    // competes with the last accept; either owner may handle it, only once.
+    let lock = platform::startup_lock(&paths)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    thread::sleep(Duration::from_millis(1300));
+    let active = paths.clone();
+    let change =
+        thread::spawn(move || control::engine_request(&active, &Request::RestoreBundledEngine));
+    thread::sleep(Duration::from_millis(50));
+    assert!(service.child.try_wait()?.is_none());
+    drop(lock);
+    assert_eq!(change.join().unwrap()?.generation, 1);
+    let end = Instant::now() + Duration::from_secs(15);
+    while service.child.try_wait()?.is_none() {
+        ensure!(
+            Instant::now() < end,
+            "Idle engine check kept scheduler alive"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        control::engine_request(&paths, &Request::EngineStatus)?.generation,
+        1
+    );
     Ok(())
 }

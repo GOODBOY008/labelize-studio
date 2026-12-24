@@ -201,3 +201,47 @@ fn a_local_profile_probes_the_system_only_on_request() -> Result<()> {
     assert!(DataOwner::acquire(&paths).is_ok());
     Ok(())
 }
+
+#[test]
+fn local_watch_streams_a_final_result_then_allows_idle_exit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = AppPaths::new(temp.path().join("local"))?;
+    let store = Store::open(paths.clone())?;
+    store.save_settings(&Settings {
+        output_dir: temp.path().join("out"),
+        ..Default::default()
+    })?;
+    let file = temp.path().join("watch.zpl");
+    fs::write(&file, b"^XA^PW160^LL100^FO4,4^GB8,8,2^FS^PQ20^XZ")?;
+    let job = submit(&paths, &file, "follow")?;
+    // Write to a file so a slow reader cannot block the subprocess pipe.
+    let log = temp.path().join("snapshots");
+    let mut watcher = command(&paths)
+        .arg("watch")
+        .stdout(fs::File::create(&log)?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = watcher.try_wait()? {
+            ensure!(status.success(), "watch failed: {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = watcher.kill();
+            let _ = watcher.wait();
+            anyhow::bail!("Watching local output prevented idle exit");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut states = Vec::new();
+    for line in fs::read_to_string(&log)?.lines() {
+        let response: labelize_printer_core::Response = serde_json::from_str(line)?;
+        let snapshot: Snapshot = response.decode()?;
+        assert!(!snapshot.raw_listening && !snapshot.platform.ipp_running);
+        let observed = snapshot.jobs.iter().find(|j| j.id == job.id).unwrap();
+        states.push(observed.state);
+    }
+    assert_eq!(states.last(), Some(&JobState::Saved));
+    drain(&paths)?;
+    Ok(())
+}

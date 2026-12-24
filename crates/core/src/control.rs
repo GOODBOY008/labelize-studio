@@ -129,8 +129,12 @@ pub fn engine_request(paths: &AppPaths, request: &Request) -> Result<engine::Sta
     let startup = platform::startup_lock(paths)?;
     fs2::FileExt::lock_exclusive(&startup)?;
     let Ok(_owner) = DataOwner::acquire(paths) else {
+        // Queue the connection before permitting the owner's final accept.
+        // Release the startup lock before activation waits on render leases:
+        // a local submission must still be able to enter the spool.
+        let stream = ipc::connect(paths)?;
         drop(startup);
-        return ipc::request(paths, request.clone())?.decode();
+        return ipc::exchange(paths, stream, request.clone())?.decode();
     };
     match request {
         Request::EngineStatus => engine::status(paths),

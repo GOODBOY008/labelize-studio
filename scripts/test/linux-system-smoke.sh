@@ -73,6 +73,45 @@ url=subprocess.check_output(['lpstat','-v','LabelizePrinter'],text=True)
 subprocess.run(['dbus-run-session','--','python3','scripts/test/linux-update-printer.py',sys.argv[1]],check=True,timeout=100)
 assert not ready()['raw_listening']
 call('stop');stopped()
+# Occupy both saved endpoints before the daemon starts. The managed Unix
+# queue uses IPP only. The explicit diagnostic mode also exercises the
+# Windows RAW receive path on a real socket.
+import socket
+def occupied(port):
+    blocker=socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    blocker.bind(('127.0.0.1',port))
+    blocker.listen()
+    return blocker
+
+def booted():
+    for _ in range(150):
+        try: return call('status')
+        except subprocess.CalledProcessError: time.sleep(.1)
+    raise RuntimeError('No live scheduler')
+
+with occupied(s['settings']['ipp_port']):
+    with open('/build/.cache/recover-ipp.log','w') as log:
+        recovering=subprocess.Popen([cli,'run'],stdout=log,stderr=log)
+    conflict=booted()
+    assert conflict['platform']['queue_installed'] and not conflict['platform']['ipp_running']
+    assert conflict['settings']['ipp_port']==s['settings']['ipp_port']
+assert not ready()['raw_listening']
+assert recovering.poll() is None
+print('PASS managed IPP resumes after initial port conflict without a restart',flush=True)
+call('stop'); assert recovering.wait(timeout=15)==0
+with occupied(s['settings']['raw_port']):
+    with open('/build/.cache/recover-raw.log','w') as log:
+        diagnostic=subprocess.Popen([cli,'serve'],stdout=log,stderr=log)
+    assert not booted()['raw_listening']
+for _ in range(100):
+    if call('status')['raw_listening']: break
+    time.sleep(.1)
+else: raise RuntimeError('RAW listener never recovered')
+assert call('settings')['raw_port']==s['settings']['raw_port']
+assert diagnostic.poll() is None
+call('stop'); assert diagnostic.wait(timeout=15)==0
+print('PASS RAW resumes on its original port after an initial bind failure',flush=True)
 with open('/build/.cache/linux-system-daemon.log','w') as log:
     daemon=subprocess.Popen([cli,'run'],stdout=log,stderr=log)
 s=ready()
