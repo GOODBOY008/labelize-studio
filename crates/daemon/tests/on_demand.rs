@@ -213,14 +213,34 @@ fn local_watch_streams_a_final_result_then_allows_idle_exit() -> Result<()> {
     })?;
     let file = temp.path().join("watch.zpl");
     fs::write(&file, b"^XA^PW160^LL100^FO4,4^GB8,8,2^FS^PQ20^XZ")?;
-    let job = submit(&paths, &file, "follow")?;
+    // Keep an existing attempt alive until the first streamed snapshot.
+    // A small job can otherwise drain before the next CLI process starts.
+    let mut job = store.import_zpl(&file, "watch", "test")?;
+    store.claim(&mut job)?;
+    let previous = labelize_printer_core::delivery::JobLock::acquire(&paths, &job.id)?;
+    let mut runner = command(&paths).arg("run").spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ipc::request(&paths, Request::Status).is_err() {
+        ensure!(
+            Instant::now() < deadline && runner.try_wait()?.is_none(),
+            "Runner unavailable"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     // Write to a file so a slow reader cannot block the subprocess pipe.
     let log = temp.path().join("snapshots");
     let mut watcher = command(&paths)
         .arg("watch")
         .stdout(fs::File::create(&log)?)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::metadata(&log)?.len() == 0 {
+        ensure!(
+            Instant::now() < deadline && watcher.try_wait()?.is_none(),
+            "No live watch snapshot"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(previous);
     loop {
         if let Some(status) = watcher.try_wait()? {
             ensure!(status.success(), "watch failed: {status}");
@@ -241,7 +261,23 @@ fn local_watch_streams_a_final_result_then_allows_idle_exit() -> Result<()> {
         let observed = snapshot.jobs.iter().find(|j| j.id == job.id).unwrap();
         states.push(observed.state);
     }
+    assert_eq!(states.first(), Some(&JobState::Processing));
     assert_eq!(states.last(), Some(&JobState::Saved));
     drain(&paths)?;
+    assert!(runner.wait()?.success());
+    // Also cover a fast export that finished before watch could connect.
+    let late = command(&paths).arg("watch").output()?;
+    ensure!(
+        late.status.success(),
+        "{}",
+        String::from_utf8_lossy(&late.stderr)
+    );
+    let response: labelize_printer_core::Response = serde_json::from_slice(&late.stdout)?;
+    let snapshot: Snapshot = response.decode()?;
+    assert!(!snapshot.raw_listening && !snapshot.platform.ipp_running);
+    assert_eq!(snapshot.jobs.len(), 1);
+    assert_eq!(snapshot.jobs[0].id, job.id);
+    assert_eq!(snapshot.jobs[0].state, JobState::Saved);
+    assert!(DataOwner::acquire(&paths).is_ok());
     Ok(())
 }
