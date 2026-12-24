@@ -99,10 +99,12 @@ pub fn listener(paths: &AppPaths) -> Result<interprocess::local_socket::Listener
     Ok(listener)
 }
 
+pub(crate) fn connect(paths: &AppPaths) -> Result<Stream> {
+    Stream::connect(endpoint(paths)?).context("Cannot connect to the background service")
+}
+
 pub fn request(paths: &AppPaths, request: Request) -> Result<Response> {
-    let stream =
-        Stream::connect(endpoint(paths)?).context("Cannot connect to the background service")?;
-    exchange(paths, stream, request)
+    exchange(paths, connect(paths)?, request)
 }
 
 /// An explicit stop is the only compatible operation during a manual
@@ -141,7 +143,7 @@ pub fn stop_if_running(paths: &AppPaths) -> Result<Option<Response>> {
     Ok(None)
 }
 
-fn exchange(paths: &AppPaths, mut stream: Stream, request: Request) -> Result<Response> {
+pub(crate) fn exchange(paths: &AppPaths, mut stream: Stream, request: Request) -> Result<Response> {
     write_json(
         &mut stream,
         &AuthenticatedRequest {

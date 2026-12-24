@@ -8,7 +8,7 @@ use labelize_printer_core::{
 };
 use std::{
     fs,
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -406,7 +406,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if matches!(request, Request::Watch) {
+        let startup = platform::startup_lock(&paths)?;
+        fs2::FileExt::lock_exclusive(&startup)?;
         let mut stream = interprocess::local_socket::Stream::connect(ipc::endpoint(&paths)?)?;
+        drop(startup);
         ipc::write_json(
             &mut stream,
             &AuthenticatedRequest {
@@ -418,6 +421,11 @@ fn run() -> Result<()> {
         loop {
             let response: Response = ipc::read_json(&mut reader)?;
             println!("{}", serde_json::to_string(&response)?);
+            // A local runner ends the stream after its last snapshot. EOF
+            // within a frame still fails the normal IPC size/format checks.
+            if reader.fill_buf()?.is_empty() {
+                return Ok(());
+            }
         }
     }
     let response = if needs_runner {
@@ -560,12 +568,16 @@ fn serve(paths: AppPaths, explicit: bool) -> Result<()> {
     }
     match raw_listener {
         Some(Ok(socket)) => enable_raw(&service, socket)?,
-        Some(Err(error)) => service
-            .platform
-            .lock()
-            .unwrap()
-            .notes
-            .push(format!("RAW listener: {error:#}")),
+        Some(Err(error)) => {
+            service
+                .platform
+                .lock()
+                .unwrap()
+                .notes
+                .push(format!("RAW listener: {error:#}"));
+            // The configured endpoint may be busy only during startup.
+            start_raw_worker(&service);
+        }
         None => {}
     }
     let scheduler_paths = paths.clone();
@@ -585,12 +597,13 @@ fn serve(paths: AppPaths, explicit: bool) -> Result<()> {
             let _configuration = service.configuration.lock().unwrap();
             // Inspect the child under the same gate as install and removal.
             // A concurrent repair may already have replaced it.
+            // Initial setup and a failed spawn leave no child to reap.
             let stopped = service
                 .adapter
                 .lock()
                 .unwrap()
                 .as_mut()
-                .is_some_and(|child| child.try_wait().is_ok_and(|s| s.is_some()));
+                .is_none_or(|child| child.try_wait().is_ok_and(|s| s.is_some()));
             if stopped {
                 let restart = || -> Result<()> {
                     let store = Store::open(service.paths.clone())?;
@@ -598,6 +611,9 @@ fn serve(paths: AppPaths, explicit: bool) -> Result<()> {
                     start_adapter(&service, &store.settings()?)
                 };
                 if let Err(error) = restart() {
+                    // A process that timed out before publishing readiness
+                    // must not suppress the next retry.
+                    stop_adapter(&service);
                     eprintln!("IPP restart: {error:#}");
                 }
             }
@@ -609,26 +625,33 @@ fn serve(paths: AppPaths, explicit: bool) -> Result<()> {
     let mut last_busy = Instant::now();
     let startup_lock = platform::startup_lock(&paths)?;
     loop {
-        let connection = match listener.accept() {
+        // Take the startup lock *before* the final nonblocking accept.
+        // A control client may release it as soon as its connection is
+        // queued, without waiting for a potentially slow engine change.
+        let check_idle = !service.printer.load(Ordering::SeqCst)
+            && connections.load(Ordering::SeqCst) == 0
+            && last_busy.elapsed() >= Duration::from_millis(1200)
+            && fs2::FileExt::try_lock_exclusive(&startup_lock).is_ok();
+        let accepted = listener.accept();
+        if check_idle {
+            if accepted
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                let mut gate = service.admission.lock().unwrap();
+                if gate.accepting() && gate.raw_connections == 0 && !store.has_active_jobs()? {
+                    drop(listener);
+                    drop(store);
+                    drop(owner);
+                    return Ok(());
+                }
+            }
+            fs2::FileExt::unlock(&startup_lock)?;
+            last_busy = Instant::now();
+        }
+        let connection = match accepted {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !service.printer.load(Ordering::SeqCst)
-                    && connections.load(Ordering::SeqCst) == 0
-                    && last_busy.elapsed() >= Duration::from_millis(1200)
-                    && fs2::FileExt::try_lock_exclusive(&startup_lock).is_ok()
-                {
-                    let mut gate = service.admission.lock().unwrap();
-                    if gate.accepting() && gate.raw_connections == 0 && !store.has_active_jobs()? {
-                        // Close IPC and release the owner before any caller is
-                        // allowed to start the successor for this directory.
-                        drop(listener);
-                        drop(store);
-                        drop(owner);
-                        return Ok(());
-                    }
-                    fs2::FileExt::unlock(&startup_lock)?;
-                    last_busy = Instant::now();
-                }
                 thread::sleep(Duration::from_millis(25));
                 continue;
             }
@@ -662,11 +685,17 @@ fn snapshot(service: &Service) -> Result<Snapshot> {
         .unwrap()
         .as_mut()
         .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()));
+    let raw_listening = service.raw_listening.load(Ordering::SeqCst);
+    let ipp_running = platform.ipp_running;
+    platform.notes.retain(|note| {
+        !(raw_listening && note.starts_with("RAW listener: ")
+            || ipp_running && note.starts_with("IPP: "))
+    });
     control::snapshot(
         &store,
         service.engine_status.lock().unwrap().clone(),
         platform,
-        service.raw_listening.load(Ordering::SeqCst),
+        raw_listening,
     )
 }
 
@@ -684,13 +713,18 @@ fn handle_connection(
         return Ok(());
     }
     if matches!(envelope.request, Request::Watch) {
-        while service.printer.load(Ordering::SeqCst) {
+        loop {
+            // Query the full active set before taking the final snapshot.
+            // A job can be older than the most recent 100 display records.
+            let finished = !service.printer.load(Ordering::SeqCst)
+                && !Store::open(service.paths.clone())?.has_active_jobs()?;
             let response = Response::success(snapshot(service)?);
-            // Heartbeats also detect disconnected subscribers with no job changes.
             ipc::write_json(reader.get_mut(), &response)?;
+            if finished {
+                return Ok(());
+            }
             thread::sleep(Duration::from_secs(1));
         }
-        return Ok(());
     }
     let shutdown = matches!(
         envelope.request,
@@ -940,11 +974,15 @@ fn enable_raw(service: &Arc<Service>, socket: TcpListener) -> Result<()> {
     socket.set_nonblocking(true)?;
     *service.raw_listener.lock().unwrap() = Some(socket);
     service.raw_listening.store(true, Ordering::SeqCst);
+    start_raw_worker(service);
+    Ok(())
+}
+
+fn start_raw_worker(service: &Arc<Service>) {
     if !service.raw_worker.swap(true, Ordering::SeqCst) {
         let service = service.clone();
         thread::spawn(move || receive_raw(service));
     }
-    Ok(())
 }
 
 fn stop_listeners(service: &Service) {
@@ -1112,9 +1150,14 @@ fn receive_raw(service: Arc<Service>) {
                 Err(error) => eprintln!("RAW accept: {error}"),
             }
         }
+        let retry_bind = listener.is_none();
         drop(listener);
         drop(admission);
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(if retry_bind {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(20)
+        });
     }
 }
 fn uuid_token() -> String {
