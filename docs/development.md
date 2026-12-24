@@ -78,6 +78,11 @@ target/debug/labelize-printer-daemon job TASK_UUID
 target/debug/labelize-printer-daemon retry TASK_UUID --wait
 ```
 
+The desktop and `--wait` clients wait up to 330 seconds for a result. If
+the scheduler exits or the queue is slow, reaching this limit leaves the
+accepted job intact. Check `job TASK_UUID` using the ID in the CLI error
+before submitting another copy.
+
 Since v0.2.0, the daemon accepts ZPL, EPL, TSPL/TSC, CPCL, DPL, and `.labelize.json` templates through `submit`. The desktop executable can also take a label file as its first argument.
 
 Since v0.6.0, `submit --format` overrides the output format for one job. Choose `pdf` or `png` for any label document, or `zpl` for a design template. The job uses the configured output directory and resolution.

@@ -169,7 +169,9 @@ impl PrinterApp {
                         self.updates.recovery = None;
                         self.updates.error = None;
                         self.updates.message = Some(message.into());
-                        self.send(Work::Refresh, cx);
+                        // Do not let a dialog or an in-flight action suppress
+                        // resuming the registered printer after verification.
+                        let _ = self.commands.send(Work::Resume);
                     }
                     Err(e) => self.updates.recovery = Some(e),
                 }

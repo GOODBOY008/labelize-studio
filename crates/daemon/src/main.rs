@@ -417,7 +417,8 @@ fn run() -> Result<()> {
     let response = ipc::request(&paths, request)?;
     if wait {
         let job: JobRecord = response.decode()?;
-        let result = wait_for_job(&paths, &job.id)?;
+        let result = control::wait_for_job(&paths, &job.id)
+            .with_context(|| format!("Print job {}", job.id))?;
         println!("{}", serde_json::to_string(&result)?);
     } else {
         let data: serde_json::Value = response.decode()?;
@@ -426,18 +427,28 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn wait_for_job(paths: &AppPaths, id: &str) -> Result<JobRecord> {
-    loop {
-        let job = Store::open(paths.clone())?.job(id)?;
-        match job.state {
-            JobState::Saved => return Ok(job),
-            JobState::Failed | JobState::Held | JobState::Cancelled => {
-                bail!("{}", job.error.unwrap_or_else(|| "Print failed".into()))
-            }
-            _ => (),
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+/// The Windows driver sends jobs to exactly this RAW endpoint. A healthy
+/// control socket alone says nothing about ownership of the print port.
+#[cfg(any(windows, test))]
+fn check_raw_listener(listener: Option<&TcpListener>, port: u16) -> Result<()> {
+    let address = listener
+        .context("RAW listener unavailable. Check the configured print port")?
+        .local_addr()?;
+    anyhow::ensure!(
+        address == std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        "RAW listener is on a different print port"
+    );
+    Ok(())
+}
+
+#[test]
+fn registration_requires_our_listener_on_the_configured_port() -> Result<()> {
+    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let ours = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let saved = busy.local_addr()?.port();
+    assert!(check_raw_listener(None, saved).is_err());
+    assert!(check_raw_listener(Some(&ours), saved).is_err());
+    check_raw_listener(Some(&ours), ours.local_addr()?.port())
 }
 
 struct Service {
@@ -786,6 +797,11 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
                 "Wait for active print jobs before changing printer registration"
             );
             let mut settings = store.settings()?;
+            #[cfg(windows)]
+            check_raw_listener(
+                service.raw_listener.lock().unwrap().as_ref(),
+                settings.raw_port,
+            )?;
             #[cfg(unix)]
             start_adapter(service, &settings)?;
             platform::install_queue(&service.paths, &settings)?;
