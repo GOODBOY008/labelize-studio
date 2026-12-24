@@ -208,11 +208,8 @@ impl Updates {
         let tx = self.events.clone();
         let paths = self.paths.clone();
         std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<_> {
-                labelize_printer_core::platform::ensure_daemon(&paths)?;
-                labelize_printer_core::ipc::request(&paths, request)?.decode()
-            })()
-            .map_err(|e| format!("{e:#}"));
+            let result = labelize_printer_core::control::engine_request(&paths, &request)
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(UpdateEvent::EngineActivated(result));
         });
     }

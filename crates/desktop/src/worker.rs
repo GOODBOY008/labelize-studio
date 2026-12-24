@@ -1,6 +1,6 @@
 use anyhow::Context;
 use labelize_printer_core::{
-    ipc, platform, AppPaths, Decision, JobFilter, JobList, Request, Settings, Snapshot,
+    control, ipc, platform, AppPaths, Decision, JobFilter, Request, Settings, Snapshot, Store,
 };
 use std::{sync::mpsc, time::Duration};
 
@@ -65,8 +65,9 @@ pub fn spawn(paths: AppPaths) -> (mpsc::Sender<Work>, async_channel::Receiver<Ev
     let (work, commands) = mpsc::channel::<Work>();
     let (events, updates) = async_channel::unbounded();
     std::thread::spawn(move || {
-        let initial = platform::ensure_daemon(&paths)
-            .and_then(|()| status(&paths))
+        let mut session = control::LocalSession::default();
+        let initial = control::start_if_needed(&paths)
+            .and_then(|()| session.read(&paths, false))
             .map_err(|error| format!("{error:#}"));
         if events.send_blocking(Event::Status(initial)).is_err() {
             return;
@@ -85,13 +86,14 @@ pub fn spawn(paths: AppPaths) -> (mpsc::Sender<Work>, async_channel::Receiver<Ev
                     if matches!(work, Work::Test(_)) {
                         page = (JobFilter::All, 0);
                     }
-                    execute(&paths, work)
+                    execute(&paths, work, &mut session)
                         .and_then(|s| browse(&paths, s, &mut page))
                         .map_err(|error| format!("{error:#}"))
                 },
             }),
             Err(mpsc::RecvTimeoutError::Timeout) => Some(Event::Status(
-                status(&paths)
+                session
+                    .read(&paths, false)
                     .and_then(|s| browse(&paths, s, &mut page))
                     .map_err(|error| format!("{error:#}")),
             )),
@@ -111,14 +113,7 @@ fn browse(
     page: &mut (JobFilter, usize),
 ) -> anyhow::Result<Snapshot> {
     if *page != (JobFilter::All, 0) {
-        let list: JobList = ipc::request(
-            paths,
-            Request::Jobs {
-                filter: page.0,
-                offset: page.1,
-            },
-        )?
-        .decode()?;
+        let list = Store::open(paths.clone())?.list_jobs(page.0, page.1)?;
         page.1 = list.offset;
         status.job_filter = page.0;
         status.job_offset = list.offset;
@@ -129,40 +124,32 @@ fn browse(
     Ok(status)
 }
 
-fn status(paths: &AppPaths) -> anyhow::Result<Snapshot> {
-    ipc::request(paths, Request::Status)?.decode()
-}
-
-fn save(paths: &AppPaths, settings: Settings) -> anyhow::Result<()> {
-    ipc::request(paths, Request::SaveSettings { settings })?.decode::<Settings>()?;
-    Ok(())
-}
-
-fn execute(paths: &AppPaths, work: Work) -> anyhow::Result<Snapshot> {
+fn execute(
+    paths: &AppPaths,
+    work: Work,
+    session: &mut control::LocalSession,
+) -> anyhow::Result<Snapshot> {
     match work {
-        Work::Refresh => {
-            platform::ensure_daemon(paths)?;
-            return ipc::request(paths, Request::RefreshPlatform)?.decode();
-        }
-        Work::Save(settings) => save(paths, settings)?,
+        Work::Refresh => return session.read(paths, true),
+        Work::Save(settings) => control::save(paths, settings)?,
         Work::Install(settings) => {
-            save(paths, settings)?;
+            control::save(paths, settings)?;
+            platform::ensure_daemon(paths)?;
             return ipc::request(paths, Request::Install)
                 .and_then(|response| response.decode())
                 .context("输出设置已保存，打印机配置失败");
         }
         Work::Test(settings) => {
             if let Some(settings) = settings {
-                save(paths, settings)?;
+                control::save(paths, settings)?;
             }
+            platform::ensure_daemon(paths)?;
             ipc::request(paths, Request::TestPrint)?.decode::<serde_json::Value>()?;
         }
-        Work::Acknowledge(through) => {
-            ipc::request(paths, Request::AcknowledgeNotices { through })?
-                .decode::<serde_json::Value>()?;
-        }
+        Work::Acknowledge(through) => control::dismiss(paths, through)?,
         Work::Browse(..) => {}
         Work::Decide(id, revision, decision) => {
+            platform::ensure_daemon(paths)?;
             ipc::request(
                 paths,
                 Request::Decide {
@@ -174,9 +161,13 @@ fn execute(paths: &AppPaths, work: Work) -> anyhow::Result<Snapshot> {
             .decode::<serde_json::Value>()?;
         }
         Work::Retry(id) => {
+            platform::ensure_daemon(paths)?;
             ipc::request(paths, Request::Retry { id })?.decode::<serde_json::Value>()?;
         }
-        Work::Remove => return ipc::request(paths, Request::Uninstall)?.decode(),
+        Work::Remove => {
+            platform::ensure_daemon(paths)?;
+            return ipc::request(paths, Request::Uninstall)?.decode();
+        }
     }
-    status(paths)
+    session.read(paths, false)
 }

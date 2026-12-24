@@ -541,10 +541,6 @@ impl PrinterApp {
         #[cfg(windows)]
         {
             self.draft.windows_driver.is_some()
-                && self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.raw_listening)
         }
         #[cfg(not(windows))]
         true
