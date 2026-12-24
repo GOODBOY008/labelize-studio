@@ -59,10 +59,13 @@ def open_and_check(desktop, source, expected, state, cli):
                 manifests = set(state.glob("previews/*/pages.json")) - previous
                 if any(check_preview(manifest, expected) for manifest in manifests):
                     status = subprocess.run([*cli, "status"], capture_output=True, timeout=5)
-                    if status.returncode == 0 and json.loads(status.stdout)["raw_listening"]:
-                        return
+                    if status.returncode == 0:
+                        raise AssertionError("Preview started a printer service")
+                    idle = json.loads(subprocess.check_output([*cli, "history"], timeout=15))
+                    assert not idle["raw_listening"] and not idle["platform"]["ipp_running"]
+                    return
                 time.sleep(0.2)
-            raise TimeoutError(f"Desktop preview or service did not become ready for {source.name}")
+            raise TimeoutError(f"Desktop preview did not become ready for {source.name}")
         except Exception:
             print(log_path.read_text(encoding="utf-8", errors="replace")[-6000:])
             raise

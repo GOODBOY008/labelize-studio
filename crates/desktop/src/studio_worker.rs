@@ -9,9 +9,8 @@ use labelize_printer_core::{
         protocol::{Identity, JobOutput, JobReport, JobRequest},
         Client,
     },
-    ipc,
     paths::{atomic_write, private_dir},
-    platform, AppPaths, JobRecord, JobState, Request, Settings, WORKER_TIMEOUT_SECONDS,
+    platform, AppPaths, JobRecord, JobState, Settings, WORKER_TIMEOUT_SECONDS,
 };
 use std::{
     fs,
@@ -199,7 +198,7 @@ impl PreparedExport {
 pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {
     let start = Instant::now();
     loop {
-        let job: JobRecord = ipc::request(paths, Request::Job { id: id.clone() })?.decode()?;
+        let job = labelize_printer_core::Store::open(paths.clone())?.job(&id)?;
         match job.state {
             JobState::Saved => return Ok(job.output_files),
             JobState::Failed | JobState::Held | JobState::Cancelled => {

@@ -73,6 +73,8 @@ enum Action {
         dpmm: i32,
     },
     Status,
+    /// Inspect recent jobs and settings even if no background service is running.
+    History,
     Refresh,
     Submit {
         path: PathBuf,
@@ -196,7 +198,7 @@ fn run() -> Result<()> {
             } else {
                 Request::EngineStatus
             };
-            let status: engine::Status = ipc::request(&paths, request)?.decode()?;
+            let status = control::engine_request(&paths, &request)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
@@ -230,6 +232,15 @@ fn run() -> Result<()> {
         Action::PrepareUpdate { token } => (Request::PrepareUpdate { token }, false),
         Action::CancelUpdate { token } => (Request::CancelUpdate { token }, false),
         Action::CommitUpdate { token } => (Request::CommitUpdate { token }, false),
+        Action::History => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &control::LocalSession::default().read(&paths, false)?
+                )?
+            );
+            return Ok(());
+        }
         Action::Status => (Request::Status, false),
         Action::Refresh => (Request::RefreshPlatform, false),
         Action::Submit {
@@ -246,8 +257,7 @@ fn run() -> Result<()> {
             if kind == document::DocumentKind::Zpl && format.is_none() && paper.is_none() {
                 (Request::SubmitZpl { path, title }, wait)
             } else {
-                let snapshot: Snapshot = ipc::request(&paths, Request::Status)?.decode()?;
-                let mut settings = snapshot.settings;
+                let mut settings = Store::open(paths.clone())?.settings()?;
                 if let Some(format) = format {
                     settings.format = format;
                 }
@@ -341,20 +351,45 @@ fn run() -> Result<()> {
         Action::Watch => (Request::Watch, false),
         Action::Settings { file } => {
             if let Some(file) = file {
-                (
-                    Request::SaveSettings {
-                        settings: serde_json::from_slice(&fs::read(file)?)?,
-                    },
-                    false,
-                )
-            } else {
-                let snapshot: Snapshot = ipc::request(&paths, Request::Status)?.decode()?;
-                println!("{}", serde_json::to_string_pretty(&snapshot.settings)?);
-                return Ok(());
+                let settings: Settings = serde_json::from_slice(&fs::read(file)?)?;
+                control::save(&paths, settings)?;
             }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Store::open(paths.clone())?.settings()?)?
+            );
+            return Ok(());
         }
     };
-    if matches!(request, Request::Install | Request::Uninstall) {
+    match &request {
+        Request::Job { id } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Store::open(paths.clone())?.job(id)?)?
+            );
+            return Ok(());
+        }
+        Request::Jobs { filter, offset } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &Store::open(paths.clone())?.list_jobs(*filter, *offset)?
+                )?
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    if matches!(
+        request,
+        Request::Install
+            | Request::Uninstall
+            | Request::SubmitDocument { .. }
+            | Request::SubmitZpl { .. }
+            | Request::Retry { .. }
+            | Request::Decide { .. }
+            | Request::TestPrint
+    ) {
         platform::ensure_daemon(&paths)?;
     }
     if matches!(request, Request::Shutdown) {
@@ -393,7 +428,7 @@ fn run() -> Result<()> {
 
 fn wait_for_job(paths: &AppPaths, id: &str) -> Result<JobRecord> {
     loop {
-        let job: JobRecord = ipc::request(paths, Request::Job { id: id.into() })?.decode()?;
+        let job = Store::open(paths.clone())?.job(id)?;
         match job.state {
             JobState::Saved => return Ok(job),
             JobState::Failed | JobState::Held | JobState::Cancelled => {
@@ -568,20 +603,12 @@ fn snapshot(service: &Service) -> Result<Snapshot> {
         .unwrap()
         .as_mut()
         .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()));
-    let page = store.list_jobs(JobFilter::All, 0)?;
-    Ok(Snapshot {
-        notices: store.notices()?,
-        version: env!("CARGO_PKG_VERSION").into(),
-        engine: service.engine_status.lock().unwrap().clone(),
-        settings: store.settings()?,
-        jobs: page.jobs,
-        held_count: page.held,
-        job_total: page.total,
-        job_offset: page.offset,
-        job_filter: JobFilter::All,
-        raw_listening: service.raw_listening.load(Ordering::SeqCst),
+    control::snapshot(
+        &store,
+        service.engine_status.lock().unwrap().clone(),
         platform,
-    })
+        service.raw_listening.load(Ordering::SeqCst),
+    )
 }
 
 fn handle_connection(
@@ -688,20 +715,7 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         }
         Request::SaveSettings { settings } => {
             let _configuration = service.configuration.lock().unwrap();
-            settings.validate_for(None)?;
-            let old = store.settings()?;
-            anyhow::ensure!(settings.raw_port == old.raw_port && settings.ipp_port == old.ipp_port,
-                "Listener ports are selected at startup; use queue repair after restarting with new ports");
-            fs::create_dir_all(&settings.output_dir).context("Cannot create output directory")?;
-            let probe = settings
-                .output_dir
-                .join(format!(".labelize-write-check-{}", std::process::id()));
-            atomic_write(&probe, b"write check")?;
-            fs::remove_file(probe)?;
-            if settings.autostart != old.autostart || settings.setup_complete {
-                platform::set_autostart(&service.paths, settings.autostart)?;
-            }
-            store.save_settings(&settings)?;
+            control::save_owned(&store, &settings)?;
             serde_json::to_value(settings)?
         }
         Request::SubmitZpl { path, title } => {

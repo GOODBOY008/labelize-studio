@@ -105,6 +105,27 @@ with tempfile.TemporaryDirectory(prefix='labelize-update-') as work:
         print('PASS helper waits for desktop, stops idle daemon/IPP, retains pending verification and saved output')
         # Test-only acknowledgement: no software was replaced in this smoke run.
         (state / 'update-pending.json').unlink()
+        # No daemon owns this directory. Queries, save, preview and engine
+        # activation are local. The updater must also work in this state.
+        assert any(j['id'] == saved['id'] and j['state'] == 'saved' for j in cli('history')['jobs'])
+        assert cli('held')['total'] == 0
+        assert cli('settings', '--file', str(config))['output_dir'] == settings['output_dir']
+        assert cli('engine','--bundled')['identity']['protocol'] == 1
+        preview = work / 'preview.json'
+        preview.write_text(json.dumps(dict(input=str(source),settings=settings,kind='zpl')))
+        subprocess.run([str(daemon_bin), '--data-dir', str(state), 'preview','--request',str(preview),'--output',str(work/'preview')], check=True)
+        assert (work/'preview'/'page-1.png').is_file()
+        cli('status',ok=False)
+        helper, directory = launch(os.getpid())
+        cli('settings','--file',str(config),ok=False)
+        cli('engine','--bundled',ok=False)
+        cli('submit',str(source),ok=False)
+        (directory / 'cancel').write_text('cancel')
+        assert helper.wait(timeout=10) != 0
+        assert not (state / 'update-pending.json').exists()
+        cli('status',ok=False)
+        assert cli('settings','--file',str(config))['output_dir'] == settings['output_dir']
+        print('PASS offline history, settings, preview, engine activation, update gate and cancellation leave the scheduler asleep')
         daemon = start(); eventually(status)
         assert cli('test-print', '--wait')['state'] == 'saved'
         assert cli('job', saved['id'])['output_files'] == saved['output_files']

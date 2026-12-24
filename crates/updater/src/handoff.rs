@@ -5,7 +5,7 @@ use fs2::FileExt;
 use labelize_printer_core::{
     ipc, maintenance,
     paths::{atomic_write, private_dir},
-    AppPaths, Request,
+    AppPaths, DataOwner, Request, Store,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -153,20 +153,34 @@ pub fn run(mut ticket: Ticket) -> Result<()> {
     uuid::Uuid::parse_str(&ticket.id)?;
     ensure!(ticket.app.is_absolute(), "Invalid app path");
     let paths = AppPaths::new(ticket.data_dir.clone())?;
+    // Upgrades take the same installation lock, so finish any database
+    // migration before opening the installer admission window.
+    let store = Store::open(paths.clone())?;
     let _lock = lock(&paths)?;
     maintenance::require_ready(&paths)?;
+    // If idle, hold exclusive ownership across the handoff. Starting a
+    // background program just to stop it would race the installer.
+    let owner = DataOwner::acquire(&paths).ok();
     let mut commit_requested = false;
     let prepared = (|| -> Result<()> {
         if let Some(installer) = &ticket.plan.installer {
             validate_verified(installer)?;
         }
-        ipc::request(
-            &paths,
-            Request::PrepareUpdate {
-                token: ticket.id.clone(),
-            },
-        )?
-        .decode::<serde_json::Value>()?;
+        if owner.is_some() {
+            ensure!(
+                !store.has_active_jobs()?,
+                "Wait for active jobs before installing"
+            );
+        } else {
+            ipc::request(
+                &paths,
+                Request::PrepareUpdate {
+                    token: ticket.id.clone(),
+                },
+            )?
+            .decode::<serde_json::Value>()?;
+        }
+        drop(store);
         ticket.save(&paths)?;
         atomic_write(&ticket.dir().join("ready"), b"ready")?;
         wait_until(
@@ -188,13 +202,15 @@ pub fn run(mut ticket: Ticket) -> Result<()> {
             "The desktop is still running; installation was not started",
         )?;
         commit_requested = true;
-        ipc::request(
-            &paths,
-            Request::CommitUpdate {
-                token: ticket.id.clone(),
-            },
-        )?
-        .decode::<serde_json::Value>()?;
+        if owner.is_none() {
+            ipc::request(
+                &paths,
+                Request::CommitUpdate {
+                    token: ticket.id.clone(),
+                },
+            )?
+            .decode::<serde_json::Value>()?;
+        }
         Ok(())
     })();
     if let Err(error) = prepared {
@@ -219,11 +235,12 @@ pub fn run(mut ticket: Ticket) -> Result<()> {
     let result = (|| -> Result<()> {
         wait_until(
             || {
-                fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(paths.root.join("daemon.lock"))
-                    .is_ok_and(|file| file.try_lock_exclusive().is_ok())
+                owner.is_some()
+                    || fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(paths.root.join("daemon.lock"))
+                        .is_ok_and(|file| file.try_lock_exclusive().is_ok())
             },
             Duration::from_secs(15),
             "Background service has not stopped",
