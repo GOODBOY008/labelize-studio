@@ -1,8 +1,8 @@
 # Fill and preview a shipping order
 
 Each example takes a Studio template, one JSON order and an output directory.
-It writes the native printer job and a PNG preview of the same order. The
-bundled templates use 100 × 50 mm stock at 8 dots/mm. Open
+It writes the native printer job and a PNG preview of the same order. The examples turn off antialiasing to match Studio's default black-and-white output.
+The bundled templates use 100 × 50 mm stock at 8 dots/mm. Open
 `shipping.labelize.json` in Studio to edit the layout, or open a
 `shipping.tpl.*` file to try the order in the parameter form.
 `shipping-logo.tpl.dpl` includes binary artwork.
@@ -17,7 +17,7 @@ cd examples/print-templates
 ## CLI
 
 ```sh
-cargo install labelize --version '=1.13.0' --locked --features serve,vector
+cargo install labelize --version '=1.15.0' --locked --features serve,vector
 sh cli.sh shipping.tpl.tspl first.json ../../output/cli
 ```
 

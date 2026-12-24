@@ -6,12 +6,12 @@ Choose **Export print template…** to bundle the layout with an application. Yo
 
 ## Fill a template with Labelize
 
-The bundled engine uses Labelize **1.13.0**; compatible engines can be updated independently in Software update. Keep the template and filled job as bytes, including any binary artwork. Supply string values for all declared fields to preserve identifiers such as `000123`. These examples use the bundled 100 × 50 mm shipping labels at 8 dots/mm. [Runnable CLI, HTTP and Rust SDK examples](../examples/print-templates/README.md) · [Labelize SDK and format reference](https://github.com/GOODBOY008/labelize/blob/v1.13.0/docs/PRINT_TEMPLATES.md)
+The bundled engine uses Labelize **1.15.0**. Compatible engines can be updated independently in Software update. Keep the template and filled job as bytes, including any binary artwork. Supply string values for all declared fields to preserve identifiers such as `000123`. These examples use the bundled 100 × 50 mm shipping labels at 8 dots/mm. [Runnable CLI, HTTP and Rust SDK examples](../examples/print-templates/README.md) · [Labelize SDK and format reference](https://github.com/GOODBOY008/labelize/blob/v1.15.0/docs/PRINT_TEMPLATES.md)
 
 ```sh
 cd examples/print-templates
 labelize template fill shipping.tpl.tspl --data first.json -o order.tspl
-labelize template render shipping.tpl.tspl --data first.json --dpmm 8 --width 100 --height 50 -o order.png
+labelize template render shipping.tpl.tspl --data first.json --dpmm 8 --width 100 --height 50 --no-antialias -o order.png
 labelize template render shipping-logo.tpl.dpl --data second.json --dpmm 8 --width 100 --height 50 -o order.pdf
 ```
 
@@ -39,8 +39,8 @@ DPL Aztec templates use the native `W1f` record with ECI disabled and automatic 
 
 ## File format for other host languages
 
-A ZPL template uses a `^FXLabelize field <kind>^FS` comment before each native field. The expression following `^FH^FD` contains UTF-8 literal bytes as `_HH` and named `{{slots}}`. QR adds an error-correction and input-mode prefix. Labelize applies ZPL field escaping and the native rules for text blocks, barcodes and captions. [ZPL conventions](https://github.com/GOODBOY008/labelize/blob/v1.13.0/docs/PRINT_TEMPLATES.md#zpl-field-markers)
+A ZPL template uses a `^FXLabelize field <kind>^FS` comment before each native field. The expression following `^FH^FD` contains UTF-8 literal bytes as `_HH` and named `{{slots}}`. QR adds an error-correction and input-mode prefix. Labelize applies ZPL field escaping and the native rules for text blocks, barcodes and captions. [ZPL conventions](https://github.com/GOODBOY008/labelize/blob/v1.15.0/docs/PRINT_TEMPLATES.md#zpl-field-markers)
 
 Each other export is a single file. An ASCII directory starts with `LABELIZE-TPL/1 <language> <charset>\n`. Each subsequent line contains the decimal byte offset, byte length, 1-based design object number, kind, codec and parameters, separated by spaces. A blank line ends the directory. Offsets are relative to the first byte of the native job that follows. The parameters carry QR correction, Data Matrix shape or the PDF417 column count and correction level. Other fields use `-`.
 
-Copy the fixed bytes between ranges verbatim and expand each expression once. Apply the command's data encoding before writing the rest of the job. EPL2 escapes quotes and backslashes. TSPL uses the bracketed quote escape in quoted fields. Its PDF417 and Aztec codecs count encoded bytes, including leading commas and embedded line breaks. Aztec carries binary data without an ECI in this mode. Configure the scanner's text encoding to match when interpreting non-ASCII bytes as text. CPCL Data Matrix doubles its underscore escape and uses decimal byte escapes for controls and terminator-like records. DPL counted fields include their options in the four-digit count. The `dpl-aztec` codec prefixes the four default option digits. Treat graphics as opaque bytes throughout. [Native template codecs](https://github.com/GOODBOY008/labelize/blob/v1.13.0/docs/PRINT_TEMPLATES.md#tspltsc-epl2-cpcl-and-dpl-byte-directories)
+Copy the fixed bytes between ranges verbatim and expand each expression once. Apply the command's data encoding before writing the rest of the job. EPL2 escapes quotes and backslashes. TSPL uses the bracketed quote escape in quoted fields. Its PDF417 and Aztec codecs count encoded bytes, including leading commas and embedded line breaks. Aztec carries binary data without an ECI in this mode. Configure the scanner's text encoding to match when interpreting non-ASCII bytes as text. CPCL Data Matrix doubles its underscore escape and uses decimal byte escapes for controls and terminator-like records. DPL counted fields include their options in the four-digit count. The `dpl-aztec` codec prefixes the four default option digits. Treat graphics as opaque bytes throughout. [Native template codecs](https://github.com/GOODBOY008/labelize/blob/v1.15.0/docs/PRINT_TEMPLATES.md#tspltsc-epl2-cpcl-and-dpl-byte-directories)

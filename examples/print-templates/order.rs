@@ -18,9 +18,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let options = RenderOptions {
         language: Some(language),
         dpmm: 8,
+        antialias: false,
         width_mm: Some(100.),
         height_mm: Some(50.),
-        ..Default::default()
     };
     let preview = render_png(&job, options)?;
     let output = Path::new(output);

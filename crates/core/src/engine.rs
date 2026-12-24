@@ -272,39 +272,25 @@ impl Client {
         operation: Operation,
         cancel: Option<&AtomicBool>,
     ) -> Result<serde_json::Value> {
-        let temp = tempfile::tempdir()?;
-        let request = temp.path().join("request.json");
-        let response = temp.path().join("response.json");
-        atomic_write(
-            &request,
-            &serde_json::to_vec(&Envelope {
-                protocol: PROTOCOL,
-                operation,
-            })?,
-        )?;
-        let mut command = Command::new(&self.binary);
-        command
-            .arg("run")
-            .arg("--request")
-            .arg(request)
-            .arg("--response")
-            .arg(&response);
-        run(
-            command,
-            &temp.path().join("engine.log"),
+        invoke(
+            &self.binary,
+            &self.identity,
+            operation,
             cancel,
             Duration::from_secs(WORKER_TIMEOUT_SECONDS),
-        )?;
-        let response: Response = serde_json::from_slice(&read_metadata(&response)?)?;
-        ensure!(
-            response.engine == self.identity,
-            "Engine changed during operation"
-        );
-        if let Some(error) = response.error {
-            bail!("{error}");
-        }
-        response.result.context("Engine response has no result")
+        )
     }
+
+    pub fn render_job(&self, request: &protocol::JobRequest) -> Result<protocol::JobReport> {
+        run_job(
+            &self.binary,
+            &self.identity,
+            request,
+            None,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+        )
+    }
+
     #[cfg(feature = "render")]
     pub fn export_template(
         &self,
@@ -516,26 +502,22 @@ pub fn installation_lock(paths: &AppPaths) -> Result<fs::File> {
         .context("Another Studio or engine update is in progress")?;
     Ok(file)
 }
-/// Validate executable compatibility and a real, bounded render before promotion.
-pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
-    let identity = inspect(binary)?;
+fn invoke(
+    binary: &Path,
+    identity: &Identity,
+    operation: Operation,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let limit = if matches!(&operation, Operation::RenderJobV1 { .. }) {
+        ensure!(identity.supports_jobs(),"This job requires a compatible Labelize engine. Update or restore the previous engine.");
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
     let temp = tempfile::tempdir()?;
-    let input = temp.path().join("input");
-    let directory = temp.path().join("pages");
-    atomic_write(&input, b"^XA^PW80^LL40^FO8,8^GB16,16,4^FS^XZ")?;
     let request = temp.path().join("request.json");
     let response = temp.path().join("response.json");
-    let operation = Operation::Render {
-        input,
-        kind: crate::document::DocumentKind::Zpl,
-        settings: crate::Settings {
-            width_mm: 10.,
-            height_mm: 5.,
-            format: crate::OutputFormat::Png,
-            ..Default::default()
-        },
-        directory: directory.clone(),
-    };
     atomic_write(
         &request,
         &serde_json::to_vec(&Envelope {
@@ -550,19 +532,100 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
         .arg(request)
         .arg("--response")
         .arg(&response);
-    run(
-        command,
-        &temp.path().join("health.log"),
+    run(command, &temp.path().join("engine.log"), cancel, timeout)?;
+    let response: Response = serde_json::from_slice(&read_bounded_metadata(&response, limit)?)?;
+    ensure!(
+        &response.engine == identity,
+        "Engine changed during operation"
+    );
+    if let Some(error) = response.error {
+        bail!("{error}");
+    }
+    response.result.context("Engine response has no result")
+}
+
+fn run_job(
+    binary: &Path,
+    identity: &Identity,
+    request: &protocol::JobRequest,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<protocol::JobReport> {
+    request.settings.validate_for(Some(request.kind))?;
+    ensure!(
+        request.kind != crate::document::DocumentKind::Design,
+        "Expected a printer language"
+    );
+    let value = invoke(
+        binary,
+        identity,
+        Operation::RenderJobV1 {
+            request: Box::new(request.clone()),
+        },
+        cancel,
+        timeout,
+    )?;
+    let report = match serde_json::from_value::<protocol::JobReply>(value)? {
+        protocol::JobReply::Ready(report) => report,
+        protocol::JobReply::Rejected(failure) => return Err(failure.into()),
+    };
+    report.validate(request)?;
+    for page in &report.pages {
+        if let Some(file) = &page.file {
+            let path = request.directory.join(file);
+            ensure!(
+                fs::symlink_metadata(&path)?.is_file(),
+                "Invalid engine output"
+            );
+            let mut header = [0; 24];
+            fs::File::open(&path)?.read_exact(&mut header)?;
+            ensure!(
+                header[..8] == *b"\x89PNG\r\n\x1a\n"
+                    && header[16..20] == page.width.to_be_bytes()
+                    && header[20..24] == page.height.to_be_bytes(),
+                "Invalid engine page dimensions"
+            );
+        }
+    }
+    if request.output == protocol::JobOutput::VectorPdf {
+        let output = request.directory.join("output.pdf");
+        let meta = fs::symlink_metadata(&output)?;
+        ensure!(
+            meta.is_file() && meta.len() <= 512 * 1024 * 1024,
+            "Invalid engine PDF"
+        );
+        let mut header = [0; 5];
+        fs::File::open(output)?.read_exact(&mut header)?;
+        ensure!(&header == b"%PDF-", "Invalid engine PDF");
+    }
+    Ok(report)
+}
+
+/// Validate executable compatibility and a real, bounded render before promotion.
+pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
+    let identity = inspect(binary)?;
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("input");
+    let directory = temp.path().join("pages");
+    atomic_write(&input, b"^XA^PW80^LL40^FO8,8^GB16,16,4^FS^XZ")?;
+    let operation = Operation::Render {
+        input,
+        kind: crate::document::DocumentKind::Zpl,
+        settings: crate::Settings {
+            width_mm: 10.,
+            height_mm: 5.,
+            format: crate::OutputFormat::Png,
+            ..Default::default()
+        },
+        directory: directory.clone(),
+    };
+    let pages: Vec<protocol::PageArtifact> = serde_json::from_value(invoke(
+        binary,
+        &identity,
+        operation,
         Some(cancel),
         Duration::from_secs(30),
-    )?;
-    let response: Response = serde_json::from_slice(&read_metadata(&response)?)?;
-    ensure!(
-        response.engine == identity && response.error.is_none(),
-        "Engine health check failed"
-    );
-    let pages: Vec<protocol::PageArtifact> =
-        serde_json::from_value(response.result.context("Missing health result")?)?;
+    )?)?;
     ensure!(
         pages.len() == 1 && pages[0].file == Path::new("page-1.png"),
         "Invalid engine health output"
@@ -575,15 +638,49 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
             && png[20..24] == 40_u32.to_be_bytes(),
         "Engine health render has invalid dimensions"
     );
+    if identity.supports_jobs() {
+        let input = temp.path().join("test.epl");
+        atomic_write(&input, b"N\nq96\nQ64,24,+2\nLO4,4,20,10\nP1\n")?;
+        let request = protocol::JobRequest {
+            input,
+            directory: temp.path().join("media"),
+            kind: crate::document::DocumentKind::Epl,
+            policy: protocol::JobPolicy {
+                paper: protocol::PaperMode::Follow,
+                clock_unix_ms: Some(0),
+            },
+            output: protocol::JobOutput::Render,
+            settings: crate::Settings::default(),
+        };
+        let result = run_job(
+            binary,
+            &identity,
+            &request,
+            Some(cancel),
+            Duration::from_secs(30),
+        )?;
+        ensure!(
+            result.pages.len() == 1
+                && result.pages[0].width == 96
+                && result.pages[0].height == 64
+                && result
+                    .warnings()
+                    .any(|warning| warning.code == "media.approximate"),
+            "Invalid job capabilities"
+        );
+    }
     Ok(identity)
 }
 pub fn read_metadata(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_metadata(path, 1024 * 1024)
+}
+fn read_bounded_metadata(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
-        .take(1024 * 1024 + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= 1024 * 1024,
+        bytes.len() as u64 <= limit,
         "Engine metadata exceeds size limit"
     );
     Ok(bytes)

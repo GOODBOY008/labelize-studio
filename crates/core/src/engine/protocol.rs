@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const PROTOCOL: u32 = 1;
+// Optional protocol-1 extension. Keep the original six operations sufficient
+// for documents that have not opted into the new media policy.
+pub const JOB_CAPABILITIES: &[&str] = &["job_media_v1", "job_diagnostics_v1"];
+pub mod job;
+pub use job::*;
 pub const CAPABILITIES: &[&str] = &[
     "detect",
     "render",
@@ -30,7 +35,20 @@ impl Identity {
             self.protocol, self.labelize_version, self.revision
         )
     }
+    pub fn supports_jobs(&self) -> bool {
+        JOB_CAPABILITIES
+            .iter()
+            .all(|cap| self.capabilities.iter().any(|v| v == cap))
+    }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.supports_jobs()
+                || !self
+                    .capabilities
+                    .iter()
+                    .any(|cap| JOB_CAPABILITIES.contains(&cap.as_str())),
+            "Incomplete job capabilities"
+        );
         ensure!(
             self.protocol == PROTOCOL && self.revision > 0,
             "Incompatible engine protocol"
@@ -82,6 +100,9 @@ pub struct Envelope {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
+    RenderJobV1 {
+        request: Box<JobRequest>,
+    },
     Detect {
         input: PathBuf,
         source_name: PathBuf,
