@@ -318,6 +318,9 @@ impl Drop for JobLock {
 
 impl JobLock {
     pub fn acquire(paths: &AppPaths, id: &str) -> Result<Self> {
+        Self::try_acquire(paths, id)?.context("Another worker owns this job")
+    }
+    pub fn try_acquire(paths: &AppPaths, id: &str) -> Result<Option<Self>> {
         let dir = paths.job_dir(id)?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -325,9 +328,11 @@ impl JobLock {
             .read(true)
             .write(true)
             .open(dir.join("render.lock"))?;
-        file.try_lock_exclusive()
-            .context("Another worker owns this job")?;
-        Ok(Self { file, dir })
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file, dir })),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn check(&self, store: &Store, job: &JobRecord) -> Result<()> {
@@ -411,20 +416,42 @@ impl JobLock {
 
 impl Store {
     pub fn claim(&self, job: &mut JobRecord) -> Result<()> {
-        ensure!(
-            job.state == JobState::Queued
-                && job.transport_complete
-                && job.lifecycle.intent.is_none(),
-            "Job cannot be claimed"
-        );
-        if job.lifecycle.input_sha256.is_none() {
-            job.lifecycle.input_sha256 = Some(job.input_digest(&self.paths)?);
+        ensure!(job.state == JobState::Queued, "Job cannot be claimed");
+        if job.lifecycle.intent.is_some() {
+            job.state = JobState::Held;
+            job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+            job.error = Some("Check the previous delivery before printing".into());
+            self.put(job)?;
+            anyhow::bail!("Queued job already has commit intent");
         }
+        // A v1 queue entry may have no digest. If validation fails before a
+        // worker is launched, persist that outcome so it cannot starve later jobs.
+        let checked = (|| -> Result<u32> {
+            ensure!(job.transport_complete, "Incomplete transport");
+            if job.lifecycle.input_sha256.is_none() {
+                job.lifecycle.input_sha256 = Some(job.input_digest(&self.paths)?);
+            }
+            job.attempts
+                .checked_add(1)
+                .context("Print attempts exhausted")
+        })();
+        let attempts = match checked {
+            Ok(n) => n,
+            Err(error) => {
+                job.state = JobState::Failed;
+                job.updated_at = Utc::now().to_rfc3339();
+                job.error = Some(
+                    format!("Cannot claim print job. {error:#}")
+                        .chars()
+                        .take(4096)
+                        .collect(),
+                );
+                self.put(job)?;
+                return Err(error);
+            }
+        };
         job.state = JobState::Processing;
-        job.attempts = job
-            .attempts
-            .checked_add(1)
-            .context("Print attempts exhausted")?;
+        job.attempts = attempts;
         job.lifecycle.attempt = Some(uuid::Uuid::new_v4().to_string());
         job.updated_at = Utc::now().to_rfc3339();
         self.put(job)

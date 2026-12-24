@@ -164,3 +164,37 @@ fn missing_or_inconsistent_delivery_is_never_replayed() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_unreadable_legacy_input_releases_the_front_of_the_queue() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("profile"))?;
+    let store = Store::open(paths.clone())?;
+    store.save_settings(&Settings {
+        output_dir: tmp.path().join("out"),
+        ..Default::default()
+    })?;
+    let input = tmp.path().join("label.zpl");
+    fs::write(&input, b"^XA^FO4,4^GB4,4,1^FS^XZ")?;
+    let mut first = store.import_zpl(&input, "old input", "test")?;
+    first.lifecycle.input_sha256 = None;
+    let db = rusqlite::Connection::open(paths.database())?;
+    db.execute(
+        "UPDATE jobs SET body=?1, created='0' WHERE id=?2",
+        rusqlite::params![serde_json::to_string(&first)?, first.id],
+    )?;
+    fs::remove_file(paths.job_dir(&first.id)?.join("input.zpl"))?;
+    let later = store.import_zpl(&input, "later", "test")?;
+    let mut selected = store.queued()?.unwrap();
+    assert_eq!(selected.id, first.id);
+    assert!(store.claim(&mut selected).is_err());
+    let failed = store.job(&first.id)?;
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(failed.error.is_some());
+    assert_eq!(failed.attempts, 0);
+    assert_eq!(store.queued()?.unwrap().id, later.id);
+    output::render_job(&paths, &later)?;
+    assert_eq!(store.job(&later.id)?.state, JobState::Saved);
+    assert!(!store.has_active_jobs()?);
+    Ok(())
+}

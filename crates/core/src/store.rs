@@ -720,28 +720,62 @@ impl Store {
         Ok(job)
     }
     pub fn recover(&self) -> Result<()> {
-        let mut stmt = self
+        self.recover_matching(true)
+    }
+    pub fn recover_workers(&self) -> Result<()> {
+        self.recover_matching(false)
+    }
+    fn recover_matching(&self, startup: bool) -> Result<()> {
+        // A renderer may outlive its scheduler. Retry locked attempts on
+        // later scheduling passes, but never interrupt live receptions.
+        let query = if startup {
+            "SELECT id FROM jobs WHERE state IN ('\"processing\"','\"committing\"','\"receiving\"')"
+        } else {
+            "SELECT id FROM jobs WHERE state IN ('\"processing\"','\"committing\"')"
+        };
+        let ids = self
             .connection
-            .prepare("SELECT body FROM jobs WHERE state IN ('\"receiving\"','\"processing\"','\"committing\"')")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let mut job: JobRecord = serde_json::from_str(&row?)?;
-            let Ok(_lock) = delivery::JobLock::acquire(&self.paths, &job.id) else {
+            .prepare(query)?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            let mut job = self.job(&id)?;
+            if startup && job.state == JobState::Receiving {
+                self.transition(
+                    &id,
+                    JobState::Failed,
+                    Some("Reception interrupted. Resubmit the original print job".into()),
+                )?;
                 continue;
+            }
+            let _guard = match delivery::JobLock::try_acquire(&self.paths, &id) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => continue,
+                Err(error) => {
+                    job.state = JobState::Held;
+                    job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+                    job.error = Some(format!("Cannot verify the previous delivery. {error:#}"));
+                    self.put(&mut job)?;
+                    continue;
+                }
             };
+            job = self.job(&id)?;
             if job.state == JobState::Committing {
                 self.reconcile_commit(&mut job)?;
-            } else if job.state == JobState::Receiving {
-                self.transition(
-                    &job.id,
-                    JobState::Failed,
-                    Some("Reception interrupted; resubmit the original print job".into()),
-                )?;
-            } else if job.lifecycle.attempt.is_some() && job.lifecycle.intent.is_none() {
-                self.transition(&job.id, JobState::Queued, None)?;
-            } else {
-                job.state = JobState::Held;
-                job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+            } else if job.state == JobState::Processing {
+                if job.attempt().is_ok() && job.lifecycle.intent.is_none() {
+                    if let Err(error) = job.verify_input(&self.paths) {
+                        job.state = JobState::Failed;
+                        job.error = Some(format!("Cannot resume print job. {error:#}"));
+                    } else {
+                        job.state = JobState::Queued;
+                        job.error = None;
+                    }
+                } else {
+                    job.state = JobState::Held;
+                    job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+                }
+                job.updated_at = Utc::now().to_rfc3339();
                 self.put(&mut job)?;
             }
         }

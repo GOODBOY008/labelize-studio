@@ -928,6 +928,7 @@ fn schedule(paths: AppPaths) {
     loop {
         let result = (|| -> Result<()> {
             let store = Store::open(paths.clone())?;
+            store.recover_workers()?;
             if let Some(mut job) = store.queued()? {
                 store.claim(&mut job)?;
                 if let Err(error) = process_job(&paths, &store, &job) {
