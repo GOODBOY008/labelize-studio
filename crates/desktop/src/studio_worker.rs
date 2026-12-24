@@ -140,26 +140,18 @@ pub fn submit(
 ) -> Result<JobRecord> {
     platform::ensure_daemon(paths)?;
     let engine = labelize_printer_core::engine::Client::new(paths)?;
-    let directory = tempfile::Builder::new()
-        .prefix("document-")
-        .tempdir_in(paths.root.join("incoming"))?;
-    let input = directory.path().join("input");
-    let selected = source.stage(&input, &engine.identity)?;
-    let job: JobRecord = ipc::request(
-        paths,
-        Request::SubmitDocument {
-            engine: Some(selected),
-            path: input,
-            title,
-            language: kind,
-            settings,
-        },
-    )?
-    .decode()?;
-    // The daemon has durably copied the input before responding. Closing the
-    // desktop after submission cannot interrupt this output job.
-    drop(directory);
-    Ok(job)
+    let mut submission = labelize_printer_core::DocumentSubmission {
+        id: uuid::Uuid::new_v4().to_string(),
+        title,
+        language: kind,
+        settings,
+        engine: engine.identity.clone(),
+        input_sha256: String::new(),
+        approval: None,
+    };
+    submission.stage(paths, |input| source.stage(input, &engine.identity))?;
+    drop(engine);
+    submission.send(paths)
 }
 
 pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {
@@ -168,7 +160,9 @@ pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {
         let job: JobRecord = ipc::request(paths, Request::Job { id: id.clone() })?.decode()?;
         match job.state {
             JobState::Saved => return Ok(job.output_files),
-            JobState::Failed => bail!("{}", job.error.unwrap_or_else(|| "Output failed".into())),
+            JobState::Failed | JobState::Held | JobState::Cancelled => {
+                bail!("{}", job.error.unwrap_or_else(|| "Output failed".into()))
+            }
             _ => {}
         }
         if start.elapsed() > Duration::from_secs(WORKER_TIMEOUT_SECONDS + 30) {

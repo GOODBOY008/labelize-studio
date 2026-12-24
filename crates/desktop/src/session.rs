@@ -133,7 +133,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 impl SessionStore {
     pub fn new(root: PathBuf) -> Self {
         Self {
-            root: root.join("workspace"),
+            root: root.join("workspace-v2"),
             generation: Mutex::new(0),
         }
     }
@@ -147,8 +147,9 @@ impl SessionStore {
     fn put(&self, bytes: &[u8], extension: &str) -> Result<String> {
         let key = digest(bytes);
         let path = self.blob_path(&key, extension)?;
-        if !path.exists() {
+        if self.get(&key, extension, bytes.len() as u64).is_err() {
             atomic_write(&path, bytes)?;
+            self.get(&key, extension, bytes.len() as u64)?;
         }
         Ok(key)
     }
@@ -176,7 +177,7 @@ impl SessionStore {
             keys.push(self.put(&serde_json::to_vec(&draft)?, "json")?);
         }
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             tabs: keys,
             active: workspace.active,
             recent: workspace.recent.into_iter().take(20).collect(),
@@ -190,6 +191,11 @@ impl SessionStore {
             }
         }
         atomic_write(&path, &serde_json::to_vec(&manifest)?)?;
+        // A complete v2 generation is the cutover point. A pre-v2 program
+        // cannot collect these immutable blobs or overwrite their manifest.
+        if !self.root.join("migrated").exists() {
+            atomic_write(&self.root.join("migrated"), b"2")?;
+        }
         *saved = sequence;
         // Keep both complete generations. A crash at any earlier step leaves
         // the previous manifest and all its immutable blobs intact.
@@ -231,15 +237,29 @@ impl SessionStore {
         }
     }
     pub fn load(&self) -> (Workspace, Vec<String>) {
-        let path = self.root.join("workspace.json");
-        if !path.exists() {
-            return (Workspace::default(), Vec::new());
+        if !self.root.join("workspace.json").exists()
+            && !self.root.join("migrated").exists()
+            && !self.root.join("workspace.previous.json").exists()
+        {
+            let old = self.root.with_file_name("workspace");
+            if !old.join("workspace.json").exists() && !old.join("workspace.previous.json").exists()
+            {
+                return (Workspace::default(), Vec::new());
+            }
+            return Self {
+                root: old,
+                generation: Mutex::new(0),
+            }
+            .read_generation(1);
         }
+        self.read_generation(2)
+    }
+    fn read_generation(&self, version: u32) -> (Workspace, Vec<String>) {
         let mut warnings = Vec::new();
         let manifest = |name: &str| -> Result<Manifest> {
             let m: Manifest =
                 serde_json::from_slice(&read_bounded(&self.root.join(name), 1024 * 1024)?)?;
-            ensure!(m.version == 1, "Unsupported workspace version");
+            ensure!(m.version == version, "Unsupported workspace version");
             Ok(m)
         };
         let m = match manifest("workspace.json") {
@@ -541,5 +561,34 @@ mod tests {
         remember_recent(&mut recent, temp.path().join("20.zpl"));
         assert_eq!(recent.len(), 20);
         assert!(recent[0].ends_with("20.zpl"));
+    }
+    #[test]
+    fn workspace_v1_is_read_only_and_cannot_replace_v2_after_cutover() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(temp.path().into());
+        let mut draft = Draft::new(Settings::default());
+        draft.kind = DocumentKind::Epl;
+        draft.source = b"N\nq384\nQ256,24\nLO4,4,4,4\nP1".to_vec();
+        draft.options.width_mm = 100.;
+        let id = draft.id.clone();
+        let mut initial = Workspace::default();
+        initial.tabs.push(draft);
+        store.save(1, initial).unwrap();
+        let old = temp.path().join("workspace");
+        fs::rename(&store.root, &old).unwrap();
+        let path = old.join("workspace.json");
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest.version = 1;
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (restored, warnings) = store.load();
+        assert!(warnings.is_empty());
+        assert_eq!(restored.tabs[0].id, id);
+        assert_eq!(restored.tabs[0].options.width_mm, 100.);
+        assert!(restored.tabs[0].options.job_policy.is_legacy());
+        store.save(2, restored).unwrap();
+        fs::write(&path, b"old program overwrote its manifest").unwrap();
+        assert_eq!(store.load().0.tabs[0].id, id);
+        store.save(3, Workspace::default()).unwrap();
+        assert!(store.load().0.tabs.is_empty());
     }
 }

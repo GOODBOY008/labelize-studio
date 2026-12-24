@@ -21,6 +21,12 @@ pub struct JobPolicy {
     pub clock_unix_ms: Option<i64>,
 }
 
+impl JobPolicy {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobOutput {

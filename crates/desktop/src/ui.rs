@@ -1135,6 +1135,18 @@ impl PrinterApp {
                 JobState::Receiving => (self.text(Text::Receiving), MUTED),
                 JobState::Queued => (self.text(Text::Queued), MUTED),
                 JobState::Processing => (self.text(Text::Processing), ACCENT),
+                JobState::Committing => (self.text(Text::Committing), ACCENT),
+                JobState::Held => (
+                    self.text(match job.lifecycle.hold {
+                        Some(labelize_printer_core::HoldReason::Approval) => Text::AwaitingApproval,
+                        Some(labelize_printer_core::HoldReason::VerifyDelivery) => {
+                            Text::VerifyDelivery
+                        }
+                        _ => Text::JobPaused,
+                    }),
+                    0x995b08,
+                ),
+                JobState::Cancelled => (self.text(Text::JobCancelled), MUTED),
                 JobState::Saved => (self.text(Text::Saved), 0x17603d),
                 JobState::Failed => (self.text(Text::Failed), 0xa22a34),
             };
