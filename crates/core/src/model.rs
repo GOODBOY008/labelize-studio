@@ -229,6 +229,9 @@ pub struct Lifecycle {
     pub input_sha256: Option<String>,
     pub hold: Option<HoldReason>,
     pub warnings: Vec<crate::approval::Notice>,
+    /// A random token binds a child to the specific attempt that started it.
+    pub attempt: Option<String>,
+    pub intent: Option<CommitIntent>,
     pub warning_key: Option<String>,
     pub approval: Option<String>,
 }
@@ -268,8 +271,36 @@ pub struct JobRecord {
     pub engine: Option<crate::engine::protocol::Identity>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitIntent {
+    pub attempt: String,
+    pub directory: PathBuf,
+    pub receipt_sha256: String,
+    pub file_count: usize,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileProof {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputReceipt {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub attempt: String,
+    #[serde(default)]
+    pub attempt_number: u32,
+    #[serde(default)]
+    pub input_sha256: String,
+    #[serde(default)]
+    pub snapshot_sha256: String,
+    #[serde(default)]
+    pub manifest: Vec<FileProof>,
     pub job_id: String,
     pub page_count: usize,
     pub files: Vec<PathBuf>,

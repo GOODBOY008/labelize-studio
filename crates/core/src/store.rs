@@ -202,6 +202,12 @@ impl Store {
     /// A stale worker, retry or confirmation may not overwrite a newer
     /// decision. Persist the indexed state and the record in a single write.
     pub fn put(&self, job: &mut JobRecord) -> Result<()> {
+        if job.state == JobState::Queued
+            && job.transport_complete
+            && job.lifecycle.input_sha256.is_none()
+        {
+            job.lifecycle.input_sha256 = Some(job.input_digest(&self.paths)?);
+        }
         let expected = job.lifecycle.revision;
         job.lifecycle.revision = expected.checked_add(1).context("Job revision exhausted")?;
         let write = (|| -> Result<()> {
@@ -213,9 +219,10 @@ impl Store {
                     params![job.id, state, job.created_at, body],
                 )?;
             } else {
-                let changed=self.connection.execute(
+                let changed = self.connection.execute(
                     "UPDATE jobs SET state=?1,body=?2,revision=revision+1 WHERE id=?3 AND revision=?4",
-                    params![state,body,job.id,expected])?;
+                    params![state, body, job.id, expected],
+                )?;
                 ensure!(changed == 1, "Job changed while handling this request");
             }
             Ok(())
@@ -413,6 +420,20 @@ impl Store {
         error: Option<String>,
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
+        ensure!(
+            !matches!(
+                job.state,
+                JobState::Saved | JobState::Cancelled | JobState::Held | JobState::Committing
+            ) && !matches!(
+                state,
+                JobState::Saved | JobState::Committing | JobState::Held | JobState::Cancelled
+            ),
+            "This state requires a verified decision or receipt"
+        );
+        if state == JobState::Processing {
+            self.claim(&mut job)?;
+            return Ok(job);
+        }
         if job.state == JobState::Failed && state == JobState::Queued {
             job.lifecycle.approval = None;
             job.lifecycle.warning_key = None;
@@ -681,7 +702,7 @@ impl Store {
     }
     pub fn retry(&self, id: &str) -> Result<JobRecord> {
         let job = self.job(id)?;
-        if job.state != JobState::Failed {
+        if job.state != JobState::Failed || job.lifecycle.intent.is_some() {
             bail!("Only failed jobs can be retried");
         }
         if !job.transport_complete {
@@ -701,36 +722,30 @@ impl Store {
     pub fn recover(&self) -> Result<()> {
         let mut stmt = self
             .connection
-            .prepare("SELECT body FROM jobs WHERE state IN ('\"receiving\"','\"processing\"')")?;
+            .prepare("SELECT body FROM jobs WHERE state IN ('\"receiving\"','\"processing\"','\"committing\"')")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
-            let job: JobRecord = serde_json::from_str(&row?)?;
-            if job.state == JobState::Receiving {
+            let mut job: JobRecord = serde_json::from_str(&row?)?;
+            let Ok(_lock) = delivery::JobLock::acquire(&self.paths, &job.id) else {
+                continue;
+            };
+            if job.state == JobState::Committing {
+                self.reconcile_commit(&mut job)?;
+            } else if job.state == JobState::Receiving {
                 self.transition(
                     &job.id,
                     JobState::Failed,
                     Some("Reception interrupted; resubmit the original print job".into()),
                 )?;
-            } else {
+            } else if job.lifecycle.attempt.is_some() && job.lifecycle.intent.is_none() {
                 self.transition(&job.id, JobState::Queued, None)?;
+            } else {
+                job.state = JobState::Held;
+                job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+                self.put(&mut job)?;
             }
         }
         Ok(())
-    }
-    pub fn record_receipt(&self, id: &str, receipt: &OutputReceipt) -> Result<JobRecord> {
-        anyhow::ensure!(
-            receipt.job_id == id && receipt.page_count > 0,
-            "Invalid worker receipt"
-        );
-        let mut job = self.job(id)?;
-        job.state = JobState::Saved;
-        job.page_count = receipt.page_count;
-        job.output_files = receipt.files.clone();
-        job.engine = receipt.engine.clone();
-        job.updated_at = Utc::now().to_rfc3339();
-        job.error = None;
-        self.put(&mut job)?;
-        Ok(job)
     }
 }
 

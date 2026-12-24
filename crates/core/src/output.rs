@@ -21,18 +21,64 @@ pub struct RenderedPage {
     pub dpi_y: f64,
 }
 
-/// Commit rendered label documents or system raster pages through one output sink.
-pub fn render_job(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> {
-    if matches!(job.input, PrintJobInput::RasterPages { .. }) {
-        return render_job_inner(paths, job);
+/// In-process callers and the scheduler use the same durable commit protocol.
+pub fn render_job(paths: &AppPaths, original: &JobRecord) -> Result<OutputReceipt> {
+    let store = Store::open(paths.clone())?;
+    let lock = delivery::JobLock::acquire(paths, &original.id)?;
+    let mut job = store.job(&original.id)?;
+    if job.state == JobState::Saved {
+        return OutputReceipt::committed(&job);
     }
-    let engine = crate::engine::Client::pinned(paths, job.engine.as_ref())?;
-    let mut job = job.clone();
-    job.engine = Some(engine.identity.clone());
-    engine.scope(|| render_job_inner(paths, &job))
+    anyhow::ensure!(
+        job.lifecycle.revision == original.lifecycle.revision,
+        "Refresh the job before rendering"
+    );
+    store.claim(&mut job)?;
+    let result = prepare(&store, &lock, &mut job).and_then(|_| lock.commit(&store, &mut job));
+    if let Err(error) = &result {
+        store.attempt_failed(&job, format!("{error:#}"))?;
+    }
+    result
 }
 
-fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> {
+/// Run only in the isolated child. The parent must still verify the receipt,
+/// persist commit intent and publish the whole directory under the job lock.
+pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> Result<()> {
+    lock.check(store, job)?;
+    anyhow::ensure!(
+        job.state == JobState::Processing && job.lifecycle.intent.is_none(),
+        "Stale worker"
+    );
+    job.verify_input(&store.paths)?;
+    if matches!(job.input, PrintJobInput::RasterPages { .. }) {
+        return render_job_inner(&store.paths, job);
+    }
+    let client = engine::Client::pinned(&store.paths, job.engine.as_ref())?;
+    job.engine = Some(client.identity.clone());
+    if !matches!(
+        job.input,
+        PrintJobInput::LabelFile {
+            language: document::DocumentKind::Design,
+            ..
+        }
+    ) && client.identity.supports_jobs()
+    {
+        job.settings
+            .job_policy
+            .clock_unix_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+    }
+    store.put(job)?;
+    let result = client.scope(|| render_job_inner(&store.paths, job));
+    if let Err(error) = &result {
+        if let Some(review) = error.downcast_ref::<approval::Review>() {
+            store.hold_review(job, review)?;
+        }
+    }
+    result
+}
+
+fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<()> {
     job.settings.validate_for(match &job.input {
         PrintJobInput::LabelFile { language, .. } => Some(*language),
         _ => None,
@@ -41,45 +87,14 @@ fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> 
         job.transport_complete,
         "Incomplete transport cannot be rendered"
     );
-    let stamp = chrono::DateTime::parse_from_rfc3339(&job.created_at)?
-        .format("%Y%m%d-%H%M%S")
-        .to_string();
-    let base = format!("{stamp}_{}", job.id);
+    let base = job.output_base()?;
     fs::create_dir_all(&job.settings.output_dir).context("Cannot create output directory")?;
-    let final_dir = job.settings.output_dir.join(&base);
-    // A complete receipt lets recovery finish the DB transaction after an output commit.
-    if final_dir.exists() {
-        let receipt: OutputReceipt = serde_json::from_slice(
-            &fs::read(final_dir.join(".labelize-job.json"))
-                .context("Output directory already exists without a valid receipt")?,
-        )?;
-        anyhow::ensure!(
-            receipt.job_id == job.id && receipt.page_count > 0 && receipt.page_count <= MAX_PAGES,
-            "Existing output belongs to another or invalid job"
-        );
-        anyhow::ensure!(
-            match job.settings.format {
-                OutputFormat::Pdf => receipt.files.len() == 1,
-                OutputFormat::Png => receipt.files.len() == receipt.page_count,
-                OutputFormat::Zpl => receipt.page_count == 1 && receipt.files.len() == 1,
-            },
-            "Existing output receipt has an invalid file count"
-        );
-        anyhow::ensure!(
-            receipt
-                .files
-                .iter()
-                .all(|p| p.parent() == Some(final_dir.as_path()) && p.is_file()),
-            "Previously committed output files are missing"
-        );
-        return Ok(receipt);
-    }
-    let temp_dir = job.settings.output_dir.join(format!(".{base}.partial"));
-    if temp_dir.exists() {
-        fs::remove_dir_all(&temp_dir)?;
-    }
+    let final_dir = job.destination()?;
+    let temp_dir = job.staging()?;
+    // Never remove or reuse a pre-existing staging directory.
     fs::create_dir(&temp_dir)?;
-    let result = (|| -> Result<OutputReceipt> {
+    let result = (|| -> Result<()> {
+        paths::private_dir(&temp_dir)?;
         let mut sink = PageSink::new(
             job.settings.format,
             temp_dir.clone(),
@@ -124,16 +139,9 @@ fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> 
                 }
             }
         }
-        let mut receipt = sink.finish(&job.id)?;
-        receipt.engine = job.engine.clone();
-        atomic_write(
-            &temp_dir.join(".labelize-job.json"),
-            &serde_json::to_vec_pretty(&receipt)?,
-        )?;
-        fs::rename(&temp_dir, &final_dir).context("Cannot commit output files")?;
-        #[cfg(unix)]
-        fs::File::open(&job.settings.output_dir)?.sync_all()?;
-        Ok(receipt)
+        let (count, files) = sink.finish()?;
+        OutputReceipt::prepare(job, paths, count, files)?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -329,7 +337,7 @@ impl PageSink {
         }
         Ok(())
     }
-    fn finish(mut self, id: &str) -> Result<OutputReceipt> {
+    fn finish(mut self) -> Result<(usize, Vec<PathBuf>)> {
         anyhow::ensure!(self.count > 0, "Cannot save an empty print job");
         if self.format == OutputFormat::Pdf && self.files.is_empty() {
             self.document.objects.insert(
@@ -348,11 +356,6 @@ impl PageSink {
             file.sync_all()?;
             self.files.push(self.final_dir.join(name));
         }
-        Ok(OutputReceipt {
-            engine: None,
-            job_id: id.into(),
-            page_count: self.count,
-            files: self.files,
-        })
+        Ok((self.count, self.files))
     }
 }
