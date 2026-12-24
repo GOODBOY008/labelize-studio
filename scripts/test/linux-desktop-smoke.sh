@@ -44,6 +44,9 @@ echo 'Checking Linux X11'
 env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
     dbus-run-session -- python3 scripts/test/desktop-smoke.py --bin-dir "$binary_dir"
 
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET STUDIO_TEST_XVFB="$DISPLAY" \
+    dbus-run-session -- python3 scripts/test/x11-export-smoke.py "$binary_dir"
+
 # GPUI expects an input seat. The nested X11 backend supplies virtual input.
 weston --backend=x11-backend.so --use-pixman --shell=kiosk-shell.so \
     --width=1280 --height=900 --socket=studio-smoke --idle-time=0 > "$runtime_dir/weston.log" 2>&1 &

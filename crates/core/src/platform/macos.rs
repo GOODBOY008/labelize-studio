@@ -26,7 +26,7 @@ pub(super) fn set_autostart(paths: &AppPaths, daemon: &Path, enabled: bool) -> R
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>com.labelize.printer</string>
-<key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
+<key>ProgramArguments</key><array><string>{}</string><string>run</string></array>
 <key>EnvironmentVariables</key><dict><key>LABELIZE_PRINTER_HOME</key><string>{}</string></dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string>
@@ -92,9 +92,19 @@ pub(super) fn refresh_studio_launch_agent(paths: &AppPaths) -> Result<()> {
 }
 
 fn studio_launch_agent_needs_refresh(record: &serde_json::Value, root: &Path) -> bool {
+    let Some(args) = record["ProgramArguments"].as_array() else {
+        return false;
+    };
     record["Label"] == "com.labelize.printer"
-        && record["ProgramArguments"][0]
-            == "/Applications/Labelize Printer.app/Contents/MacOS/labelize-printer-daemon"
+        && args.len() == 2
+        && args[1] == "serve"
+        && matches!(
+            args[0].as_str(),
+            Some(
+                "/Applications/Labelize Printer.app/Contents/MacOS/labelize-printer-daemon"
+                    | "/Applications/Labelize Studio.app/Contents/MacOS/labelize-printer-daemon"
+            )
+        )
         && record["EnvironmentVariables"]["LABELIZE_PRINTER_HOME"].as_str() == root.to_str()
 }
 
@@ -116,7 +126,10 @@ mod migration_tests {
         ));
         record["ProgramArguments"][0] =
             "/Applications/Labelize Studio.app/Contents/MacOS/labelize-printer-daemon".into();
+        assert!(studio_launch_agent_needs_refresh(&record, root));
+        record["ProgramArguments"][1] = "run".into();
         assert!(!studio_launch_agent_needs_refresh(&record, root));
+        record["ProgramArguments"][1] = "serve".into();
         record["ProgramArguments"][0] = "/private/qa/labelize-printer-daemon".into();
         assert!(!studio_launch_agent_needs_refresh(&record, root));
         assert!(!studio_launch_agent_needs_refresh(

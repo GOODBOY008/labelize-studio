@@ -8,22 +8,26 @@ Labelize Studio separates input acquisition, job management, rendering, and file
 
 ```mermaid
 flowchart TD
-  W[Windows application] --> Z[ZDesigner generates ZPL]
-  Z --> RAW[Local RAW receiver]
-  M[macOS or Linux application] --> OS[System rasterization]
-  OS --> IPP[PAPPL IPP receiver]
-  F[Label file or design template] --> IPC[Local document submission]
-  RAW --> J[Background job manager: input spool and settings snapshot]
-  IPP --> J
-  IPC --> J
-  J -->|Printer-language file| P[Labelize parser]
-  J -->|Design template| D[Designer raster or native scene]
-  P --> L[Labelize raster or vector scene]
-  J -->|System raster| R[Raster adapter]
-  L --> O[Unified PDF or PNG output]
+  F[Open a file] --> E[Workspace and preview]
+  E -->|Export| I[Freeze input and options]
+  I -->|Submit once by ID| J[Durable local queue]
+  W[Optional Windows queue] --> Z[ZDesigner ZPL over local RAW]
+  M[Optional CUPS queue] --> R[PAPPL system raster]
+  Z --> J
+  R --> J
+  J -->|Printer commands| P[Labelize job preparation]
+  P -->|Needs approval| H[Held for review]
+  H -->|Approved| J
+  P -->|Ready| L[Labelize rendering]
+  J -->|Design| D[Designer raster or vector scene]
+  J -->|Received raster| A[Raster adapter]
+  L --> O[Stage PDF or PNG with receipt]
   D --> O
-  R --> O
-  O --> SAVE[Atomic file commit, then Saved]
+  A --> O
+  O --> C[Record commit intent]
+  C --> V[Publish and verify]
+  V -->|Verified| S[Saved]
+  V -->|Uncertain| U[Operator verification]
 ```
 
 ## Component responsibilities
@@ -65,7 +69,7 @@ If `job-pages-per-set` indicates that the client already expanded copies, the ad
 
 ### Direct documents
 
-`SubmitDocument` takes a language or design-template type and a per-job settings snapshot. The daemon copies the input into its private job directory before responding, so the job no longer depends on the original file or the desktop process. Workspace settings do not overwrite system-queue settings.
+The desktop freezes the input, settings and engine under a UUID before sending `SubmitDocumentV2`. After any lost response it checks that UUID. A matching fingerprint returns the existing task. The original `SubmitDocument` remains available for command-line callers. The daemon durably stores the entire input before acknowledging it.
 
 For parameter previews, the isolated renderer exports the current design snapshot or reads the original template bytes. The Labelize SDK returns the field list and per-object validation problems. A valid record produces a native job in the private preview directory. The preview and subsequent PNG/PDF export use that job. Each tab keeps its preview record separate from the design and recovery snapshot.
 
@@ -78,23 +82,30 @@ The legacy `Zpl` input representation remains supported for RAW and previously s
 stateDiagram-v2
   Receiving --> Queued: Complete input persisted
   Receiving --> Failed: Interrupted or invalid reception
-  Queued --> Processing: Worker starts
-  Processing --> Saved: Output committed
-  Queued --> Failed: Scheduling failure
-  Processing --> Failed: Rendering or output failure
-  Processing --> Queued: Service restarts
-  Failed --> Queued: Retry with complete input and the same ID
+  Queued --> Processing: Claim an attempt
+  Processing --> Held: Warning or missing dependency
+  Processing --> Committing: Validated receipt and intent
+  Committing --> Saved: Verify published files
+  Committing --> Held: Uncertain delivery
+  Held --> Saved: Operator verifies delivery
+  Held --> Queued: Approve, restore or reissue
+  Held --> Cancelled: Cancel an unpublished job
+  Processing --> Failed: Definite pre-commit failure
+  Processing --> Queued: Safe recovery
+  Failed --> Queued: Explicit retry of complete input
 ```
 
 A `JobRecord` and settings snapshot are created when a RAW connection opens or an IPP raster job begins. IPP first calls `begin-raster` to obtain a UUID, then submits a manifest with that UUID. Settings changed during a long reception do not affect the job already being received.
 
 SQLite uses WAL mode and FULL synchronization. Input is written to private application storage and synced before the job is queued. The database records state, source, settings, page count, output files, errors, and retry attempts. Receiving all bytes is distinct from saving the output.
 
-Each rendering job runs in a separate process without GUI or GPU initialization, with a 300-second timeout. An exclusive job-file lock prevents two workers from writing the same task after a restart. Output is written into a hidden temporary directory on the destination filesystem, then the whole directory is committed by rename. A completion receipt allows recovery if the process exits after the files are committed but before SQLite records success.
+A child process with a 300-second deadline renders one attempt under an exclusive job lock. It writes a hidden directory on the output volume, checks the files and records the receipt both there and in the private spool. The receipt includes the attempt UUID, input and settings digests, engine identity, ordered file sizes and SHA-256 digests. The scheduler rechecks ownership and persists the intent in SQLite before an exclusive same-volume rename. It verifies the published directory before recording success. The output remains private to this attempt until the rename.
 
-On restart, `Processing` jobs return to `Queued`; incomplete `Receiving` jobs become `Failed`. Retries reuse the UUID and original settings. Fixing the original output directory's permissions enables retry; changing global settings does not silently redirect an existing failed job.
+Startup, timeout and unexpected worker termination use the same evidence. Interrupted reception fails. The scheduler waits for a live job lock. A complete, unchanged pre-commit snapshot can resume once automatically. Another interruption pauses it. A matching published receipt only needs accounting. A missing directory after intent, damaged receipt or changed output requires verification. A saved job stays saved even if the files move. Studio cannot prove that another system consumed the output only once.
 
-PAPPL's end-job callback waits for actual output success. It returns success only after the output files are committed; failures report an aborted IPP job. The daemon restarts PAPPL after a crash, and interrupted receptions fail and require resubmission. A parent-process check terminates the adapter when its daemon exits.
+A warning binds one decision to a task, input digest, settings, clock, engine, policy, affected pages, diagnostic codes and substitute geometry. Display translations do not enter this comparison. An unapproved warning releases the worker slot. A manual retry clears previous approval. Operator decisions preserve the previous attempt and intent. An explicit reissue creates a separate destination. The UI groups recovery notices and acknowledges only the events it displayed.
+
+PAPPL's end-job callback waits for actual output success. It returns success only after the output files are committed; failures report an aborted IPP job. When PAPPL exits unexpectedly, the daemon marks all incomplete IPP receptions as failed and sends a recovery notice before starting a replacement. A live RAW transfer can continue through an interrupted system call without extending its idle deadline. A parent-process check terminates the adapter when its daemon exits.
 
 If staging fails before an error manifest can be written, the adapter also reports the failure over IPC. A completely full database disk can prevent even the failure state from being recorded; logs are retained, and restart recovery applies after space is freed.
 
@@ -109,19 +120,19 @@ If staging fails before an error manifest can be written, the adapter also repor
 | `JobRecord` | UUID, settings snapshot, input, state, output locations, and diagnostics. |
 | `OutputReceipt` | Committed files and page count used to recover completion. |
 
-ZPL parsing uses `parse_with_options` to enable declared dimensions, complete-format validation, and a 1,000-label limit. The original parser API keeps its default behavior. Valid `^PW` and `^LL` dimensions take precedence over fallback settings. `^LL` takes effect before the first `^FS`; later changes apply to the next label.
+Only the standalone engine links Labelize. Its optional protocol-1 job operation uses Labelize’s shared Rust preparation API for all five languages. Each axis records a declaration, inherited value, fallback or fixed size. Geometry, page order, copy expansion and printer-specific completeness checks stay in Labelize. New EPL files follow the job, and existing drafts retain compatibility. Older engines can handle legacy documents. An explicit paper policy requires the new capabilities.
 
 ## Desktop previews and designs
 
-`core::document::render` is shared by preview and raster/PNG export, including page order, dimensions, and canvas limits. `document::vector_pdf` uses the same settings and parsed labels, retaining native scenes until multipage PDF encoding. The desktop starts the daemon's standalone `preview` subcommand with a 300-second timeout. That process writes PNG pages and page metadata; the desktop decodes display images off the UI thread, serializes decoding, and cancels obsolete page loads. A display image is bounded to 2048 × 2048 pixels without enlarging smaller pages, alongside at most five 120 × 176 thumbnails. Full-resolution preview files remain on disk.
+The host validates versioned reports from the isolated engine. Preview, raster export and vector PDF use the same job preparation. The renderer never sees the final destination during preview. Legacy protocol operations remain for design and template work and for old hosts. Already-expanded system raster pages bypass printer-language parsing.
 
 `preview_images` keeps decoded images in a shared 64 MiB CPU LRU cache, keyed by the render's unique temporary directory and page number. Switching back to a cached page displays it synchronously, without reading PNGs or starting a renderer. New revisions and closed documents remove their old entries. Cache misses retain the last successful image and its dimensions until a replacement is ready; the updating indicator overlays the canvas without changing its size. Inactive and closed tabs still evict GPU textures at the next frame boundary, rebuilding that frame to avoid presenting a scene with freed textures. Ancestor notifications are consolidated into the required root invalidation. Temporary preview directories are owned by the desktop and cleaned up when their handles are dropped.
 
 `desktop::workbench` owns independent `Studio` document entities. Editors, selected objects, undo history, revisions, page selection, and export options belong to a document, while queue setup and defaults remain application-level settings. File loading, saving, preview rendering, and job submission have separate states.
 
-Text/property changes debounce for 500 ms. `preview_queue` runs at most one child, kills and reaps cancelled renderers, and prioritizes the active document. Request IDs are separate from content revisions, so a cancelled callback cannot invalidate a new preview at the same revision. Rendering and callbacks never reset input focus. Exports use a fresh payload/settings snapshot and return to editing after `SubmitDocument` durably accepts the job; completion polling is independent of preview caches.
+Text/property changes debounce for 500 ms. `preview_queue` runs at most one child, kills and reaps cancelled renderers, and prioritizes the active document. Request IDs are separate from content revisions, so a cancelled callback cannot invalidate a new preview at the same revision. Rendering and callbacks never reset input focus. Exports use a fresh payload/settings snapshot and return to editing after `SubmitDocumentV2` durably accepts the job. Completion polling is independent of preview caches.
 
-`session` stores a versioned workspace manifest and immutable, SHA-256-addressed draft/source blobs under the user's private `workspace` directory. Raw input fields are captured without requiring successful rendering or validation. After one second of inactivity, drafts are written before the manifest is atomically replaced. The previous complete generation remains available for recovery; unreferenced blobs are then collected. Monotonic save sequences and a mutex serialize autosaves with the close-time flush. Corrupt manifests fall back to the previous generation, and a damaged draft does not discard other valid tabs. Recovery warnings require acknowledgement and archive the original workspace before replacement. Disk write failures keep the window open with a retry action.
+`session` stores a versioned workspace manifest and immutable, SHA-256-addressed draft/source blobs under the user's private `workspace-v2` directory. The original `workspace` remains readable until the first complete v2 snapshot. Raw input fields are captured without requiring successful rendering or validation. After one second of inactivity, drafts are written before the manifest is atomically replaced. The previous complete generation remains available for recovery; unreferenced blobs are then collected. Monotonic save sequences and a mutex serialize autosaves with the close-time flush. Corrupt manifests fall back to the previous generation, and a damaged draft does not discard other valid tabs. Recovery warnings require acknowledgement and archive the original workspace before replacement. Disk write failures keep the window open with a retry action.
 
 Source files are separate from local drafts. Save checks the digest of the last loaded/saved source before replacement, prompts on external modification or removal, and clears the unsaved indicator only if the saved revision is still current. Save cancellation retains the tab. UI settings (`desktop.json`) stay compatible with existing language-only preferences.
 
@@ -143,7 +154,9 @@ RAW and IPP listen only on IPv4 loopback. RAW itself has no user authentication,
 
 Queue setup first attempts the user's existing permissions, then requests macOS authorization or Linux PolicyKit elevation if needed. Windows queue scripts elevate when required. Routine processing is not elevated. Setup refuses to replace an unrelated printer or port with the same name.
 
-Login startup uses a Windows scheduled task, macOS LaunchAgent, or Linux user-level systemd service. Closing GPUI leaves the daemon running; `stop` requires an idle queue. After queue installation, a port conflict is reported instead of silently changing ports and disconnecting the system queue. The user must resolve the conflict and repair the queue.
+A fresh workspace needs no daemon or print ports. A local submission starts the existing background executable with `run`. A startup lock spans admission and the last idle check. A separate data-directory lock permits one scheduler. Pending approvals and uncertain deliveries do not keep the process alive. A verified printer profile keeps only its system input active. The explicit `serve` command supports local RAW and IPP diagnostics.
+
+Login startup uses a Windows scheduled task, macOS LaunchAgent or Linux user service. Queue setup verifies the profile and endpoint before changing a previous registration. A conflict on a saved port requires repair. Removing the queue stops reception and retains local history and files.
 
 ## Resource limits and retention
 

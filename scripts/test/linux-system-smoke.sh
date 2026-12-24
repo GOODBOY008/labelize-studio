@@ -9,22 +9,76 @@ mkdir -p /run/dbus
 [ -e /run/dbus/system_bus_socket ] || dbus-daemon --system --fork
 /usr/sbin/cupsd
 export LABELIZE_PRINTER_HOME=/tmp/labelize-system-smoke
-/opt/labelize-printer/labelize-printer-daemon serve >/build/.cache/linux-system-daemon.log 2>&1 &
 python3 - "$version" <<'PY'
-import json,pathlib,subprocess,sys,time
+import json,os,pathlib,subprocess,sys,time
 cli='/opt/labelize-printer/labelize-printer-daemon'
 def call(*args):
     r=subprocess.run([cli,*args],text=True,capture_output=True,check=True)
     return json.loads(r.stdout)
-for _ in range(150):
-    try: s=call('status'); break
-    except subprocess.CalledProcessError: time.sleep(.2)
-else: raise RuntimeError('Daemon unavailable')
-assert s['version'] == sys.argv[1], s['version']
+def stopped():
+    for _ in range(150):
+        if subprocess.run([cli,'status'],capture_output=True).returncode != 0: return
+        time.sleep(.1)
+    raise RuntimeError("Runner is still online")
+def ready():
+    for _ in range(150):
+        try:
+            snap=call('status')
+            if snap['platform']['ipp_running']: return snap
+        except subprocess.CalledProcessError: pass
+        time.sleep(.2)
+    raise RuntimeError("IPP adapter unavailable")
+
+s=call('history')
+assert s['version']==sys.argv[1] and not s['platform']['ipp_running'] and not s['raw_listening']
 settings=s['settings'];settings.update(autostart=False,output_dir='/tmp/labelize-system-output',format='pdf')
 p=pathlib.Path('/tmp/labelize-settings.json');p.write_text(json.dumps(settings))
-call('settings','--file',str(p));call('install')
+call('settings','--file',str(p))
+stopped()
+# This queue exists only in the disposable CUPS server. Never repurpose
+# another queue, even with a loopback URI and the default printer name.
+foreign="socket://127.0.0.1:20010"
+subprocess.run(['/usr/sbin/lpadmin','-p','LabelizePrinter','-E','-v',foreign,'-m','raw'],check=True)
+assert subprocess.run([cli,'install'],capture_output=True).returncode!=0
+stopped()
+removed=call('uninstall')
+assert not removed['platform']['queue_installed'] and not removed['settings']['setup_complete']
+stopped()
+assert foreign in subprocess.check_output(['lpstat','-v','LabelizePrinter'],text=True)
+assert not call('settings')['setup_complete']
+subprocess.run(['/usr/sbin/lpadmin','-x','LabelizePrinter'],check=True)
+print('PASS idle installation and refusal to replace a foreign CUPS queue',flush=True)
+# Exercise the rollback between a successful lpadmin and persisting the
+# enabled profile. Only the disposable test service sees this failing shim.
+shim=pathlib.Path('/tmp/simulate-login-failure')
+shim.mkdir()
+script=shim/'systemctl'
+script.write_text('#!/bin/sh\necho "test failure" >&2\nexit 1\n')
+script.chmod(0o755)
+p.write_text(json.dumps(dict(settings,autostart=True)))
+call('settings','--file',str(p))
+result=subprocess.run([cli,'install'],capture_output=True,text=True,
+    env=dict(os.environ,PATH=str(shim)+':'+os.environ['PATH'],XDG_CONFIG_HOME=str(shim)))
+assert result.returncode and 'test failure' in result.stderr,result
+stopped()
+assert not call('settings')['setup_complete']
+assert not (shim/'systemd/user/labelize-printer.service').exists()
+assert subprocess.run(['lpstat','-p','LabelizePrinter'],capture_output=True).returncode!=0
+p.write_text(json.dumps(settings))
+call('settings','--file',str(p))
+print('PASS failed login registration rolls back both the queue and user unit',flush=True)
+s=call('install')
+assert s['platform']['queue_installed'] and s['platform']['ipp_running'] and not s['raw_listening'],s
+url=subprocess.check_output(['lpstat','-v','LabelizePrinter'],text=True)
 subprocess.run(['dbus-run-session','--','python3','scripts/test/linux-update-printer.py',sys.argv[1]],check=True,timeout=100)
+assert not ready()['raw_listening']
+call('stop');stopped()
+with open('/build/.cache/linux-system-daemon.log','w') as log:
+    daemon=subprocess.Popen([cli,'run'],stdout=log,stderr=log)
+s=ready()
+assert s['platform']['queue_installed'] and not s['raw_listening']
+assert subprocess.check_output(['lpstat','-v','LabelizePrinter'],text=True)==url
+print('PASS verified queue resumes at its original endpoint',flush=True)
 source=call('test-print','--wait')
 subprocess.run(['lp','-d','LabelizePrinter','-n','2','-o','media=na_index-4x6_4x6in',source['output_files'][0]],check=True)
 for _ in range(300):
@@ -39,9 +93,15 @@ for page in j['input']['pages']:
     assert abs(page['width_mm']-101.6)<.02 and abs(page['height_mm']-152.4)<.02,page
 pathlib.Path('/build/.cache/linux-system-job.json').write_text(json.dumps(j,indent=2))
 print('PASS installed DEB: CUPS queue -> real PDF filter -> PAPPL -> 2-page PDF, 101.6 x 152.4 mm',flush=True)
+removed=call('uninstall')
+assert not removed['settings']['setup_complete'] and not removed['platform']['ipp_running'] and not removed['raw_listening']
+assert daemon.wait(timeout=15)==0
+stopped()
+assert call('job',j['id'])['state']=='saved'
+assert not call('uninstall')['settings']['setup_complete']
+stopped()
 PY
-/opt/labelize-printer/labelize-printer-daemon uninstall >/dev/null
-/opt/labelize-printer/labelize-printer-daemon stop >/dev/null
 if lpstat -p LabelizePrinter >/dev/null 2>&1; then echo 'Queue was not removed' >&2; exit 1; fi
 dpkg -r labelize-printer
+test -s "$LABELIZE_PRINTER_HOME/printer.sqlite3"
 echo 'PASS installed package queue removal, daemon stop and DEB removal'

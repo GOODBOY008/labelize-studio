@@ -39,6 +39,8 @@ repeat an export that another system already consumed.
 
 ## Upgrade
 
+The steps below describe the v0.4.0 rename. For a job-aware build, also follow the workspace and print history instructions above.
+
 Wait for accepted print jobs to finish and quit the desktop so its workspace is
 saved. Versions through v0.3.0 have no in-app updater; use an installer or Homebrew
 for this first upgrade. Keep using the same installation method.
@@ -99,15 +101,15 @@ The DEB still uses the package ID `labelize-printer`. Apt upgrades the existing
 package instead of installing a second copy. The application launcher displays
 **Labelize Studio**. Existing systemd and CUPS registrations keep their paths.
 
-## What stays compatible
+## What the v0.4.0 rename preserved
 
 | Item | Retained behavior |
 | --- | --- |
-| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files; no data move or conversion. |
+| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files. Schema 2 upgrades the database in place after backup. |
 | Output | Existing output folder and saved PDF/PNG files remain in place. |
 | System printer | Same queue identifier `LabelizePrinter` and display name **Labelize Printer**. |
 | Templates | Existing `.labelize.json` files, printer-language files, and embedded assets remain readable. |
-| Integration | Existing `labelize-printer*` executable names, `LABELIZE_PRINTER_HOME`, IPC endpoints, and service identifiers stay valid. |
+| Integration | Executable names, `LABELIZE_PRINTER_HOME` and service identifiers stay valid. Job-aware builds use a separate IPC endpoint and retain the old endpoint for explicit shutdown only. |
 | OS identity | `com.labelize.printer` bundle/receipt, Windows `LabelizePrinter` uninstall key, and Debian `labelize-printer` package ID are retained. |
 | Downloads | Old release tags and assets keep their original names. GitHub redirects the former repository URLs. |
 

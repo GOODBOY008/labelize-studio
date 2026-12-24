@@ -69,7 +69,7 @@ impl Default for Settings {
             dpmm: 8,
             raw_port: 9100,
             ipp_port: 8631,
-            autostart: true,
+            autostart: false,
             setup_complete: false,
             windows_driver: None,
         }

@@ -8,7 +8,7 @@ Starting with Studio v0.6.1, Settings → Software update contains separate appl
 
 **Update engine** downloads a compatible stable package from `GOODBOY008/labelize-studio`, verifies the GitHub asset digest and `SHA256SUMS`, safely extracts it into the private per-user `engines/` directory, verifies its binary and protocol metadata, and performs a bounded sample render. A package is staged before it is selected. Failed or cancelled downloads retain the current engine.
 
-Activation is coordinated by the daemon. A cross-process gate pauses new rendering while existing usage leases finish; RAW/IPP/local admission continues and print jobs remain durable. The active package pointer changes atomically. Open documents invalidate their preview and image caches, including late callbacks. Exports submitted from Studio retain the exact engine identity, so an accepted export can finish using the engine that produced its preview. Retrying a failed job selects the current engine.
+The running daemon coordinates activation. An idle desktop can instead hold the same data-directory lock and activate the engine locally. A cross-process gate pauses new rendering while existing usage leases finish; RAW/IPP/local admission continues and print jobs remain durable. The active package pointer changes atomically. Open documents invalidate their preview and image caches, including late callbacks. Exports submitted from Studio retain the exact engine identity, so an accepted export can finish using the engine that produced its preview. Retrying a failed job selects the current engine.
 
 The previous package and the engine included in the installer remain available. **Restore previous engine** and **Restore bundled engine** use the same safe switch. A missing, damaged or incompatible selected engine falls back to the previous working engine, then the bundled engine; the update page shows the recovery detail. A damaged selection record is retained for diagnosis when restoring the bundled engine. Full application installation and engine activation share the installation lock.
 
@@ -70,6 +70,8 @@ Failed Homebrew detection asks the user to choose the installation source. The p
 ## Admission and process boundaries
 
 `crates/updater` contains discovery, verification, platform integration and the headless `labelize-printer-updater` helper. The desktop controller has its own worker threads and cancellation state; it does not occupy the print-status worker. Preferences are backward compatible with the original language-only `desktop.json`.
+
+When no service is running, the helper holds the installation and data-directory locks, verifies there is no active work and records the handoff without starting the printer. A pending installation blocks new admissions and changes in both modes.
 
 Authenticated IPC adds `prepare_update`, `cancel_update`, and `commit_update`, keyed by a request UUID. Preparation locks all admission paths and checks both persisted active jobs and RAW sockets reserved before database insertion. A pending TCP backlog connection is spooled and makes preparation fail as busy. Successful preparation closes the RAW listener and rejects new IPP/local/retry requests. Existing tasks are never killed for an update. Preparation expires after 120 seconds if not committed; cancellation resumes reception on the same port.
 

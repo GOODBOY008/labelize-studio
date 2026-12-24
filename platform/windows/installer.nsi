@@ -77,6 +77,7 @@ Section "Labelize Studio"
   File /r "..\..\licenses"
   SetOutPath "$INSTDIR\platform\windows"
   File "install-queue.ps1"
+  File "queue.ps1"
   File "autostart.ps1"
   File "run-daemon.ps1"
   SetOutPath "$INSTDIR"
@@ -89,12 +90,20 @@ Section "Labelize Studio"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LabelizePrinter" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
 Section "Uninstall"
+  ClearErrors
   ExecWait '"$INSTDIR\labelize-printer-daemon.exe" uninstall' $0
-  ${If} $0 != 0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
     MessageBox MB_OK "Remove the printer queue from Labelize Studio before uninstalling. Your saved labels and job history are retained."
     Abort
   ${EndIf}
-  ExecWait '"$INSTDIR\labelize-printer-daemon.exe" stop'
+  ClearErrors
+  ExecWait '"$INSTDIR\labelize-printer-daemon.exe" stop' $0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+    MessageBox MB_OK "Wait for active print jobs to finish before uninstalling."
+    Abort
+  ${EndIf}
   Sleep 500
   Delete "$SMPROGRAMS\Labelize Printer.lnk"
   Delete "$SMPROGRAMS\Labelize Studio.lnk"

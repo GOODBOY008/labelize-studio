@@ -33,7 +33,10 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Run the system listeners explicitly until stopped.
     Serve,
+    /// Resume this profile. Listen only for a verified, enabled printer.
+    Run,
     /// Show or change the independently installed Labelize engine.
     Engine {
         #[arg(long, conflicts_with_all = ["rollback", "bundled"])]
@@ -180,7 +183,16 @@ fn run() -> Result<()> {
         None => AppPaths::discover()?,
     };
     let (request, wait) = match cli.command {
-        Action::Serve => return serve(paths),
+        Action::Serve => {
+            // Legacy per-user startup entries used "serve". A launch agent
+            // may not reactivate listeners after a user disabled the queue.
+            let login = std::env::var_os("LABELIZE_PRINTER_HOME").is_some()
+                && (std::env::var_os("INVOCATION_ID").is_some()
+                    || std::env::var("XPC_SERVICE_NAME")
+                        .is_ok_and(|s| s == "com.labelize.printer"));
+            return serve(paths, !login);
+        }
+        Action::Run => return serve(paths, false),
         Action::Engine {
             activate,
             rollback,
@@ -232,17 +244,13 @@ fn run() -> Result<()> {
         Action::PrepareUpdate { token } => (Request::PrepareUpdate { token }, false),
         Action::CancelUpdate { token } => (Request::CancelUpdate { token }, false),
         Action::CommitUpdate { token } => (Request::CommitUpdate { token }, false),
-        Action::History => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &control::LocalSession::default().read(&paths, false)?
-                )?
-            );
+        action @ (Action::History | Action::Refresh) => {
+            let status =
+                control::LocalSession::default().read(&paths, matches!(action, Action::Refresh))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
         Action::Status => (Request::Status, false),
-        Action::Refresh => (Request::RefreshPlatform, false),
         Action::Submit {
             path,
             format,
@@ -380,7 +388,7 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    if matches!(
+    let needs_runner = matches!(
         request,
         Request::Install
             | Request::Uninstall
@@ -389,9 +397,7 @@ fn run() -> Result<()> {
             | Request::Retry { .. }
             | Request::Decide { .. }
             | Request::TestPrint
-    ) {
-        platform::ensure_daemon(&paths)?;
-    }
+    );
     if matches!(request, Request::Shutdown) {
         if let Some(reply) = ipc::stop_if_running(&paths)? {
             let value: serde_json::Value = reply.decode()?;
@@ -414,7 +420,11 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string(&response)?);
         }
     }
-    let response = ipc::request(&paths, request)?;
+    let response = if needs_runner {
+        platform::request_work(&paths, request)?
+    } else {
+        ipc::request(&paths, request)?
+    };
     if wait {
         let job: JobRecord = response.decode()?;
         let result = control::wait_for_job(&paths, &job.id)
@@ -453,6 +463,10 @@ fn registration_requires_our_listener_on_the_configured_port() -> Result<()> {
 
 struct Service {
     paths: AppPaths,
+    // "serve" is an explicit diagnostic listener. "run" is profile-driven.
+    explicit: bool,
+    printer: AtomicBool,
+    raw_worker: AtomicBool,
     bundled_engine: Option<engine::protocol::Identity>,
     engine_status: Mutex<Option<engine::Status>>,
     raw_listening: AtomicBool,
@@ -463,7 +477,7 @@ struct Service {
     raw_listener: Mutex<Option<TcpListener>>,
 }
 
-fn serve(paths: AppPaths) -> Result<()> {
+fn serve(paths: AppPaths, explicit: bool) -> Result<()> {
     // A successful exit prevents login supervisors from restarting during installation.
     if maintenance::pending(&paths).exists() {
         return Ok(());
@@ -473,16 +487,28 @@ fn serve(paths: AppPaths) -> Result<()> {
         Err(_) if ipc::request(&paths, Request::Status).is_ok() => return Ok(()),
         Err(e) => return Err(e),
     };
+    // A helper may have acquired ownership or committed an update while
+    // this process was starting.
+    if maintenance::pending(&paths).exists() {
+        return Ok(());
+    }
     paths.ensure_token()?;
     let store = Store::open_owned(paths.clone(), &owner)?;
     store.recover()?;
     submission::recover_submissions(&store)?;
     let mut settings = store.settings()?;
-    let raw_listener = bind_raw(&mut settings);
-    if !settings.setup_complete {
+    let diagnostics = platform::startup_diagnostics(&paths, &settings);
+    let managed = settings.setup_complete && diagnostics.queue_installed;
+    let listen = managed || (explicit && !settings.setup_complete);
+    let raw_listener = if listen && (explicit || cfg!(windows)) {
+        Some(bind_raw(&mut settings))
+    } else {
+        None
+    };
+    if listen && !settings.setup_complete {
         settings.ipp_port = available_port(settings.ipp_port, settings.raw_port)?;
+        store.save_settings(&settings)?;
     }
-    store.save_settings(&settings)?;
     // Complete the one executable probe before accepting IPC or installer handoff.
     // Steady-state status reporting never starts child processes.
     let bundled_engine = engine::bundled_binary()
@@ -494,9 +520,12 @@ fn serve(paths: AppPaths) -> Result<()> {
     let service = Arc::new(Service {
         bundled_engine,
         engine_status: Mutex::new(engine_status),
-        platform: Mutex::new(platform::diagnostics(&paths)),
+        platform: Mutex::new(diagnostics),
         paths: paths.clone(),
-        raw_listening: AtomicBool::new(raw_listener.is_ok()),
+        explicit,
+        printer: AtomicBool::new(listen),
+        raw_worker: AtomicBool::new(false),
+        raw_listening: AtomicBool::new(false),
         adapter: Mutex::new(None),
         configuration: Mutex::new(()),
         admission: Mutex::new(maintenance::Admission::default()),
@@ -518,27 +547,26 @@ fn serve(paths: AppPaths) -> Result<()> {
             *engine_service.engine_status.lock().unwrap() = status;
         }
     });
-    if let Err(error) = start_adapter(&service, &settings) {
-        service
-            .platform
-            .lock()
-            .unwrap()
-            .notes
-            .push(format!("IPP: {error:#}"));
+    if listen {
+        if let Err(error) = start_adapter(&service, &settings) {
+            stop_adapter(&service);
+            service
+                .platform
+                .lock()
+                .unwrap()
+                .notes
+                .push(format!("IPP: {error:#}"));
+        }
     }
     match raw_listener {
-        Ok(listener) => {
-            listener.set_nonblocking(true)?;
-            *service.raw_listener.lock().unwrap() = Some(listener);
-            let service = service.clone();
-            thread::spawn(move || receive_raw(service));
-        }
-        Err(error) => service
+        Some(Ok(socket)) => enable_raw(&service, socket)?,
+        Some(Err(error)) => service
             .platform
             .lock()
             .unwrap()
             .notes
             .push(format!("RAW listener: {error:#}")),
+        None => {}
     }
     let scheduler_paths = paths.clone();
     thread::spawn(move || schedule(scheduler_paths));
@@ -547,6 +575,16 @@ fn serve(paths: AppPaths) -> Result<()> {
         let service = service.clone();
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(5));
+            if !service.printer.load(Ordering::SeqCst) {
+                continue;
+            }
+            let mut gate = service.admission.lock().unwrap();
+            if !gate.accepting() || !service.printer.load(Ordering::SeqCst) {
+                continue;
+            }
+            let _configuration = service.configuration.lock().unwrap();
+            // Inspect the child under the same gate as install and removal.
+            // A concurrent repair may already have replaced it.
             let stopped = service
                 .adapter
                 .lock()
@@ -554,35 +592,46 @@ fn serve(paths: AppPaths) -> Result<()> {
                 .as_mut()
                 .is_some_and(|child| child.try_wait().is_ok_and(|s| s.is_some()));
             if stopped {
-                let _configuration = service.configuration.lock().unwrap();
-                if let Ok(store) = Store::open(service.paths.clone()) {
-                    if let Ok(jobs) = store.jobs(1000) {
-                        for job in jobs.into_iter().filter(|j| {
-                            j.state == JobState::Receiving && j.source.starts_with("ipp:")
-                        }) {
-                            let _ = store.transition(
-                                &job.id,
-                                JobState::Failed,
-                                Some(
-                                    "IPP adapter stopped while receiving; resubmit the task".into(),
-                                ),
-                            );
-                        }
-                    }
-                    if let Ok(settings) = store.settings() {
-                        if let Err(error) = start_adapter(&service, &settings) {
-                            eprintln!("IPP restart: {error:#}");
-                        }
-                    }
+                let restart = || -> Result<()> {
+                    let store = Store::open(service.paths.clone())?;
+                    store.interrupt_ipp_receptions()?;
+                    start_adapter(&service, &store.settings()?)
+                };
+                if let Err(error) = restart() {
+                    eprintln!("IPP restart: {error:#}");
                 }
             }
         });
     }
     let connections = Arc::new(AtomicUsize::new(0));
     eprintln!("Labelize Studio ready; data={}", paths.root.display());
-    for connection in listener.incoming() {
-        let connection = match connection {
+    listener.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
+    let mut last_busy = Instant::now();
+    let startup_lock = platform::startup_lock(&paths)?;
+    loop {
+        let connection = match listener.accept() {
             Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !service.printer.load(Ordering::SeqCst)
+                    && connections.load(Ordering::SeqCst) == 0
+                    && last_busy.elapsed() >= Duration::from_millis(1200)
+                    && fs2::FileExt::try_lock_exclusive(&startup_lock).is_ok()
+                {
+                    let mut gate = service.admission.lock().unwrap();
+                    if gate.accepting() && gate.raw_connections == 0 && !store.has_active_jobs()? {
+                        // Close IPC and release the owner before any caller is
+                        // allowed to start the successor for this directory.
+                        drop(listener);
+                        drop(store);
+                        drop(owner);
+                        return Ok(());
+                    }
+                    fs2::FileExt::unlock(&startup_lock)?;
+                    last_busy = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             Err(e) => {
                 eprintln!("IPC accept: {e}");
                 continue;
@@ -602,7 +651,6 @@ fn serve(paths: AppPaths) -> Result<()> {
             connections.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    Ok(())
 }
 
 fn snapshot(service: &Service) -> Result<Snapshot> {
@@ -626,6 +674,9 @@ fn handle_connection(
     stream: interprocess::local_socket::Stream,
     service: &Arc<Service>,
 ) -> Result<()> {
+    // On macOS accepted Unix sockets inherit O_NONBLOCK from the listener.
+    // Only accept() should be nonblocking. Frames may arrive in fragments.
+    stream.set_nonblocking(false)?;
     let mut reader = BufReader::new(stream);
     let envelope: AuthenticatedRequest = ipc::read_json(&mut reader)?;
     if envelope.token != service.paths.token()? {
@@ -633,12 +684,13 @@ fn handle_connection(
         return Ok(());
     }
     if matches!(envelope.request, Request::Watch) {
-        loop {
+        while service.printer.load(Ordering::SeqCst) {
             let response = Response::success(snapshot(service)?);
             // Heartbeats also detect disconnected subscribers with no job changes.
             ipc::write_json(reader.get_mut(), &response)?;
             thread::sleep(Duration::from_secs(1));
         }
+        return Ok(());
     }
     let shutdown = matches!(
         envelope.request,
@@ -721,7 +773,8 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         }
         Request::Status => serde_json::to_value(snapshot(service)?)?,
         Request::RefreshPlatform => {
-            *service.platform.lock().unwrap() = platform::diagnostics(&service.paths);
+            *service.platform.lock().unwrap() =
+                platform::verified_diagnostics(&service.paths, &store.settings()?);
             serde_json::to_value(snapshot(service)?)?
         }
         Request::SaveSettings { settings } => {
@@ -790,38 +843,21 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
             atomic_write(&path, data.as_bytes())?;
             serde_json::to_value(store.import_zpl(&path, "Labelize test print", "test")?)?
         }
-        Request::Install => {
+        Request::Install | Request::Uninstall => {
             let _configuration = service.configuration.lock().unwrap();
+            let _maintenance = engine::installation_lock(&service.paths)?;
+            maintenance::require_ready(&service.paths)?;
             anyhow::ensure!(
-                !store.has_active_jobs()?,
+                !store.has_active_jobs()? && admission.raw_connections == 0,
                 "Wait for active print jobs before changing printer registration"
             );
-            let mut settings = store.settings()?;
-            #[cfg(windows)]
-            check_raw_listener(
-                service.raw_listener.lock().unwrap().as_ref(),
-                settings.raw_port,
-            )?;
-            #[cfg(unix)]
-            start_adapter(service, &settings)?;
-            platform::install_queue(&service.paths, &settings)?;
-            settings.setup_complete = true;
-            store.save_settings(&settings)?;
-            *service.platform.lock().unwrap() = platform::diagnostics(&service.paths);
-            serde_json::to_value(snapshot(service)?)?
-        }
-        Request::Uninstall => {
-            let _configuration = service.configuration.lock().unwrap();
-            anyhow::ensure!(
-                !store.has_active_jobs()?,
-                "Wait for active print jobs before removing the queue"
-            );
-            platform::uninstall_queue(&service.paths)?;
-            let mut settings = store.settings()?;
-            settings.setup_complete = false;
-            settings.autostart = false;
-            store.save_settings(&settings)?;
-            *service.platform.lock().unwrap() = platform::diagnostics(&service.paths);
+            if matches!(request, Request::Install) {
+                install(service, &store)?;
+            } else {
+                uninstall(service, &store)?;
+            }
+            *service.platform.lock().unwrap() =
+                platform::verified_diagnostics(&service.paths, &store.settings()?);
             serde_json::to_value(snapshot(service)?)?
         }
         Request::PrepareUpdate { token } => {
@@ -893,8 +929,122 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
     })
 }
 
+fn stop_adapter(service: &Service) {
+    if let Some(mut child) = service.adapter.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn enable_raw(service: &Arc<Service>, socket: TcpListener) -> Result<()> {
+    socket.set_nonblocking(true)?;
+    *service.raw_listener.lock().unwrap() = Some(socket);
+    service.raw_listening.store(true, Ordering::SeqCst);
+    if !service.raw_worker.swap(true, Ordering::SeqCst) {
+        let service = service.clone();
+        thread::spawn(move || receive_raw(service));
+    }
+    Ok(())
+}
+
+fn stop_listeners(service: &Service) {
+    service.printer.store(false, Ordering::SeqCst);
+    service.raw_listener.lock().unwrap().take();
+    service.raw_listening.store(false, Ordering::SeqCst);
+    stop_adapter(service);
+}
+
+fn install(service: &Arc<Service>, store: &Store) -> Result<()> {
+    let mut settings = store.settings()?;
+    let already_listening = service.printer.load(Ordering::SeqCst);
+    let previous = platform::has_managed_queue(&settings)?;
+    let mut registered = false;
+    let mut login = false;
+    let result = (|| -> Result<()> {
+        if (cfg!(windows) || service.explicit) && service.raw_listener.lock().unwrap().is_none() {
+            let socket = bind_raw(&mut settings)?;
+            enable_raw(service, socket)?;
+        }
+        #[cfg(unix)]
+        {
+            if !settings.setup_complete && !already_listening {
+                settings.ipp_port = available_port(settings.ipp_port, settings.raw_port)?;
+            }
+            start_adapter(service, &settings)?;
+        }
+        #[cfg(windows)]
+        check_raw_listener(
+            service.raw_listener.lock().unwrap().as_ref(),
+            settings.raw_port,
+        )?;
+        platform::install_queue(&service.paths, &settings)?;
+        registered = true;
+        settings.setup_complete = true;
+        if settings.autostart {
+            login = true;
+            platform::set_autostart(&service.paths, true)?;
+        }
+        store.save_settings(&settings)?;
+        service.printer.store(true, Ordering::SeqCst);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // Never remove a pre-existing queue on a failed repair.
+        if !already_listening {
+            stop_listeners(service);
+        }
+        if !previous && registered {
+            if login {
+                platform::set_autostart(&service.paths, false)
+                    .with_context(|| format!("Login rollback failed after {error:#}"))?;
+            }
+            platform::uninstall_queue(&service.paths, &settings)
+                .with_context(|| format!("Queue rollback failed after {error:#}"))?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn uninstall(service: &Service, store: &Store) -> Result<()> {
+    let previous = store.settings()?;
+    // The Windows uninstaller also calls this for workstations that
+    // never enabled a printer. Do not touch a same-name foreign queue.
+    if !previous.setup_complete {
+        return Ok(());
+    }
+    let installed = platform::has_managed_queue(&previous)?;
+    platform::uninstall_queue(&service.paths, &previous)?;
+    let mut settings = previous.clone();
+    settings.setup_complete = false;
+    settings.autostart = false;
+    let result = (|| -> Result<()> {
+        if previous.autostart {
+            platform::set_autostart(&service.paths, false)?;
+        }
+        store.save_settings(&settings)
+    })();
+    if let Err(error) = result {
+        if installed {
+            platform::install_queue(&service.paths, &previous)
+                .with_context(|| format!("Queue restoration failed after {error:#}"))?;
+        }
+        if previous.autostart {
+            platform::set_autostart(&service.paths, true)
+                .with_context(|| format!("Login restoration failed after {error:#}"))?;
+        }
+        return Err(error);
+    }
+    stop_listeners(service);
+    Ok(())
+}
+
+fn candidate_ports(preferred: u16) -> impl Iterator<Item = u16> {
+    (preferred..=u16::MAX).take(100)
+}
+
 fn available_port(preferred: u16, excluded: u16) -> Result<u16> {
-    for port in preferred..preferred.saturating_add(100) {
+    for port in candidate_ports(preferred) {
         if port != excluded && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return Ok(port);
         }
@@ -906,7 +1056,7 @@ fn bind_raw(settings: &mut Settings) -> Result<TcpListener> {
     if settings.setup_complete {
         return Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, settings.raw_port))?);
     }
-    for port in settings.raw_port..settings.raw_port.saturating_add(100) {
+    for port in candidate_ports(settings.raw_port) {
         if port == settings.ipp_port {
             continue;
         }
@@ -921,7 +1071,10 @@ fn bind_raw(settings: &mut Settings) -> Result<TcpListener> {
 fn receive_raw(service: Arc<Service>) {
     loop {
         let mut admission = service.admission.lock().unwrap();
-        if !admission.accepting() || admission.raw_connections >= 4 {
+        if !service.printer.load(Ordering::SeqCst)
+            || !admission.accepting()
+            || admission.raw_connections >= 4
+        {
             drop(admission);
             thread::sleep(Duration::from_millis(20));
             continue;
@@ -968,6 +1121,23 @@ fn uuid_token() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+// A child exit can interrupt a timed recv on Unix. Retry EINTR only,
+// preserving the original idle deadline until bytes actually arrive.
+fn read_raw_chunk(stream: &mut TcpStream, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let deadline = Instant::now() + Duration::from_secs(RAW_IDLE_TIMEOUT_SECONDS);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 fn spool_raw(
     mut stream: TcpStream,
     paths: AppPaths,
@@ -975,7 +1145,6 @@ fn spool_raw(
 ) -> Result<()> {
     // macOS inherits O_NONBLOCK from the listener on accepted sockets.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(RAW_IDLE_TIMEOUT_SECONDS)))?;
     let store = Store::open(paths.clone())?.with_engine(engine);
     let mut job = store.create(
         "Windows / RAW print",
@@ -995,8 +1164,7 @@ fn spool_raw(
         let mut buffer = [0u8; 65536];
         let mut total = 0u64;
         loop {
-            let count = stream
-                .read(&mut buffer)
+            let count = read_raw_chunk(&mut stream, &mut buffer)
                 .context("RAW reception interrupted or idle for 30 seconds")?;
             if count == 0 {
                 break;
@@ -1167,4 +1335,11 @@ fn start_adapter(service: &Service, settings: &Settings) -> Result<()> {
         let _ = (service, settings);
         Ok(())
     }
+}
+
+#[test]
+fn first_run_port_search_includes_the_last_port_without_wrapping() {
+    assert_eq!(candidate_ports(9100).count(), 100);
+    assert_eq!(candidate_ports(65534).collect::<Vec<_>>(), [65534, 65535]);
+    assert_eq!(candidate_ports(65535).count(), 1);
 }

@@ -10,9 +10,9 @@
 
 Labelize Studio (formerly Labelize Printer) is a desktop label workspace for **Windows, macOS, and Linux**. Create visual designs, open ZPL, EPL, TSPL/TSC, CPCL, and DPL files, preview labels side by side, and save the results as PDF or PNG. A multi-tab workspace keeps each document's edits, preview, and export settings together, with local drafts and session recovery.
 
-The app also provides a **local virtual printer**: select **Labelize Printer** in a system print dialog to capture a job as one multipage PDF or one PNG per page. A background service keeps processing accepted jobs after you close the window. Label processing runs locally; optional software-update checks contact GitHub.
+The optional **local virtual printer** adds **Labelize Printer** to the system print dialog. It can capture a job as one multipage PDF or one PNG per page while the Studio window is closed. Label processing stays on your computer. Optional software update checks contact GitHub.
 
-Built with **Rust + GPUI**, the desktop app uses the [Labelize engine](https://github.com/GOODBOY008/labelize) for printer-language parsing and rendering. Labelize is the reusable engine, available as a library, CLI, HTTP service, WebAssembly package, and Android library; this project adds the desktop workspace, visual designer, virtual printer, and job management.
+Built with **Rust + GPUI**, Studio manages the workspace, designs, printer registration and delivery of local files. The independent [Labelize engine](https://github.com/GOODBOY008/labelize) interprets printer commands, resolves page sizes and copies, reports approximations and renders each label. Its optional network server provides lightweight capture and preview. Studio works without running that server.
 
 Use the same order number as printed text, a Code 128 barcode, and a QR code. Preview a record in Studio, then fill the exported template from your application. [Template guide and integration examples](docs/print-templates.md)
 
@@ -54,7 +54,7 @@ After installing a release or [building from source](docs/development.md#build-a
 - **Export the result:** choose PDF or PNG and an output folder in the inspector, then select **Export PDF/PNG**. Check **Jobs** for the saved result.
 - **Capture another app's print job:** follow [First system print](#first-system-print) to set up the virtual printer.
 
-File editing, label design, and export are available without installing a system print queue. Printer setup is only needed for the system-printing workflow.
+Editing and previewing use local files without a print service. A regular export starts a local worker on demand. Once Studio confirms acceptance, you can close the window. The worker finishes queued exports and exits, even if some jobs still need a decision. Only enable the optional system printer to receive jobs from other applications.
 
 ## Install
 
@@ -79,7 +79,7 @@ Upgrading from Labelize Printer? Follow the [migration guide](docs/migration.md)
 
 ### Software updates
 
-Open **Settings → Software update** to check for stable releases or turn off automatic checks. Studio checks at startup at most once every 24 hours. You choose when to download and install. If your installation has no update control, upgrade using your usual installer or Homebrew. [Migration guide](docs/migration.md#upgrade)
+Open **Settings → Software update** to check for stable releases or turn off automatic checks. Studio checks at startup at most once every 24 hours. You choose when to download and install. If your installation has no update control, upgrade using your usual installer or Homebrew. [Migration guide](docs/migration.md#upgrading-a-studio-workspace-and-print-history)
 
 Direct installations download the matching full installer and verify its size and SHA256 against both `SHA256SUMS` and GitHub's asset digest. Homebrew installations keep using Homebrew. On Linux, a missing DEB handler falls back to the downloaded file and a safely quoted `apt` command.
 
@@ -92,7 +92,7 @@ The **Labelize engine** section updates parsing, rendering, barcodes and templat
 1. Open **Labelize Studio** and choose an output folder and format in **Settings → Output defaults**.
 2. In **Settings → System printer**, configure the resolution and add the printer. Use the test-output action to confirm that files can be saved.
 3. Select **Labelize Printer** in another application's system print dialog and submit a job.
-4. Open **Jobs** to check its status and open the result. **Saved** means the output files have been committed successfully.
+4. Open **Jobs** to check its status and open the result. **Saved** means Studio verified the committed files or you explicitly confirmed an earlier delivery.
 
 Defaults are PDF, the `Labelize` folder under Documents, a 102 × 152 mm label, and 8 dots/mm. Each job gets its own timestamp-and-ID directory containing a single PDF or numbered PNG files. On first launch Studio uses the first supported system language, with English as the fallback. Use the globe above **Settings** to choose English or 简体中文. Studio remembers your choice.
 
@@ -157,6 +157,12 @@ Choose **Fixed paper** for one size throughout the file. Content stays at its or
 Closing an edited tab offers **Save / Discard / Cancel**. Closing the window saves the workspace and leaves accepted output jobs running. On reopening, tabs, raw drafts (including incomplete fields), page selection, zoom, and export options are restored. Drafts autosave locally after one second; they do not overwrite source files or clear the unsaved indicator. If the source changes externally, saving offers a conflict prompt. Missing source files can be located again without losing the draft.
 
 The interface uses a compact sidebar below 1000 logical pixels and an inspector drawer with an overflow toolbar below 700. **Jobs** filters the entire history by state and searches the current page by name or ID. **Recent files** keeps 20 paths. Preview runs in one cancellable child process at a time and is bounded to 128 Mi pixels; exports retain the [job resource limits](docs/architecture.md#resource-limits-and-retention).
+
+### Interrupted exports
+
+Open **Jobs → Needs attention** to see what happened. Studio resumes safe interrupted work with its original settings and engine. If the drive or engine is unavailable, restore it and choose **Resume original job**. **Retry with current engine** starts a new attempt and checks the warnings again.
+
+If a receiving application may already have collected the files, verify the destination and that application's records. Choose **Confirm delivery** only after checking. **Export another copy** can create a duplicate. It records your decision and uses a separate output directory.
 
 ## How it works
 

@@ -42,7 +42,7 @@ cargo build --workspace --locked
 
 On Windows, GPUI debug builds compile shaders at startup from the source checkout used for the build. Debug builds accept `LABELIZE_PRINTER_WINDOW_SIZE=1000x720` (or `1440x900`, `480x360`) for reproducible layout checks. This override is not compiled into release builds. Use a dedicated `LABELIZE_PRINTER_HOME` when checking recovery or failure cases.
 
-Opening the desktop starts the background service when needed. System-queue installation is a separate action in **Settings → System printer**. The service runs as the current user and continues after the desktop closes.
+Opening the desktop needs no background service for ordinary editing, previews, settings, history, or upgrades. Local exports start the worker on demand. A previously enabled system queue resumes only after verifying its registered endpoint. Configure that queue through **Settings → System printer**.
 
 ### Isolate development data
 
@@ -61,7 +61,7 @@ The daemon also accepts `--data-dir /absolute/path`. Use the same data directory
 
 ## Command-line use
 
-To run the daemon without the desktop, leave this command running in one terminal:
+For a manual loopback printer session, run the following command and leave the terminal open. Ordinary file submissions do not need this step.
 
 ```sh
 target/debug/labelize-printer-daemon serve
@@ -73,10 +73,26 @@ Use a second terminal for control commands. On Windows, use the corresponding `.
 target/debug/labelize-printer-daemon submit /absolute/path/to/label.zpl --wait
 target/debug/labelize-printer-daemon submit examples/designer-showcase.labelize.json --format zpl --wait
 target/debug/labelize-printer-daemon status
+target/debug/labelize-printer-daemon history
+target/debug/labelize-printer-daemon submit /absolute/path/to/stock.epl --paper follow --wait
+target/debug/labelize-printer-daemon held --offset 0
 target/debug/labelize-printer-daemon test-print --wait
 target/debug/labelize-printer-daemon job TASK_UUID
 target/debug/labelize-printer-daemon retry TASK_UUID --wait
 ```
+
+Use `history`, `held`, `job` and `settings` offline. For a profile without a printer, opening **Settings → System printer** or running `refresh` explicitly detects system queues and drivers. The `status` command checks for a running service. The profile-aware `run` command handles pending jobs and exits when idle unless its system queue is enabled. Use `--paper follow` or `--paper fixed` to opt into the new media policy from the CLI. Omitting it preserves CLI compatibility.
+
+Review the latest job details and use its current `lifecycle.revision` for one decision. Commands reject a stale revision.
+
+```sh
+labelize-printer-daemon approve TASK_UUID --revision REVISION
+labelize-printer-daemon cancel TASK_UUID --revision REVISION
+labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision resume-original
+labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision retry-current
+```
+
+An uncertain delivery requires manual checks. Only after confirming the outcome, use `resolve` with `--decision delivered` or `--decision reissue --allow-duplicate`. Reissuing may deliver an extra copy.
 
 The desktop and `--wait` clients wait up to 330 seconds for a result. If
 the scheduler exits or the queue is slow, reaching this limit leaves the
@@ -165,11 +181,28 @@ On Windows:
 
 ```powershell
 python scripts/test/smoke.py --skip-ipp
+./scripts/test/windows-queue.ps1
 ```
+
+The PowerShell check substitutes printer cmdlets in memory and verifies that
+setup, repair and removal respect the saved endpoint. It also exercises cleanup
+after failed setup. It never invokes elevation or a real driver.
 
 Add `--profile release` to test release binaries. These tests start a real daemon in a temporary directory and exercise RAW TCP, job recovery, file submission, and IPP where available. They do not register a system queue or login service.
 
 `--disk-full-dir /path/to/test-tmpfs` exercises real `ENOSPC` handling. It requires a dedicated, empty, small test filesystem that the test can deliberately fill. The ordinary smoke suite does not fill the host disk.
+
+### Upgrade a disposable profile
+
+With an existing v0.6.1 build available, run the two generations from separate
+binary directories. Each directory needs the daemon and its matching engine.
+The test creates a temporary profile, generates real legacy jobs, simulates
+two interrupted deliveries and verifies retry dimensions and downgrade refusal.
+It leaves installed printers and login items alone.
+
+```sh
+python3 scripts/test/profile-upgrade.py --previous-bin-dir /path/to/v0.6.1/bin --bin-dir target/debug
+```
 
 ### Desktop smoke test
 
@@ -181,9 +214,11 @@ python3 scripts/test/desktop-smoke.py --bin-dir target/debug
 
 Run it once from an X11 session and once from a Wayland session when testing both Linux backends. The test uses temporary application data. The platform-specific printing and login checks are listed in the [acceptance record](acceptance.md#remaining-acceptance-work).
 
-The test opens the two-page ZPL example, exports the showcase design at 12 dots/mm, and restarts the app and service. It checks that the reopened ZPL preview uses the saved resolution and the design's physical dimensions.
+The test checks a new EPL file, a recent path without a draft and a restored v1 tab. It opens the two-page ZPL example and exports the showcase design at 12 dots/mm. After a restart the ZPL preview must retain the saved resolution and the design's physical dimensions.
 
-The Linux CI job also runs this test under Xvfb/Openbox and nested Weston using software Vulkan.
+Linux CI runs this test under Xvfb/Openbox and nested Weston using software Vulkan.
+The separate X11 export check closes the last window during an accepted 20-page
+job and verifies a clean exit, one attempt, one complete PDF and no idle service.
 
 ### Installed-package CUPS test
 

@@ -22,7 +22,7 @@ pub(super) fn set_autostart(paths: &AppPaths, daemon: &Path, enabled: bool) -> R
     let file = user_unit_path()?;
     if enabled {
         fs::create_dir_all(file.parent().unwrap())?;
-        let unit = format!("[Unit]\nDescription=Labelize Studio\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart={} serve\nEnvironment=LABELIZE_PRINTER_HOME={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n",
+        let unit = format!("[Unit]\nDescription=Labelize Studio\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart={} run\nEnvironment=LABELIZE_PRINTER_HOME={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n",
             systemd_quote(daemon), systemd_quote(&paths.root));
         atomic_write(&file, unit.as_bytes())?;
         checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;

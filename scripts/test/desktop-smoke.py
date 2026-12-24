@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify native previews of a two-page label and an exported design."""
+"""Verify native previews, EPL paper compatibility and design exports."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED = [(102.0, 152.0, 816, 1216), (75.0, 50.0, 600, 400)]
@@ -47,6 +49,8 @@ def stop_daemon(cli):
 
 def open_and_check(desktop, source, expected, state, cli):
     log_path = state.parent / "desktop.log"
+    state.mkdir(exist_ok=True)
+    (state / "desktop.json").write_text(json.dumps({"language": "en", "automatic_updates": False}))
     previous = set(state.glob("previews/*/pages.json"))
     env = dict(os.environ, LABELIZE_PRINTER_HOME=str(state))
     with log_path.open("w", encoding="utf-8") as log:
@@ -79,6 +83,44 @@ def open_and_check(desktop, source, expected, state, cli):
                     app.wait()
 
 
+def check_epl_profiles(work, desktop, daemon):
+    source = work / "media.epl"
+    data = b"N\nq384\nQ256,24\nLO16,16,80,24\nP1\n"
+    source.write_bytes(data)
+    for case in ("new", "recent", "legacy"):
+        state = work / case
+        state.mkdir()
+        cli = [str(daemon), "--data-dir", str(state)]
+        if case != "new":
+            workspace = state / "workspace"
+            workspace.mkdir()
+            manifest = dict(version=1, recent=[str(source)], tabs=[], active=None)
+            if case == "legacy":
+                # Restore a real v1 tab before asking the application to open
+                # the same path again. The previous canvas must win.
+                options = json.loads(subprocess.check_output([*cli, "settings"], timeout=10))
+                options.update(dpmm=8, width_mm=100., height_mm=60.)
+                options.pop("job_policy", None)
+                fingerprint = hashlib.sha256(data).hexdigest()
+                (workspace / f"{fingerprint}.bin").write_bytes(data)
+                draft = dict(id=str(uuid.uuid4()), file=str(source), fingerprint=fingerprint,
+                             kind="epl", design=None, source_blob=fingerprint, fields=[],
+                             options=options, dirty=False, revision=1, selected=None,
+                             page=0, zoom=None, source_mode=True)
+                encoded = json.dumps(draft).encode()
+                key = hashlib.sha256(encoded).hexdigest()
+                (workspace / f"{key}.json").write_bytes(encoded)
+                manifest.update(tabs=[key], active=draft["id"])
+            (workspace / "workspace.json").write_text(json.dumps(manifest), encoding="utf-8")
+        expected = [(100., 60., 800, 480)] if case == "legacy" else [(48., 32., 384, 256)]
+        try:
+            open_and_check(desktop, source, expected, state, cli)
+            assert source.read_bytes() == data
+            print(f"PASS GPUI EPL {case} profile opened at {expected[0][2:]}")
+        finally:
+            stop_daemon(cli)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
@@ -91,6 +133,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="studio-ui-") as directory:
         work = Path(directory).resolve()
+        check_epl_profiles(work, desktop, daemon)
         state = work / "state"
         cli = [str(daemon), "--data-dir", str(state)]
         try:

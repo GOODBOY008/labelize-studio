@@ -36,6 +36,9 @@ def ipp(port, title, data, mime, copies=1, per_set=None):
     body += b'\x02' + attribute(0x21, 'copies', copies)
     if per_set: body += attribute(0x21, 'job-pages-per-set', per_set)
     body += b'\x03' + data
+    return ipp_request(port, body)
+
+def ipp_request(port, body):
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
     connection.request('POST', '/ipp/print', body, {'Content-Type': 'application/ipp'})
     response = connection.getresponse(); payload = response.read(); connection.close()
@@ -43,6 +46,67 @@ def ipp(port, title, data, mime, copies=1, per_set=None):
     status = struct.unpack('>H', payload[2:4])[0]
     assert status < 0x100, (status, payload)
     return payload
+
+def ipp_integer(payload, tag, name):
+    key = attribute(tag, name, 0)[:-4]
+    offset = payload.index(key) + len(key)
+    return struct.unpack_from('>i', payload, offset)[0]
+
+def check_ipp_result(port, reply, expected):
+    # A successful Print-Job response can mean only that the job was accepted.
+    job = ipp_integer(reply, 0x21, 'job-id')
+    request = b'\x02\x00\x00\x09\x00\x00\x00\x02\x01'
+    for tag, key, value in [(0x47, 'attributes-charset', 'utf-8'), (0x48, 'attributes-natural-language', 'en'),
+        (0x45, 'printer-uri', f'ipp://127.0.0.1:{port}/ipp/print'), (0x21, 'job-id', job),
+        (0x42, 'requesting-user-name', 'smoke')]:
+        request += attribute(tag, key, value)
+    def terminal():
+        state = ipp_integer(ipp_request(port, request + b'\x03'), 0x23, 'job-state')
+        return state if state >= 7 else None
+    assert (state := eventually(terminal)) == expected, (job, state, expected)
+
+def restart_ipp_with_long_history(cli, state, daemon, settings, failed):
+    import sqlite3, uuid
+    from datetime import datetime, timezone
+    lost = subprocess.check_output([str(binary), '--data-dir', str(state),
+        'begin-raster', 'ipp-interrupted', 'ipp-lost'], text=True).strip()
+    with socket.create_connection(('127.0.0.1', settings['raw_port']), timeout=10) as live:
+        live.sendall(b'^XA^FO8,8^GB8,8,2^FS')
+        def raw_job():
+            return next((j for j in cli('status')['jobs'] if j['state'] == 'receiving'
+                         and j['source'] == 'raw-tcp'), None)
+        raw = eventually(raw_job)
+        # Receiving jobs can outlive the recent-history page. Fill intervening
+        # history without running a thousand separate render processes.
+        db = sqlite3.connect(state / 'printer.sqlite3', timeout=10)
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            with db:
+                for _ in range(1001):
+                    record = dict(failed, id=str(uuid.uuid4()),
+                                  created_at=now, updated_at=now)
+                    db.execute('INSERT INTO jobs(id,state,created,body,revision) VALUES(?,?,?,?,?)',
+                               (record['id'], json.dumps(record['state']), now, json.dumps(record),
+                                record['lifecycle']['revision']))
+        finally:
+            db.close()
+
+        ready = state / 'ipp-ready'
+        pid = int(ready.read_text().strip())
+        parent = subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(pid)], text=True)
+        if pid <= 1 or int(parent.strip()) != daemon.pid:
+            raise AssertionError('Adapter PID does not belong to the smoke-test daemon')
+        os.kill(pid, signal.SIGKILL)
+        eventually(lambda: ready.read_text().strip() not in ('', str(pid)))
+        interrupted = cli('job', lost)
+        assert interrupted['state'] == 'failed', interrupted
+        assert not interrupted['transport_complete'] and not interrupted['output_files']
+        assert cli('status')['notices']['interrupted'] > 0
+        active = cli('job', raw['id'])
+        assert active['state'] == 'receiving', active
+        live.sendall(b'^XZ')
+    eventually(lambda: cli('job', raw['id'])['state'] == 'saved')
+    print('PASS PAPPL restart fails old incomplete IPP work and preserves live RAW')
 
 with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
     work = pathlib.Path(temporary).resolve()
@@ -127,6 +191,30 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
         complete = eventually(lambda: next((j for j in cli('status')['jobs'] if j['id'] == raw_id and j['state'] == 'saved'), None))
         assert complete['page_count'] == 3 and len(complete['output_files']) == 3
         print('PASS RAW fragmentation, EOF job boundary, mixed media, ^PQ once')
+
+        # A syntactically complete label does not prove a complete transport.
+        for interrupt in ('reset', 'timeout'):
+            with socket.create_connection(('127.0.0.1', settings['raw_port'])) as raw:
+                raw.sendall(b'^XA^FO0,0^FDnever publish^FS^XZ')
+                incoming = eventually(lambda: next((j for j in cli('status')['jobs']
+                    if j['source'] == 'raw-tcp' and j['state'] == 'receiving'), None))
+                if interrupt == 'reset':
+                    raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                   struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0))
+                    raw.close()
+                def interrupted():
+                    record = cli('job', incoming['id'])
+                    return record if record['state'] != 'receiving' else None
+                failed = eventually(interrupted, timeout=60)
+                assert failed['state'] == 'failed' and not failed['output_files'], failed
+                assert not failed['transport_complete'] and failed['attempts'] == 0, failed
+                try:
+                    cli('retry', failed['id'])
+                except RuntimeError:
+                    assert cli('job', failed['id'])['state'] == 'failed'
+                else:
+                    raise AssertionError('Interrupted transport was retried')
+                print(f'PASS RAW {interrupt} prevents publication and retry')
 
         malformed = work / 'broken.zpl'; malformed.write_bytes(b'^XA^FO0,0^FDpartial^FS')
         broken = cli('submit', str(malformed), '--title', 'incomplete')
@@ -214,6 +302,7 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
                 result = ipp(settings['ipp_port'], title, raster.read_bytes(), 'image/urf' if mode == 'urf' else 'image/pwg-raster', copies, per_set)
                 job = eventually(lambda: finished(title))
                 assert job['state'] == 'saved', job
+                check_ipp_result(settings['ipp_port'], result, 9)  # completed
                 assert job['page_count'] == expected, job
                 pages = job['input']['pages']
                 assert abs(pages[0]['width_mm'] - 101.6) < .001 and abs(pages[1]['height_mm'] - 76.2) < .001, pages
@@ -228,6 +317,22 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
             job = eventually(lambda: finished('truncated-raster'))
             assert job['state'] == 'failed' and not job['output_files'], job
             print('PASS truncated raster does not become saved output')
+
+            folder = work / 'blocked-ipp-output'
+            folder.mkdir()
+            config.write_text(json.dumps(dict(settings, output_dir=str(folder))))
+            cli('settings', '--file', str(config))
+            folder.rmdir()
+            folder.write_bytes(b'keep')
+            result = ipp(settings['ipp_port'], 'blocked-ipp', raster.read_bytes(), 'image/pwg-raster')
+            job = eventually(lambda: finished('blocked-ipp'))
+            assert job['state'] == 'failed' and not job['output_files'], job
+            assert job['transport_complete'] and folder.read_bytes() == b'keep'
+            check_ipp_result(settings['ipp_port'], result, 8)  # aborted
+            config.write_text(json.dumps(settings))
+            cli('settings', '--file', str(config))
+            print('PASS IPP reports an aborted job when delivery fails')
+            restart_ipp_with_long_history(cli, state, daemon, settings, failed)
 
         # A busy port does not take over an existing printer service on first run.
         second_state = work / 'second-state'

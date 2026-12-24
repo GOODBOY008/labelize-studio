@@ -82,7 +82,17 @@ impl LocalSession {
             Request::Status
         };
         if let Ok(reply) = ipc::request(paths, request) {
-            let status: Snapshot = reply.decode()?;
+            let mut status: Snapshot = reply.decode()?;
+            // A short-lived export runner has no printer observations. Keep
+            // the user's explicit setup scan across its start and exit.
+            if !refresh
+                && !status.settings.setup_complete
+                && status.platform == PlatformStatus::default()
+            {
+                if let Some(known) = self.platform.as_ref().filter(|p| !p.queue_installed) {
+                    status.platform = known.clone();
+                }
+            }
             let mut observed = status.platform.clone();
             observed.ipp_running = false;
             self.platform = Some(observed);
@@ -90,7 +100,12 @@ impl LocalSession {
         }
         let store = Store::open(paths.clone())?;
         if refresh || self.platform.is_none() {
-            self.platform = Some(platform::diagnostics(paths));
+            let settings = store.settings()?;
+            self.platform = Some(if refresh {
+                platform::verified_diagnostics(paths, &settings)
+            } else {
+                platform::startup_diagnostics(paths, &settings)
+            });
         }
         if refresh || !self.probed {
             self.probed = true;
@@ -111,7 +126,10 @@ impl LocalSession {
 /// Return the same identity for interactive and command-line changes. Engine
 /// selection already owns the cross-process installation and render leases.
 pub fn engine_request(paths: &AppPaths, request: &Request) -> Result<engine::Status> {
+    let startup = platform::startup_lock(paths)?;
+    fs2::FileExt::lock_exclusive(&startup)?;
     let Ok(_owner) = DataOwner::acquire(paths) else {
+        drop(startup);
         return ipc::request(paths, request.clone())?.decode();
     };
     match request {
@@ -129,6 +147,8 @@ pub fn engine_request(paths: &AppPaths, request: &Request) -> Result<engine::Sta
 /// Use the running owner's admission gate when present. A disconnected client
 /// can write offline only after acquiring the exact same data-directory lock.
 pub fn save(paths: &AppPaths, settings: Settings) -> Result<()> {
+    let startup = platform::startup_lock(paths)?;
+    fs2::FileExt::lock_exclusive(&startup)?;
     maintenance::require_ready(paths)?;
     match ipc::request(
         paths,
@@ -186,13 +206,16 @@ pub fn start_if_needed(paths: &AppPaths) -> Result<()> {
         return Ok(());
     }
     let store = Store::open(paths.clone())?;
-    if store.settings()?.setup_complete || store.has_active_jobs()? {
+    if store.has_active_jobs()? || platform::has_managed_queue(&store.settings()?).unwrap_or(false)
+    {
         platform::ensure_daemon(paths)?;
     }
     Ok(())
 }
 
 pub fn dismiss(paths: &AppPaths, through: u64) -> Result<()> {
+    let startup = platform::startup_lock(paths)?;
+    fs2::FileExt::lock_exclusive(&startup)?;
     if let Ok(owner) = DataOwner::acquire(paths) {
         maintenance::require_ready(paths)?;
         let store = Store::open_owned(paths.clone(), &owner)?;

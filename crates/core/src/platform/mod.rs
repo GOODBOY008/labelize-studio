@@ -77,21 +77,62 @@ pub fn diagnostics(paths: &AppPaths) -> PlatformStatus {
     status
 }
 
+/// Cold local exports and workspace queries do not need CUPS or the
+/// Windows print spooler. Setup can explicitly request a full refresh.
+pub fn startup_diagnostics(paths: &AppPaths, settings: &Settings) -> PlatformStatus {
+    if settings.setup_complete {
+        verified_diagnostics(paths, settings)
+    } else {
+        PlatformStatus::default()
+    }
+}
+
+pub fn verified_diagnostics(paths: &AppPaths, settings: &Settings) -> PlatformStatus {
+    let mut p = diagnostics(paths);
+    if !settings.setup_complete {
+        p.queue_installed = false;
+    } else if !has_managed_queue(settings).unwrap_or(false) {
+        p.queue_installed = false;
+        p.notes.push(
+            "Printer registration could not be verified. Repair the printer in Settings.".into(),
+        );
+    }
+    p
+}
+
+/// A matching queue name alone is insufficient. The previous installation
+/// must have recorded this exact local endpoint in this profile.
+pub fn has_managed_queue(settings: &Settings) -> Result<bool> {
+    if !settings.setup_complete {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    return cups::has_managed_queue(settings);
+    #[cfg(windows)]
+    return windows::has_managed_queue(settings);
+}
+
 pub fn install_queue(paths: &AppPaths, settings: &Settings) -> Result<()> {
     settings.validate()?;
     #[cfg(unix)]
     cups::install_queue(settings)?;
     #[cfg(windows)]
     windows::install_queue(paths, settings)?;
-    set_autostart(paths, settings.autostart)
+    let _ = paths;
+    Ok(())
 }
 
-pub fn uninstall_queue(paths: &AppPaths) -> Result<()> {
+pub fn uninstall_queue(paths: &AppPaths, settings: &Settings) -> Result<()> {
+    anyhow::ensure!(
+        settings.setup_complete,
+        "No registered printer for this profile"
+    );
     #[cfg(unix)]
-    cups::uninstall_queue()?;
+    cups::uninstall_queue(settings)?;
     #[cfg(windows)]
-    windows::uninstall_queue()?;
-    set_autostart(paths, false)
+    windows::uninstall_queue(paths, settings)?;
+    let _ = paths;
+    Ok(())
 }
 
 pub fn set_autostart(paths: &AppPaths, enabled: bool) -> Result<()> {
@@ -105,10 +146,40 @@ pub fn set_autostart(paths: &AppPaths, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// Serialize cold starts with the idle owner's last queue check. A caller
+/// keeps the lock until it has its reply, so no request can fall into the
+/// gap between "ready" and the final accept.
+pub fn startup_lock(paths: &AppPaths) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(paths.root.join("startup.lock"))?)
+}
+
+pub fn request_work(paths: &AppPaths, request: Request) -> Result<crate::Response> {
+    let guard = startup_lock(paths)?;
+    fs2::FileExt::lock_exclusive(&guard)?;
+    ensure_running(paths)?;
+    ipc::request(paths, request)
+}
+
 pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
+    let guard = startup_lock(paths)?;
+    fs2::FileExt::lock_exclusive(&guard)?;
+    ensure_running(paths)
+}
+
+fn ensure_running(paths: &AppPaths) -> Result<()> {
     crate::maintenance::require_ready(paths)?;
     #[cfg(target_os = "macos")]
-    macos::refresh_studio_launch_agent(paths)?;
+    {
+        let settings = crate::Store::open(paths.clone())?.settings()?;
+        if settings.autostart && has_managed_queue(&settings).unwrap_or(false) {
+            macos::refresh_studio_launch_agent(paths)?;
+        }
+    }
     if ipc::request(paths, Request::Status).is_ok() {
         return Ok(());
     }
@@ -118,17 +189,22 @@ pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
         .open(paths.root.join("daemon.log"))?;
     let mut command = Command::new(sibling_binary("labelize-printer-daemon")?);
     command
-        .arg("serve")
+        .arg("run")
         .env("LABELIZE_PRINTER_HOME", &paths.root)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(windows)]
     windows::hide_console(&mut command);
-    command
+    let mut child = command
         .spawn()
         .context("Cannot start the background service")?;
-    for _ in 0..50 {
+    // The desktop can remain open for many short exports. Reap every child.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    for _ in 0..150 {
+        crate::maintenance::require_ready(paths)?;
         if ipc::request(paths, Request::Status).is_ok() {
             return Ok(());
         }
