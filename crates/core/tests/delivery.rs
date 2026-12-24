@@ -298,12 +298,22 @@ fn legacy_delivery_requires_original_receipt_and_complete_files() -> Result<()> 
     for (format, fault) in [
         (OutputFormat::Pdf, "intact"),
         (OutputFormat::Png, "intact"),
+        (OutputFormat::Pdf, "vector_intact"),
+        (OutputFormat::Png, "empty_container"),
+        (OutputFormat::Pdf, "empty_container"),
+        (OutputFormat::Png, "corrupt_pixels"),
+        (OutputFormat::Pdf, "wrong_page_count"),
+        (OutputFormat::Pdf, "corrupt_raster"),
         (OutputFormat::Png, "truncated"),
         (OutputFormat::Pdf, "truncated"),
         (OutputFormat::Pdf, "disagreement"),
         (OutputFormat::Png, "missing"),
     ] {
         let (_tmp, store, mut job, guard) = claimed(format)?;
+        if fault == "vector_intact" {
+            job.settings.render_mode = labelize_printer_core::RenderMode::Vector;
+            store.put(&mut job)?;
+        }
         output::prepare(&store, &guard, &mut job)?;
         guard.record_intent(&store, &mut job)?;
         guard.publish(&store, &job)?;
@@ -315,13 +325,39 @@ fn legacy_delivery_requires_original_receipt_and_complete_files() -> Result<()> 
         // but before the scheduler could persist its final bookkeeping.
         let old = serde_json::json!({
             "job_id": job.id, "engine": job.engine,
-            "page_count": receipt.page_count, "files": receipt.files,
+            "page_count": receipt.page_count + usize::from(fault == "wrong_page_count"),
+            "files": receipt.files,
         });
         fs::write(job.destination()?.join(RECEIPT), serde_json::to_vec(&old)?)?;
         let last = receipt.files.last().unwrap();
         match fault {
             "truncated" => fs::OpenOptions::new().write(true).open(last)?.set_len(12)?,
             "missing" => fs::remove_file(last)?,
+            "empty_container" if format == OutputFormat::Png => {
+                fs::write(last, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB\x60\x82")?;
+            }
+            "empty_container" => fs::write(last, b"%PDF-1.7\n%%EOF\n")?,
+            "corrupt_pixels" => {
+                let mut bytes = fs::read(last)?;
+                let pos = bytes.windows(4).position(|b| b == b"IDAT").unwrap();
+                bytes[pos + 4] ^= 0xff;
+                fs::write(last, bytes)?;
+            }
+            "corrupt_raster" => {
+                let mut pdf = lopdf::Document::load(last)?;
+                let image = pdf
+                    .objects
+                    .values_mut()
+                    .filter_map(|obj| obj.as_stream_mut().ok())
+                    .find(|s| {
+                        s.dict
+                            .get(b"Subtype")
+                            .is_ok_and(|name| name.as_name().ok() == Some(b"Image"))
+                    })
+                    .unwrap();
+                image.set_content(vec![0; 8]);
+                pdf.save(last)?;
+            }
             "disagreement" => {
                 let mut copy = old.clone();
                 copy["page_count"] = 4.into();
@@ -349,12 +385,16 @@ fn legacy_delivery_requires_original_receipt_and_complete_files() -> Result<()> 
         assert_eq!(migrated.attempts, 1);
         assert_eq!(fs::read_dir(&job.settings.output_dir)?.count(), 1);
         assert!(store.queued()?.is_none());
-        if fault == "intact" {
+        if matches!(fault, "intact" | "vector_intact") {
             assert_eq!(migrated.state, JobState::Saved);
             assert_eq!(migrated.output_files, receipt.files);
             assert_eq!(store.notices()?.reconciled, 1);
         } else {
-            assert_eq!(migrated.lifecycle.hold, Some(HoldReason::VerifyDelivery));
+            assert_eq!(
+                migrated.lifecycle.hold,
+                Some(HoldReason::VerifyDelivery),
+                "{fault}"
+            );
             assert_eq!(store.notices()?.verify, 1);
         }
     }

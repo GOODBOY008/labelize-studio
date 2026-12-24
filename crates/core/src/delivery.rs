@@ -1,5 +1,7 @@
 //! The renderer can prepare an attempt, but only the scheduler can publish it.
 //! Evidence is kept both with the output and in the private spool.
+#[cfg(feature = "render")]
+mod legacy;
 mod publish;
 use crate::{
     engine, paths::sync_parent, AppPaths, CommitIntent, HoldReason, JobRecord, JobState,
@@ -13,7 +15,7 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -402,33 +404,13 @@ impl OutputReceipt {
                 "Legacy receipts disagree"
             );
         }
-        for path in &receipt.files {
-            // Legacy receipts cannot authenticate the file contents. Require
-            // complete container boundaries, even when a truncated file
-            // still has the right signature, name and owner.
-            let len = regular(path)?;
-            let mut file = fs::File::open(path)?;
-            let mut header = [0; 8];
-            file.read_exact(&mut header)?;
-            let mut end = [0; 64];
-            let n = len.min(end.len() as u64) as usize;
-            file.seek(SeekFrom::End(-(n as i64)))?;
-            file.read_exact(&mut end[..n])?;
-            let trailer = &end[..n];
-            ensure!(
-                match job.settings.format {
-                    OutputFormat::Png =>
-                        header == *b"\x89PNG\r\n\x1a\n"
-                            && trailer.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82"),
-                    OutputFormat::Pdf =>
-                        header.starts_with(b"%PDF-") && trailer.trim_ascii_end().ends_with(b"%%EOF"),
-                    OutputFormat::Zpl =>
-                        header.starts_with(b"^XA") && trailer.trim_ascii_end().ends_with(b"^XZ"),
-                },
-                "Invalid legacy output"
-            );
+        #[cfg(feature = "render")]
+        {
+            legacy::verify_files(job, &receipt)?;
+            Ok(receipt)
         }
-        Ok(receipt)
+        #[cfg(not(feature = "render"))]
+        anyhow::bail!("Legacy output needs verification by the rendering host")
     }
 
     pub fn committed(job: &JobRecord) -> Result<Self> {
