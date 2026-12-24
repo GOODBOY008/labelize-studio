@@ -243,6 +243,98 @@ impl Store {
         let rows = stmt.query_map([limit as i64], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
+    /// Page in the database, before the recent-jobs limit. Never truncate a
+    /// warning list. Cut the page short at a record boundary for bounded IPC.
+    pub fn list_jobs(&self, filter: JobFilter, offset: usize) -> Result<JobList> {
+        let condition = match filter {
+            JobFilter::All => "1",
+            JobFilter::Active => {
+                "state IN ('\"receiving\"','\"queued\"','\"processing\"','\"committing\"')"
+            }
+            JobFilter::Failed => "state='\"failed\"'",
+            JobFilter::Saved => "state='\"saved\"'",
+            JobFilter::Held => "state='\"held\"'",
+        };
+        let tx = self.connection.unchecked_transaction()?;
+        let total: usize = tx.query_row(
+            &format!("SELECT COUNT(*) FROM jobs WHERE {condition}"),
+            [],
+            |r| r.get(0),
+        )?;
+        let held = tx.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE state='\"held\"'",
+            [],
+            |r| r.get(0),
+        )?;
+        let offset = offset.min(total.saturating_sub(1));
+        let mut query=tx.prepare(&format!("SELECT body FROM jobs WHERE {condition} ORDER BY created DESC,id DESC LIMIT 100 OFFSET ?1"))?;
+        let mut bytes = 0;
+        let mut jobs = Vec::new();
+        for record in query.query_map([offset], |r| r.get::<_, String>(0))? {
+            let body = record?;
+            bytes += body.len();
+            if !jobs.is_empty() && bytes > 3 * 1024 * 1024 {
+                break;
+            }
+            jobs.push(serde_json::from_str(&body)?);
+        }
+        Ok(JobList {
+            total,
+            held,
+            offset,
+            jobs,
+        })
+    }
+
+    pub fn hold_review(&self, job: &mut JobRecord, review: &approval::Review) -> Result<()> {
+        ensure!(
+            job.state == JobState::Processing
+                && job.transport_complete
+                && !review.notices.is_empty(),
+            "Only complete jobs with warnings can be reviewed"
+        );
+        job.state = JobState::Held;
+        job.lifecycle.hold = Some(HoldReason::Approval);
+        job.lifecycle.warning_key = Some(review.key.clone());
+        job.lifecycle.warnings = review.notices.clone();
+        job.lifecycle.approval = None;
+        job.error = None;
+        job.updated_at = Utc::now().to_rfc3339();
+        self.put(job)
+    }
+
+    pub fn decide(&self, id: &str, revision: u64, decision: Decision) -> Result<JobRecord> {
+        let mut job = self.job(id)?;
+        ensure!(
+            job.lifecycle.revision == revision && job.state == JobState::Held,
+            "This job has changed. Refresh its details"
+        );
+        match (job.lifecycle.hold, decision) {
+            (Some(HoldReason::Approval), Decision::Approve) => {
+                let key = job
+                    .lifecycle
+                    .warning_key
+                    .as_deref()
+                    .context("Missing warning key")?;
+                ensure!(
+                    !job.lifecycle.warnings.is_empty() && job.transport_complete,
+                    "Missing warnings or input"
+                );
+                job.lifecycle.approval = Some(key.to_owned());
+                job.state = JobState::Queued;
+            }
+            (Some(HoldReason::Approval | HoldReason::Dependency), Decision::Cancel) => {
+                job.state = JobState::Cancelled;
+            }
+            _ => bail!("This decision does not apply to the current hold"),
+        }
+        job.lifecycle.hold = None;
+        job.error = None;
+        job.updated_at = Utc::now().to_rfc3339();
+        self.put(&mut job)?;
+        Ok(job)
+    }
+
     pub fn queued(&self) -> Result<Option<JobRecord>> {
         let body: Option<String> = self
             .connection

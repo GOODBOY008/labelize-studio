@@ -1,5 +1,7 @@
 use anyhow::Context;
-use labelize_printer_core::{ipc, platform, AppPaths, Request, Settings, Snapshot};
+use labelize_printer_core::{
+    ipc, platform, AppPaths, Decision, JobFilter, JobList, Request, Settings, Snapshot,
+};
 use std::{sync::mpsc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9,6 +11,8 @@ pub enum Activity {
     Install,
     Test,
     Retry,
+    Browse,
+    Decide,
     Remove,
 }
 
@@ -18,6 +22,8 @@ pub enum Work {
     Install(Settings),
     Test(Option<Settings>),
     Retry(String),
+    Browse(JobFilter, usize),
+    Decide(String, u64, Decision),
     Remove,
 }
 
@@ -29,6 +35,8 @@ impl Work {
             Self::Install(_) => Activity::Install,
             Self::Test(_) => Activity::Test,
             Self::Retry(_) => Activity::Retry,
+            Self::Browse(..) => Activity::Browse,
+            Self::Decide(..) => Activity::Decide,
             Self::Remove => Activity::Remove,
         }
     }
@@ -64,14 +72,27 @@ pub fn spawn(paths: AppPaths) -> (mpsc::Sender<Work>, async_channel::Receiver<Ev
         }
         // Poll and perform actions on the same thread so a pre-action snapshot
         // cannot arrive after a completed save or release its busy state.
+        let mut page = (JobFilter::All, 0);
         while let Some(event) = match commands.recv_timeout(Duration::from_secs(1)) {
             Ok(work) => Some(Event::Completed {
                 activity: work.activity(),
                 updates_settings: work.updates_settings(),
-                result: execute(&paths, work).map_err(|error| format!("{error:#}")),
+                result: {
+                    if let Work::Browse(filter, offset) = &work {
+                        page = (*filter, *offset);
+                    }
+                    if matches!(work, Work::Test(_)) {
+                        page = (JobFilter::All, 0);
+                    }
+                    execute(&paths, work)
+                        .and_then(|s| browse(&paths, s, &mut page))
+                        .map_err(|error| format!("{error:#}"))
+                },
             }),
             Err(mpsc::RecvTimeoutError::Timeout) => Some(Event::Status(
-                status(&paths).map_err(|error| format!("{error:#}")),
+                status(&paths)
+                    .and_then(|s| browse(&paths, s, &mut page))
+                    .map_err(|error| format!("{error:#}")),
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => None,
         } {
@@ -81,6 +102,30 @@ pub fn spawn(paths: AppPaths) -> (mpsc::Sender<Work>, async_channel::Receiver<Ev
         }
     });
     (work, updates)
+}
+
+fn browse(
+    paths: &AppPaths,
+    mut status: Snapshot,
+    page: &mut (JobFilter, usize),
+) -> anyhow::Result<Snapshot> {
+    if *page != (JobFilter::All, 0) {
+        let list: JobList = ipc::request(
+            paths,
+            Request::Jobs {
+                filter: page.0,
+                offset: page.1,
+            },
+        )?
+        .decode()?;
+        page.1 = list.offset;
+        status.job_filter = page.0;
+        status.job_offset = list.offset;
+        status.jobs = list.jobs;
+        status.job_total = list.total;
+        status.held_count = list.held;
+    }
+    Ok(status)
 }
 
 fn status(paths: &AppPaths) -> anyhow::Result<Snapshot> {
@@ -110,6 +155,18 @@ fn execute(paths: &AppPaths, work: Work) -> anyhow::Result<Snapshot> {
                 save(paths, settings)?;
             }
             ipc::request(paths, Request::TestPrint)?.decode::<serde_json::Value>()?;
+        }
+        Work::Browse(..) => {}
+        Work::Decide(id, revision, decision) => {
+            ipc::request(
+                paths,
+                Request::Decide {
+                    id,
+                    revision,
+                    decision,
+                },
+            )?
+            .decode::<serde_json::Value>()?;
         }
         Work::Retry(id) => {
             ipc::request(paths, Request::Retry { id })?.decode::<serde_json::Value>()?;

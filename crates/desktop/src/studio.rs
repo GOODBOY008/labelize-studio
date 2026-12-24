@@ -754,16 +754,67 @@ impl Studio {
             }
         };
         let paths = self.paths.clone();
-        let settings = self.options.clone();
+        let mut settings = self.options.clone();
+        if let Some(report) = self.fresh_preview().and_then(|p| p.report.as_ref()) {
+            settings.job_policy.clock_unix_ms = report.policy.clock_unix_ms;
+        }
         let title = self.title();
-        let preview_revision = self.parameter_mode.then_some(self.revision);
+        let revision = self.revision;
         self.submitting = true;
         self.notice = None;
         let work = cx
             .background_executor()
-            .spawn(async move { studio_worker::submit(&paths, input, kind, settings, title) });
+            .spawn(async move { studio_worker::preflight(&paths, input, kind, settings, title) });
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let prepared = match work.await {
+                Ok(request) => request,
+                Err(error) => {
+                    let _ = this.update(cx, |s, cx| {
+                        s.submitting = false;
+                        s.fail(error, cx);
+                    });
+                    return;
+                }
+            };
+            let mut approved = false;
+            if let Some(review) = &prepared.review {
+                let Ok(Some(choice)) = this.update_in(cx, |s, w, cx| {
+                    if s.revision != revision {
+                        s.submitting = false;
+                        s.notice = Some(Err(Text::JobReviewChanged.into()));
+                        cx.notify();
+                        return None;
+                    }
+                    Some(crate::ui::confirm_output(
+                        w,
+                        cx,
+                        s.language,
+                        Text::ReviewPrint,
+                        Text::AcceptWarning,
+                        s.language.print_warnings(&review.notices),
+                    ))
+                }) else {
+                    return;
+                };
+                approved = choice.recv().await == Ok(true);
+            }
+            let Ok(Some(paths)) = this.update(cx, |s, cx| {
+                if s.revision != revision || (!approved && prepared.review.is_some()) {
+                    s.submitting = false;
+                    if s.revision != revision {
+                        s.notice = Some(Err(Text::JobReviewChanged.into()));
+                    }
+                    cx.notify();
+                    return None;
+                }
+                Some(s.paths.clone())
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { prepared.submit(&paths, approved) })
+                .await;
             let accepted = this.update_in(cx, |this, _, cx| {
                 this.submitting = false;
                 match result {
@@ -784,7 +835,7 @@ impl Studio {
                     .spawn(async move { studio_worker::wait_for_output(&paths, id) })
                     .await;
                 let _ = this.update_in(cx, |this, _, cx| {
-                    if preview_revision.is_some_and(|revision| revision != this.revision) {
+                    if this.revision != revision {
                         return;
                     }
                     match result {
@@ -2310,6 +2361,25 @@ impl Render for Studio {
             })
         });
         let page_count = self.preview.as_ref().map_or(0, |p| p.pages.len());
+        let print_warnings = self
+            .fresh_preview()
+            .and_then(|p| p.report.as_ref())
+            .and_then(|r| r.pages.get(self.page))
+            .filter(|p| !p.warnings.is_empty())
+            .map(|page| {
+                page.warnings
+                    .iter()
+                    .map(|warning| {
+                        self.language
+                            .print_warning(&labelize_printer_core::approval::Notice {
+                                warning: warning.clone(),
+                                width_mm: page.width_mm,
+                                height_mm: page.height_mm,
+                            })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
         let mut toolbar = div()
             .flex()
             .items_center()
@@ -2514,6 +2584,7 @@ impl Render for Studio {
                 )
                 .when(
                     self.preview_error.is_some()
+                        || (print_warnings.is_some() && !self.source_mode)
                         || (!self.source_mode
                             && self.display.is_some()
                             && (self.stale || self.image_loading)),
@@ -2533,11 +2604,15 @@ impl Render for Studio {
                                 .text_xs()
                                 .text_color(rgb(if self.preview_error.is_some() {
                                     0xa22a34
+                                } else if print_warnings.is_some() {
+                                    0x734103
                                 } else {
                                     MUTED
                                 }))
                                 .bg(rgb(if self.preview_error.is_some() {
                                     0xfff0f0
+                                } else if print_warnings.is_some() {
+                                    0xfff3d6
                                 } else {
                                     TINT
                                 }))
@@ -2546,6 +2621,8 @@ impl Render for Studio {
                                         Text::PreviewNotUpdated,
                                         &[("reason", &e.display(self.language))],
                                     )
+                                } else if let Some(warnings) = print_warnings {
+                                    warnings
                                 } else {
                                     self.t(Text::UpdatingPreview).into()
                                 }),

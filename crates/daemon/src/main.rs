@@ -103,6 +103,22 @@ enum Action {
     Job {
         id: String,
     },
+    /// List jobs needing attention independently from the latest 100.
+    Held {
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Accept the warnings in one specific revision of a held job.
+    Approve {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
+    Cancel {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+    },
     Retry {
         id: String,
         #[arg(long)]
@@ -240,6 +256,29 @@ fn run() -> Result<()> {
             wait,
         ),
         Action::AbortRaster { id, error } => (Request::AbortRaster { id, error }, false),
+        Action::Held { offset } => (
+            Request::Jobs {
+                filter: JobFilter::Held,
+                offset,
+            },
+            false,
+        ),
+        Action::Approve { id, revision } => (
+            Request::Decide {
+                id,
+                revision,
+                decision: Decision::Approve,
+            },
+            false,
+        ),
+        Action::Cancel { id, revision } => (
+            Request::Decide {
+                id,
+                revision,
+                decision: Decision::Cancel,
+            },
+            false,
+        ),
         Action::Job { id } => (Request::Job { id }, false),
         Action::Retry { id, wait } => (Request::Retry { id }, wait),
         Action::TestPrint { wait } => (Request::TestPrint, wait),
@@ -476,11 +515,16 @@ fn snapshot(service: &Service) -> Result<Snapshot> {
         .unwrap()
         .as_mut()
         .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()));
+    let page = store.list_jobs(JobFilter::All, 0)?;
     Ok(Snapshot {
         version: env!("CARGO_PKG_VERSION").into(),
         engine: service.engine_status.lock().unwrap().clone(),
         settings: store.settings()?,
-        jobs: store.jobs(100)?,
+        jobs: page.jobs,
+        held_count: page.held,
+        job_total: page.total,
+        job_offset: page.offset,
+        job_filter: JobFilter::All,
         raw_listening: service.raw_listening.load(Ordering::SeqCst),
         platform,
     })
@@ -555,6 +599,7 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         Request::Status
             | Request::RefreshPlatform
             | Request::Job { .. }
+            | Request::Jobs { .. }
             | Request::Watch
             | Request::PrepareUpdate { .. }
             | Request::CancelUpdate { .. }
@@ -639,6 +684,12 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
             }
         }
         Request::Job { id } => serde_json::to_value(store.job(&id)?)?,
+        Request::Jobs { filter, offset } => serde_json::to_value(store.list_jobs(filter, offset)?)?,
+        Request::Decide {
+            id,
+            revision,
+            decision,
+        } => serde_json::to_value(store.decide(&id, revision, decision)?)?,
         Request::Retry { id } => serde_json::to_value(store.retry(&id)?)?,
         Request::TestPrint => {
             let settings = store.settings()?;
@@ -906,6 +957,9 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
                     .read_to_string(&mut log)?;
                 bail!("Render worker failed ({status}): {}", log.trim());
             }
+            if store.job(&job.id)?.state != JobState::Processing {
+                return Ok(());
+            }
             let receipt: OutputReceipt =
                 serde_json::from_slice(&fs::read(dir.join("receipt.json"))?)?;
             store.record_receipt(&job.id, &receipt)?;
@@ -935,8 +989,34 @@ fn worker(paths: &AppPaths, id: &str) -> Result<()> {
     } else {
         let engine = engine::Client::pinned(paths, job.engine.as_ref())?;
         job.engine = Some(engine.identity.clone());
+        if let Some((input, kind)) = job.label_input(paths)? {
+            let digest = engine::hash(&input)?;
+            anyhow::ensure!(
+                job.lifecycle
+                    .input_sha256
+                    .as_ref()
+                    .is_none_or(|expected| expected == &digest),
+                "Input changed after acceptance"
+            );
+            job.lifecycle.input_sha256 = Some(digest);
+            if kind != document::DocumentKind::Design && engine.identity.supports_jobs() {
+                job.settings
+                    .job_policy
+                    .clock_unix_ms
+                    .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+            }
+        }
         store.put(&mut job)?;
-        engine.scope(|| output::render_job(paths, &job))?
+        match engine.scope(|| output::render_job(paths, &job)) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if let Some(review) = error.downcast_ref::<approval::Review>() {
+                    store.hold_review(&mut job, review)?;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
     };
     atomic_write(
         &paths.job_dir(id)?.join("receipt.json"),

@@ -16,6 +16,53 @@ struct LanguagePack {
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 impl Language {
+    pub fn print_warning(self, notice: &labelize_printer_core::approval::Notice) -> String {
+        let warning = &notice.warning;
+        let key = match warning.code.as_str() {
+            "media.invalid_ignored" => Some(Text::MediaInvalidIgnored),
+            "media.reference" => Some(Text::MediaReference),
+            "media.resized" => Some(Text::MediaResized),
+            "media.clip_risk" => Some(Text::MediaClipRisk),
+            "media.clipped" => Some(Text::MediaClipped),
+            "media.approximate" if warning.message.contains("continuous") => {
+                Some(Text::MediaContinuous)
+            }
+            "media.approximate" if warning.message.contains("mark sensing") => {
+                Some(Text::MediaBlackMark)
+            }
+            "media.approximate" if warning.message.contains("media offset") => {
+                Some(Text::MediaOffset)
+            }
+            "media.approximate" if warning.message.contains("extension") => {
+                Some(Text::MediaVariable)
+            }
+            "media.approximate" if warning.message.contains("calibration") => {
+                Some(Text::MediaCalibration)
+            }
+            _ => None,
+        };
+        let mut detail = key.map_or_else(|| warning.message.clone(), |k| self.text(k).to_owned());
+        if let Some(value) = &warning.declaration {
+            detail = format!("{} · {detail}", value.escape_default());
+        }
+        let size = format!("{} × {}", notice.width_mm, notice.height_mm);
+        self.format(
+            Text::ReviewItem,
+            &[
+                ("number", &warning.page.to_string()),
+                ("size", &size),
+                ("detail", &detail),
+            ],
+        )
+    }
+    pub fn print_warnings(self, notices: &[labelize_printer_core::approval::Notice]) -> String {
+        notices
+            .iter()
+            .map(|n| self.print_warning(n))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn pack(self) -> &'static LanguagePack {
         &PACKS[self as usize]
     }

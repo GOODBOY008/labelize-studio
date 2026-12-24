@@ -8,14 +8,15 @@ use gpui::{prelude::*, *};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::{
     button::{Button, ButtonVariants},
+    dialog::DialogButtonProps,
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
-    Disableable, Icon, IconName, Selectable, Sizable, TitleBar,
+    Disableable, Icon, IconName, Root, Selectable, Sizable, TitleBar, WindowExt as _,
 };
 use labelize_printer_core::{
-    document::DocumentKind, AppPaths, JobState, OutputFormat, PrintJobInput, RenderMode, Settings,
-    Snapshot,
+    document::DocumentKind, AppPaths, Decision, HoldReason, JobFilter, JobRecord, JobState,
+    OutputFormat, PrintJobInput, RenderMode, Settings, Snapshot,
 };
 use std::{
     path::{Path, PathBuf},
@@ -118,9 +119,60 @@ pub struct PrinterApp {
     notice: Option<Result<Message, Message>>,
     activity: Option<Activity>,
     modal: bool,
-    jobs_filter: u8,
+    paths: AppPaths,
+    held_preview: Option<tempfile::TempDir>,
     jobs_search: Entity<InputState>,
     expanded_job: Option<String>,
+}
+
+/// A shared scrollable confirmation keeps all affected pages and the
+/// destination visible, including on platforms with a fixed-width prompt.
+pub(crate) fn confirm_output(
+    window: &mut Window,
+    cx: &mut App,
+    language: Language,
+    heading: Text,
+    accept: Text,
+    detail: String,
+) -> async_channel::Receiver<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    window.open_dialog(cx, move |dialog, window, _| {
+        let ok = tx.clone();
+        let close = tx.clone();
+        let size = window.viewport_size();
+        dialog
+            .confirm()
+            .width(px(540.).min(size.width - px(38.)))
+            .max_h(size.height * 0.74)
+            .title(
+                div()
+                    .whitespace_normal()
+                    .pr_2()
+                    .child(language.text(heading)),
+            )
+            .button_props(
+                DialogButtonProps::default()
+                    .cancel_text(language.text(Text::Cancel))
+                    .ok_text(language.text(accept)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_sm()
+                    .line_height(relative(1.5))
+                    .child(detail.clone()),
+            )
+            .on_ok(move |_, _, _| {
+                let _ = ok.try_send(true);
+                true
+            })
+            .on_close(move |_, _, _| {
+                let _ = close.try_send(false);
+            })
+    });
+    rx
 }
 
 impl PrinterApp {
@@ -183,7 +235,7 @@ impl PrinterApp {
             }
         })
         .detach();
-        let (commands, events) = worker::spawn(paths);
+        let (commands, events) = worker::spawn(paths.clone());
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if cx
@@ -220,7 +272,8 @@ impl PrinterApp {
             notice: None,
             activity: None,
             modal: false,
-            jobs_filter: 0,
+            paths,
+            held_preview: None,
             jobs_search,
             expanded_job: None,
         }
@@ -319,12 +372,17 @@ impl PrinterApp {
                                 Activity::Install => Text::PrinterConfigured,
                                 Activity::Test => Text::TestSubmitted,
                                 Activity::Retry => Text::JobRetried,
+                                Activity::Browse => Text::SearchThisPage,
+                                Activity::Decide => Text::JobDecisionSaved,
                                 Activity::Remove => Text::PrinterRemoved,
                             }
                             .into()
                         })
                         .map_err(Message::Diagnostic),
                 );
+                if activity == Activity::Browse && self.notice.as_ref().is_some_and(Result::is_ok) {
+                    self.notice = None;
+                }
                 self.scroll.set_offset(Point::default());
                 if activity == Activity::Save && self.update_after_save {
                     self.update_after_save = false;
@@ -1049,11 +1107,91 @@ impl PrinterApp {
             })
     }
 
+    fn confirm_job(
+        &mut self,
+        job: &JobRecord,
+        decision: Decision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let (id, revision) = (job.id.clone(), job.lifecycle.revision);
+        let (heading, accept) = match decision {
+            Decision::Approve => (Text::ReviewPrint, Text::AcceptWarning),
+            Decision::Cancel => (Text::CancelJob, Text::CancelJob),
+        };
+        let detail = format!(
+            "{}\n{}\n{}",
+            job.title,
+            job.settings.output_dir.display(),
+            self.preferences
+                .language
+                .print_warnings(&job.lifecycle.warnings)
+        );
+        self.modal = true;
+        let prompt = confirm_output(
+            window,
+            cx,
+            self.preferences.language,
+            heading,
+            accept,
+            detail,
+        );
+        cx.spawn(async move |this, cx| {
+            let accepted = prompt.recv().await == Ok(true);
+            let _ = this.update(cx, |s, cx| {
+                s.modal = false;
+                if accepted {
+                    s.send(Work::Decide(id, revision, decision), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn preview_held_job(&mut self, job: JobRecord, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.modal = true;
+        let paths = self.paths.clone();
+        let task = cx.background_executor().spawn(async move {
+            let preview = tempfile::tempdir()?;
+            job.review_preview(&paths, preview.path().into())?;
+            anyhow::Ok(preview)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.modal = false;
+                match result {
+                    Ok(dir) => {
+                        s.open_path(dir.path(), cx);
+                        s.held_preview = Some(dir);
+                    }
+                    Err(e) => s.notice = Some(Err(Message::Diagnostic(format!("{e:#}")))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn jobs(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let jobs = self
             .snapshot
             .as_ref()
             .map_or(&[][..], |snapshot| snapshot.jobs.as_slice());
+        let (selected, offset, total, held) = self
+            .snapshot
+            .as_ref()
+            .map(|s| (s.job_filter, s.job_offset, s.job_total, s.held_count))
+            .unwrap_or_default();
         let mut list = div().min_w_0().flex().flex_col().gap_3().child(
             button_row().child(
                 Button::new("test-job")
@@ -1076,19 +1214,23 @@ impl PrinterApp {
                 .child(div().w(px(220.)).child(Input::new(&self.jobs_search)))
                 .children(
                     [
-                        (0, self.text(Text::All)),
-                        (1, self.text(Text::InProgress)),
-                        (2, self.text(Text::Saved)),
-                        (3, self.text(Text::Failed)),
+                        (JobFilter::All, self.text(Text::All).to_string()),
+                        (JobFilter::Active, self.text(Text::InProgress).to_string()),
+                        (
+                            JobFilter::Held,
+                            format!("{} · {held}", self.text(Text::HeldJobs)),
+                        ),
+                        (JobFilter::Saved, self.text(Text::Saved).to_string()),
+                        (JobFilter::Failed, self.text(Text::Failed).to_string()),
                     ]
                     .into_iter()
                     .map(|(filter, label)| {
-                        choice_button(("jobs-filter", filter as usize), self.jobs_filter == filter)
+                        choice_button(("jobs-filter", filter as usize), selected == filter)
                             .small()
                             .ghost()
                             .label(label)
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.jobs_filter = filter;
+                                s.send(Work::Browse(filter, 0), cx);
                                 cx.notify();
                             }))
                     }),
@@ -1097,10 +1239,44 @@ impl PrinterApp {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child(self.text(Text::RecentJobsFilterHint)),
+                        .child(self.text(Text::SearchThisPage)),
                 ),
         );
-        if jobs.is_empty() {
+        if total > jobs.len() {
+            let end = offset + jobs.len();
+            list = list.child(
+                button_row()
+                    .child(
+                        Button::new("newer-jobs")
+                            .small()
+                            .label(self.text(Text::NewerJobs))
+                            .disabled(offset == 0 || self.busy())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.send(Work::Browse(selected, offset.saturating_sub(100)), cx)
+                            })),
+                    )
+                    .child(self.preferences.language.format(
+                        Text::JobPageRange,
+                        &[
+                            ("first", &(offset + 1).to_string()),
+                            ("last", &end.to_string()),
+                            ("total", &total.to_string()),
+                        ],
+                    ))
+                    .child(
+                        Button::new("older-jobs")
+                            .small()
+                            .label(self.text(Text::OlderJobs))
+                            .disabled(end >= total || self.busy())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.send(Work::Browse(selected, end), cx)
+                            })),
+                    ),
+            );
+        }
+        if jobs.is_empty() && selected != JobFilter::All {
+            list = list.child(self.text(Text::NoMatchingJobs));
+        } else if jobs.is_empty() {
             list = list.child(
                 card(compact)
                     .child(section_title(self.text(Text::NoJobs)))
@@ -1120,14 +1296,6 @@ impl PrinterApp {
         for job in jobs {
             if !job.title.to_lowercase().contains(&query) && !job.id.to_lowercase().contains(&query)
             {
-                continue;
-            }
-            if match self.jobs_filter {
-                1 => matches!(job.state, JobState::Saved | JobState::Failed),
-                2 => job.state != JobState::Saved,
-                3 => job.state != JobState::Failed,
-                _ => false,
-            } {
                 continue;
             }
             shown += 1;
@@ -1257,6 +1425,49 @@ impl PrinterApp {
                         })
                         .on_click(cx.listener(move |app, _, _, cx| app.open_path(&file, cx))),
                 );
+            }
+            if job.state == JobState::Held {
+                let key = job.lifecycle.hold;
+                if key == Some(HoldReason::Approval) {
+                    row = row.child(
+                        div().text_xs().text_color(rgb(0x734103)).child(
+                            self.preferences
+                                .language
+                                .print_warnings(&job.lifecycle.warnings),
+                        ),
+                    );
+                    let preview = job.clone();
+                    let approve = job.clone();
+                    controls = controls
+                        .child(
+                            Button::new("preview-held")
+                                .label(self.text(Text::RefreshJobPreview))
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.preview_held_job(preview.clone(), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("accept-approximation")
+                                .primary()
+                                .label(self.text(Text::AcceptWarning))
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.confirm_job(&approve, Decision::Approve, w, cx)
+                                })),
+                        );
+                }
+                if matches!(key, Some(HoldReason::Approval | HoldReason::Dependency)) {
+                    let cancel = job.clone();
+                    controls = controls.child(
+                        Button::new("cancel-job")
+                            .label(self.text(Text::CancelJob))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.confirm_job(&cancel, Decision::Cancel, w, cx)
+                            })),
+                    );
+                }
             }
             if job.state == JobState::Failed && job.transport_complete {
                 let id = job.id.clone();
@@ -1847,6 +2058,7 @@ impl Render for PrinterApp {
                     .child(self.sidebar(nav_width, cx))
                     .child(content),
             )
+            .children(Root::render_dialog_layer(window, cx))
     }
 }
 

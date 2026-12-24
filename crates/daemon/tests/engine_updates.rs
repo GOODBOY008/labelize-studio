@@ -171,3 +171,223 @@ fn engine_switch_keeps_raw_and_local_admission_open() -> Result<()> {
     assert_eq!(submitted.state, JobState::Saved);
     Ok(())
 }
+
+fn start_service(paths: &AppPaths) -> Result<Service> {
+    let child = Command::new(env!("CARGO_BIN_EXE_labelize-printer-daemon"))
+        .arg("--data-dir")
+        .arg(&paths.root)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let service = Service {
+        child,
+        paths: paths.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ipc::request(paths, Request::Status).is_err() {
+        ensure!(Instant::now() < deadline, "Daemon did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(service)
+}
+
+fn finished(paths: &AppPaths, id: &str) -> Result<JobRecord> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let job: JobRecord = ipc::request(paths, Request::Job { id: id.to_owned() })?.decode()?;
+        if matches!(
+            job.state,
+            JobState::Saved | JobState::Failed | JobState::Cancelled | JobState::Held
+        ) {
+            return Ok(job);
+        }
+        ensure!(Instant::now() < deadline, "Job did not finish {job:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn warnings_release_the_worker_and_survive_restart_and_pagination() -> Result<()> {
+    use labelize_printer_core::{
+        document::DocumentKind, engine::protocol::PaperMode, Decision, HoldReason, JobFilter,
+        JobList, PrintJobInput,
+    };
+    let temp = tempfile::tempdir()?;
+    let paths = AppPaths::new(temp.path().join("studio"))?;
+    let mut settings = Settings {
+        output_dir: temp.path().join("outputs"),
+        raw_port: port(),
+        ipp_port: port(),
+        autostart: false,
+        ..Default::default()
+    };
+    while settings.raw_port == settings.ipp_port {
+        settings.ipp_port = port();
+    }
+    let store = Store::open(paths.clone())?;
+    store.save_settings(&settings)?;
+    let service = start_service(&paths)?;
+    settings.job_policy.paper = PaperMode::Fixed;
+    let submit = |name: &str, bytes: &[u8]| -> Result<JobRecord> {
+        let path = temp.path().join(name);
+        fs::write(&path, bytes)?;
+        ipc::request(
+            &paths,
+            Request::SubmitDocument {
+                path,
+                title: name.into(),
+                language: DocumentKind::Epl,
+                settings: settings.clone(),
+                engine: None,
+            },
+        )?
+        .decode()
+    };
+    let a = submit("Warning.epl", b"N\nQbad,24\nLO4,4,4,4\nP1\n")?;
+    let b = submit("Exact.epl", b"N\nq384\nQ256,24\nLO4,4,4,4\nP1\n")?;
+    let held = finished(&paths, &a.id)?;
+    assert_eq!(held.lifecycle.hold, Some(HoldReason::Approval), "{held:?}");
+    assert_eq!(
+        held.lifecycle.warnings[0].warning.declaration.as_deref(),
+        Some("Qbad,24")
+    );
+    assert!(held.output_files.is_empty());
+    let ready = finished(&paths, &b.id)?;
+    assert_eq!(ready.state, JobState::Saved, "{ready:?}");
+    assert!(ready.output_files[0].is_file());
+    let bad = submit("Truncated.epl", b"N\nQbad,24\nGW4,4,9,5,data\nP1\n")?;
+    let failed = finished(&paths, &bad.id)?;
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(store
+        .decide(&bad.id, failed.lifecycle.revision, Decision::Approve)
+        .is_err());
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 1);
+    drop(service);
+    for _ in 0..105 {
+        store.create(
+            "Older",
+            "test",
+            PrintJobInput::Zpl {
+                file: "unused".into(),
+            },
+            JobState::Cancelled,
+        )?;
+    }
+    let _service = start_service(&paths)?;
+    let status: Snapshot = ipc::request(&paths, Request::Status)?.decode()?;
+    assert!(!status.jobs.iter().any(|job| job.id == a.id));
+    assert_eq!(status.held_count, 1);
+    let page: JobList = ipc::request(
+        &paths,
+        Request::Jobs {
+            filter: JobFilter::Held,
+            offset: 0,
+        },
+    )?
+    .decode()?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.jobs[0], held);
+    let report = held.review_preview(&paths, temp.path().join("preview"))?;
+    assert_eq!(report.pages[0].width_mm, settings.width_mm);
+    let approve = || {
+        ipc::request(
+            &paths,
+            Request::Decide {
+                id: a.id.clone(),
+                revision: held.lifecycle.revision,
+                decision: Decision::Approve,
+            },
+        )?
+        .decode::<JobRecord>()
+    };
+    assert_eq!(approve()?.state, JobState::Queued);
+    assert!(approve().is_err());
+    let delivered = finished(&paths, &a.id)?;
+    assert_eq!(delivered.state, JobState::Saved, "{delivered:?}");
+    assert_eq!(delivered.attempts, 2);
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 2);
+    let c = submit("Cancel.epl", b"N\nQbad,24\nLO4,4,4,4\nP1\n")?;
+    let pending = finished(&paths, &c.id)?;
+    let cancelled = store.decide(&c.id, pending.lifecycle.revision, Decision::Cancel)?;
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert!(store.retry(&c.id).is_err());
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> {
+    use interprocess::local_socket::{prelude::*, Stream};
+    use labelize_printer_core::{
+        document::DocumentKind, engine::protocol::PaperMode, AuthenticatedRequest, Decision,
+        DocumentSubmission, HoldReason,
+    };
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("profile"))?;
+    let mut settings = Settings {
+        output_dir: tmp.path().join("output"),
+        raw_port: port(),
+        ipp_port: port(),
+        autostart: false,
+        ..Default::default()
+    };
+    while settings.raw_port == settings.ipp_port {
+        settings.ipp_port = port();
+    }
+    let store = Store::open(paths.clone())?;
+    store.save_settings(&settings)?;
+    let _service = start_service(&paths)?;
+    let engine = Client::new(&paths)?.identity.clone();
+    settings.job_policy.paper = PaperMode::Fixed;
+    let mut submission = DocumentSubmission {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: "Lost reply".into(),
+        language: DocumentKind::Epl,
+        settings,
+        engine: engine.clone(),
+        input_sha256: String::new(),
+        approval: None,
+    };
+    submission.stage(&paths, |input| {
+        fs::write(input, b"N\nQbad,24\nLO4,4,4,4\nP1\n")?;
+        Ok(engine)
+    })?;
+    let mut stream = Stream::connect(ipc::endpoint(&paths)?)?;
+    ipc::write_json(
+        &mut stream,
+        &AuthenticatedRequest {
+            token: paths.token()?,
+            request: Request::SubmitDocumentV2 {
+                submission: Box::new(submission.clone()),
+            },
+        },
+    )?;
+    // The client disappears without reading a byte of the reply.
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while store.job(&submission.id).is_err() {
+        ensure!(Instant::now() < deadline, "Submission was not persisted");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let held = finished(&paths, &submission.id)?;
+    assert_eq!(held.lifecycle.hold, Some(HoldReason::Approval));
+    assert_eq!(submission.send(&paths)?, held);
+    assert_eq!(store.jobs(10)?.len(), 1);
+    assert!(!submission.input_path(&paths)?.exists());
+    let _: JobRecord = ipc::request(
+        &paths,
+        Request::Decide {
+            id: held.id.clone(),
+            revision: held.lifecycle.revision,
+            decision: Decision::Approve,
+        },
+    )?
+    .decode()?;
+    let saved = finished(&paths, &held.id)?;
+    assert_eq!(saved.state, JobState::Saved);
+    assert_eq!(saved.output_files.len(), 1);
+    assert_eq!(fs::read_dir(saved.settings.output_dir)?.count(), 1);
+    assert_eq!(store.jobs(10)?.len(), 1);
+    Ok(())
+}
