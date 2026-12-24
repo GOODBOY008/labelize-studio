@@ -192,8 +192,9 @@ impl JobReport {
                 );
                 let dots = size * settings.dpmm as f64;
                 let scale = f64::from(settings.output_scale());
-                // Both adjacent FP representations of an exact dot count are valid.
-                let expected = if (dots - dots.round()).abs() <= 1e-8 {
+                // Match Labelize's canvas_dots boundary. Only floating-point
+                // noise around an integral dot is allowed to round down.
+                let expected = if (dots - dots.round()).abs() <= dots.abs() * f64::EPSILON * 4. {
                     dots.round()
                 } else {
                     dots.ceil()

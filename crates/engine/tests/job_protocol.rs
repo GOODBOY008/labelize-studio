@@ -106,6 +106,26 @@ fn old_operations_and_explicit_job_policies_coexist() -> Result<()> {
 }
 
 #[test]
+fn fractional_media_uses_the_same_dot_boundary_on_both_sides() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (client, mut req) = job(temp.path())?;
+    req.policy.paper = PaperMode::Fixed;
+    req.output = JobOutput::Render;
+    req.settings.width_mm = 48.000000001;
+    let mut report = client.render_job(&req)?;
+    assert_eq!(report.pages[0].width, 385);
+    assert_eq!(
+        image::image_dimensions(req.directory.join("page-1.png"))?.0,
+        385
+    );
+    report.pages[0].width = 384;
+    assert!(report.validate(&req).is_err());
+    req.settings.width_mm = 48.;
+    assert_eq!(client.render_job(&req)?.pages[0].width, 384);
+    Ok(())
+}
+
+#[test]
 fn fixed_recovery_is_explicit_and_malformed_content_still_fails() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (client, mut req) = job(temp.path())?;
