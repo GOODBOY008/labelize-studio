@@ -24,9 +24,15 @@ drafts remain in place. New saves use `workspace-v2/` with the preceding
 manifest retained for recovery. Keep both generations until the new session,
 output files and job history have been checked.
 
-Older documents retain their paper settings. An interrupted delivery with
-inconclusive evidence requires manual verification before any reissue. A
-backup is a snapshot of the upgrade point. Once new work has been accepted,
+Older documents retain their paper settings. A v1 receipt has no file
+digests. Studio decodes the original grayscale PNG pages, or parses the PDF,
+checks its page count and verifies its page contents. An interrupted delivery
+with inconclusive evidence requires manual verification before any reissue.
+This includes a damaged or missing file, a legacy source export, a file over
+64 MiB or a migration performed without the rendering feature. Files that
+were already marked saved are unaffected.
+
+A backup is a snapshot of the upgrade point. Once new work has been accepted,
 use a compatible build to recover it. Never reset the schema version or
 replace the live profile with the old snapshot. Doing so may lose jobs or
 repeat an export that another system already consumed.
