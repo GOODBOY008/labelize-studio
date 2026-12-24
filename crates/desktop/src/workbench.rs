@@ -452,8 +452,8 @@ impl Workbench {
         let target = path.clone();
         let read = cx.background_executor().spawn(async move {
             let bytes = document::read_input(&target)?;
-            let mut draft = Draft::new(settings);
-            draft.kind = DocumentKind::detect(&target, &bytes)?;
+            let kind = DocumentKind::detect(&target, &bytes)?;
+            let mut draft = Draft::open_file(settings, kind);
             draft.design = if draft.kind == DocumentKind::Design {
                 let d: DesignDocument = serde_json::from_slice(&bytes)?;
                 d.validate(draft.options.dpmm)?;

@@ -45,7 +45,20 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn new(options: Settings) -> Self {
+    /// Only a newly opened file passes here. Existing tabs and stored drafts
+    /// retain their policy, including v1 documents without an explicit choice.
+    pub fn open_file(options: Settings, kind: DocumentKind) -> Self {
+        let mut draft = Self::new(options);
+        draft.kind = kind;
+        if kind == DocumentKind::Epl {
+            draft.options.job_policy.paper =
+                labelize_printer_core::engine::protocol::PaperMode::Follow;
+        }
+        draft
+    }
+
+    pub fn new(mut options: Settings) -> Self {
+        options.job_policy = Default::default();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             file: None,
@@ -562,6 +575,50 @@ mod tests {
         assert_eq!(recent.len(), 20);
         assert!(recent[0].ends_with("20.zpl"));
     }
+    #[test]
+    fn paper_mode_is_per_draft_and_recent_paths_do_not_restore_a_policy() {
+        use labelize_printer_core::engine::protocol::PaperMode;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("used-before.epl");
+        let options = Settings::default();
+        let store = SessionStore::new(temp.path().into());
+        let mut draft = Draft::open_file(options.clone(), DocumentKind::Epl);
+        assert_eq!(draft.options.job_policy.paper, PaperMode::Follow);
+        draft.design = None;
+        draft.file = Some(path.clone());
+        draft.source = b"N\nq384\nQ256,24\nLO4,4,4,4\nP1".to_vec();
+        draft.options.job_policy.paper = PaperMode::Fixed;
+        let old = draft.options.clone();
+        store
+            .save(
+                1,
+                Workspace {
+                    tabs: vec![draft],
+                    recent: vec![path.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.load().0.tabs[0].options, old);
+        store
+            .save(
+                2,
+                Workspace {
+                    recent: vec![path.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.load().0.recent, vec![path]);
+        assert_eq!(
+            Draft::open_file(options, DocumentKind::Epl)
+                .options
+                .job_policy
+                .paper,
+            PaperMode::Follow
+        );
+    }
+
     #[test]
     fn workspace_v1_is_read_only_and_cannot_replace_v2_after_cutover() {
         let temp = tempfile::tempdir().unwrap();

@@ -11,7 +11,9 @@ use std::{
 #[cfg(feature = "render")]
 mod renderer;
 #[cfg(feature = "render")]
-pub use renderer::{check_input_format, preview, render, vector_pdf, UnsupportedBarTender};
+pub use renderer::{
+    check_input_format, preview, preview_with_report, render, vector_pdf, UnsupportedBarTender,
+};
 #[cfg(feature = "render")]
 mod template;
 #[cfg(feature = "render")]

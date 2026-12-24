@@ -1,11 +1,11 @@
 //! File parsing and rendering shared by previews and export jobs.
 use super::{read_input, DocumentKind, PreviewPage, PreviewRequest};
 use crate::{
-    design::DesignDocument, output::RenderedPage, validate_media, validate_pixels, OutputFormat,
-    RenderMode, Settings, MAX_INPUT_BYTES, MAX_PAGES,
+    design::DesignDocument, output::RenderedPage, validate_pixels, OutputFormat, Settings,
+    MAX_INPUT_BYTES,
 };
 use anyhow::{ensure, Result};
-use labelize::{DrawerOptions, LabelInfo, OutputOptions, ZplParseOptions, ZplParser};
+use labelize::LabelInfo;
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
@@ -86,41 +86,18 @@ pub fn parse(bytes: &[u8], kind: DocumentKind, settings: &Settings) -> Result<Ve
         "Input must be 1 byte to 64 MiB"
     );
     check_input_format(bytes)?;
-    let mut labels = match kind {
-        DocumentKind::Design => {
-            vec![serde_json::from_slice::<DesignDocument>(bytes)?.to_label(settings.dpmm)?]
-        }
-        DocumentKind::Zpl => ZplParser::with_dpmm(settings.dpmm)
-            .parse_with_options(
-                bytes,
-                ZplParseOptions {
-                    use_declared_dimensions: true,
-                    max_labels: Some(MAX_PAGES),
-                    require_complete_formats: true,
-                },
-            )
-            .map_err(anyhow::Error::msg)?,
-        other => labelize::parse_labels(
-            labelize::Language::from_name(other.name()).unwrap(),
-            bytes,
-            settings.dpmm,
-        )?,
-    };
-    ensure!(
-        !labels.is_empty() && labels.len() <= MAX_PAGES,
-        "Document must contain 1 to 1000 printable labels"
-    );
-    // Labelize 1.13.1 fixed GW polarity. Keep the bundled 1.13.0 parser
-    // consistent with printers and newer engines without changing the job bytes.
-    if kind == DocumentKind::Epl && env!("LABELIZE_ENGINE_VERSION") == "1.13.0" {
-        use labelize::elements::label_element::LabelElement;
-        for element in labels.iter_mut().flat_map(|label| &mut label.elements) {
-            if let LabelElement::GraphicField(graphic) = element {
-                graphic.zero_bits_black = true;
-            }
-        }
+    if kind == DocumentKind::Design {
+        return Ok(vec![
+            serde_json::from_slice::<DesignDocument>(bytes)?.to_label(settings.dpmm)?
+        ]);
     }
-    Ok(labels)
+    Ok(
+        super::job::prepare(bytes, kind, settings, settings.job_policy, false)?
+            .into_pages()
+            .into_iter()
+            .map(|p| p.into_label())
+            .collect(),
+    )
 }
 
 pub fn render(
@@ -134,11 +111,7 @@ pub fn render(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_INPUT_BYTES,
         "Input must be 1 byte to 64 MiB"
     );
-    if kind == DocumentKind::Design
-        && (settings.format == OutputFormat::Zpl
-            || settings.antialias
-            || settings.render_mode == RenderMode::Vector)
-    {
+    if kind == DocumentKind::Design {
         let design: DesignDocument = serde_json::from_slice(bytes)?;
         design.validate(settings.dpmm)?;
         let scale = settings.output_scale();
@@ -164,54 +137,20 @@ pub fn render(
             dpi_y: settings.dpmm as f64 * 25.4 * scale as f64,
         });
     }
-    for label in parse(bytes, kind, settings)? {
-        let drawer = drawing_options(&label, settings)?;
-        let (width_mm, height_mm) = (drawer.label_width_mm, drawer.label_height_mm);
-        let scale = settings.output_scale();
-        validate_pixels(
-            (width_mm * settings.dpmm as f64).ceil() as u32 * scale,
-            (height_mm * settings.dpmm as f64).ceil() as u32 * scale,
-        )?;
-        let png = labelize::render_label_with_output(
-            &label,
-            drawer,
-            OutputOptions {
-                mode: match settings.render_mode {
-                    RenderMode::Raster => labelize::OutputMode::Raster,
-                    RenderMode::Vector => labelize::OutputMode::Vector,
-                },
-                scale: scale as f64,
-                ..Default::default()
-            },
-            false,
-        )?;
+    let prepared = super::job::prepare(bytes, kind, settings, settings.job_policy, false)?;
+    let dpi = f64::from(settings.dpmm) * 25.4 * f64::from(settings.output_scale());
+    for page in prepared.pages() {
+        let png = super::job::png(page, settings)?;
         consume(RenderedPage {
             pixels: image::load_from_memory_with_format(&png, image::ImageFormat::Png)?
                 .into_luma8(),
-            width_mm,
-            height_mm,
-            dpi_x: settings.dpmm as f64 * 25.4 * scale as f64,
-            dpi_y: settings.dpmm as f64 * 25.4 * scale as f64,
+            width_mm: page.geometry().width_mm,
+            height_mm: page.geometry().height_mm,
+            dpi_x: dpi,
+            dpi_y: dpi,
         })?;
     }
     Ok(())
-}
-
-fn drawing_options(label: &LabelInfo, settings: &Settings) -> Result<DrawerOptions> {
-    let width_mm = label.label_width_mm.unwrap_or(settings.width_mm);
-    let height_mm = label.label_height_mm.unwrap_or(settings.height_mm);
-    validate_media(width_mm, height_mm)?;
-    validate_pixels(
-        (width_mm * settings.dpmm as f64).ceil() as u32,
-        (height_mm * settings.dpmm as f64).ceil() as u32,
-    )?;
-    Ok(DrawerOptions {
-        label_width_mm: width_mm,
-        label_height_mm: height_mm,
-        dpmm: settings.dpmm,
-        antialias: settings.antialias,
-        ..Default::default()
-    })
 }
 
 /// Keep semantic drawing operations until the final PDF encoding step.
@@ -229,17 +168,8 @@ pub fn vector_pdf(
         let design: DesignDocument = serde_json::from_slice(bytes)?;
         return Ok((design.vector_pdf(settings.dpmm)?, 1));
     }
-    let labels = parse(bytes, kind, settings)?;
-    let scenes = labels
-        .iter()
-        .map(|label| {
-            Ok(labelize::LabelScene::new(
-                label,
-                drawing_options(label, settings)?,
-            )?)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((labelize::encode_scenes_pdf(&scenes)?, scenes.len()))
+    let job = super::job::prepare(bytes, kind, settings, settings.job_policy, false)?;
+    Ok((super::job::pdf(&job, settings)?, job.pages().len()))
 }
 
 /// Invoked only in the standalone renderer process; the GUI never parses input.

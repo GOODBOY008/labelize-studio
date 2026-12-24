@@ -49,76 +49,18 @@ pub fn preview(
         .tempdir_in(cache)?;
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
-    let mut settings = settings;
-    if template.is_none() && approval::use_job_api(&engine.identity, kind, &settings)? {
-        settings.job_policy.clock_unix_ms = Some(chrono::Utc::now().timestamp_millis());
-        let report = engine.render_job_cancel(
-            &JobRequest {
-                input,
-                kind,
-                directory: directory.path().into(),
-                policy: settings.job_policy,
-                settings,
-                output: JobOutput::Preview,
-            },
-            Some(&cancelled),
-        )?;
-        let pages: Vec<PreviewPage> = report
-            .pages
-            .iter()
-            .map(|p| PreviewPage {
-                file: p.file.clone().expect("validated preview file"),
-                width_mm: p.width_mm,
-                height_mm: p.height_mm,
-                width: p.width,
-                height: p.height,
-            })
-            .collect();
-        atomic_write(
-            &directory.path().join("pages.json"),
-            &serde_json::to_vec(&pages)?,
-        )?;
-        return Ok(Preview {
-            directory: Arc::new(directory),
-            pages,
-            template: None,
-            engine: engine.identity.clone(),
-            report: Some(report),
-        });
-    }
-    let request_path = directory.path().join("request.json");
     let has_template = template.is_some();
-    atomic_write(
-        &request_path,
-        &serde_json::to_vec(&PreviewRequest {
+    let (pages, report) = labelize_printer_core::document::preview_with_report(
+        &engine,
+        &PreviewRequest {
             input,
             kind,
             settings,
             template,
-        })?,
-    )?;
-    let value = engine.call(
-        labelize_printer_core::engine::protocol::Operation::Preview {
-            request: request_path,
-            directory: directory.path().into(),
         },
+        directory.path(),
         Some(&cancelled),
     )?;
-    let pages: Vec<PreviewPage> = serde_json::from_value(value)?;
-    anyhow::ensure!(
-        pages.len() <= labelize_printer_core::MAX_PAGES,
-        "Invalid engine page count"
-    );
-    for page in &pages {
-        labelize_printer_core::validate_pixels(page.width, page.height)?;
-        labelize_printer_core::validate_media(page.width_mm, page.height_mm)?;
-        anyhow::ensure!(
-            page.file.components().count() == 1
-                && page.file.file_name().is_some()
-                && !page.file.is_absolute(),
-            "Invalid engine preview path"
-        );
-    }
     let template = if has_template {
         Some(serde_json::from_slice(&fs::read(
             directory.path().join(TEMPLATE_REPORT),
@@ -131,7 +73,7 @@ pub fn preview(
         pages,
         template,
         engine: engine.identity.clone(),
-        report: None,
+        report,
     })
 }
 
