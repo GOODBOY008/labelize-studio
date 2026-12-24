@@ -110,6 +110,16 @@ enum Action {
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
+    /// Resolve one held revision. Reissuing can duplicate a delivery.
+    Resolve {
+        id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long,value_parser=["delivered","reissue","resume-original","retry-current"])]
+        decision: String,
+        #[arg(long)]
+        allow_duplicate: bool,
+    },
     /// Accept the warnings in one specific revision of a held job.
     Approve {
         id: String,
@@ -271,6 +281,34 @@ fn run() -> Result<()> {
             wait,
         ),
         Action::AbortRaster { id, error } => (Request::AbortRaster { id, error }, false),
+        Action::Resolve {
+            id,
+            revision,
+            decision,
+            allow_duplicate,
+        } => {
+            let decision = match decision.as_str() {
+                "delivered" => Decision::ConfirmDelivered,
+                "reissue" => {
+                    anyhow::ensure!(
+                        allow_duplicate,
+                        "Reissuing can duplicate a delivery. Confirm with --allow-duplicate"
+                    );
+                    Decision::Reissue
+                }
+                "resume-original" => Decision::ResumeOriginal,
+                "retry-current" => Decision::RetryCurrent,
+                _ => unreachable!(),
+            };
+            (
+                Request::Decide {
+                    id,
+                    revision,
+                    decision,
+                },
+                false,
+            )
+        }
         Action::Held { offset } => (
             Request::Jobs {
                 filter: JobFilter::Held,
@@ -532,6 +570,7 @@ fn snapshot(service: &Service) -> Result<Snapshot> {
         .is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()));
     let page = store.list_jobs(JobFilter::All, 0)?;
     Ok(Snapshot {
+        notices: store.notices()?,
         version: env!("CARGO_PKG_VERSION").into(),
         engine: service.engine_status.lock().unwrap().clone(),
         settings: store.settings()?,
@@ -623,8 +662,19 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
     ) {
         admission.require_accepting()?;
     }
-    let store = Store::open(service.paths.clone())?;
+    let store = Store::open(service.paths.clone())?.with_engine(
+        service
+            .engine_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.identity.clone()),
+    );
     Ok(match request {
+        Request::AcknowledgeNotices { through } => {
+            store.acknowledge_notices(through)?;
+            serde_json::Value::Null
+        }
         Request::EngineStatus
         | Request::ActivateEngine { .. }
         | Request::RollbackEngine
@@ -752,7 +802,13 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
                     admission.raw_connections += 1;
                     let service = service.clone();
                     thread::spawn(move || {
-                        if let Err(error) = spool_raw(stream, service.paths.clone()) {
+                        let engine = service
+                            .engine_status
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| s.identity.clone());
+                        if let Err(error) = spool_raw(stream, service.paths.clone(), engine) {
                             eprintln!("RAW reception: {error:#}");
                         }
                         service.admission.lock().unwrap().raw_connections -= 1;
@@ -857,7 +913,13 @@ fn receive_raw(service: Arc<Service>) {
                     admission.raw_connections += 1;
                     let service = service.clone();
                     thread::spawn(move || {
-                        if let Err(error) = spool_raw(stream, service.paths.clone()) {
+                        let engine = service
+                            .engine_status
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| s.identity.clone());
+                        if let Err(error) = spool_raw(stream, service.paths.clone(), engine) {
                             eprintln!("RAW job: {error:#}");
                         }
                         service.admission.lock().unwrap().raw_connections -= 1;
@@ -876,11 +938,15 @@ fn uuid_token() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn spool_raw(mut stream: TcpStream, paths: AppPaths) -> Result<()> {
+fn spool_raw(
+    mut stream: TcpStream,
+    paths: AppPaths,
+    engine: Option<engine::protocol::Identity>,
+) -> Result<()> {
     // macOS inherits O_NONBLOCK from the listener on accepted sockets.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(RAW_IDLE_TIMEOUT_SECONDS)))?;
-    let store = Store::open(paths.clone())?;
+    let store = Store::open(paths.clone())?.with_engine(engine);
     let mut job = store.create(
         "Windows / RAW print",
         "raw-tcp",
@@ -966,6 +1032,11 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
+                if status.code() != Some(1) {
+                    // A signal, panic or OS termination has the same recovery
+                    // boundary as an interrupted parent. Normal render errors fail.
+                    return store.recover_workers();
+                }
                 let mut log = String::new();
                 fs::File::open(dir.join("worker-error.log"))?
                     .take(65536)
@@ -984,7 +1055,7 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Rendering exceeded 300 seconds; original input is retained");
+            return store.recover_workers();
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -996,7 +1067,7 @@ fn worker(paths: &AppPaths, id: &str, attempt: &str) -> Result<()> {
     let mut job = store.job(id)?;
     anyhow::ensure!(job.attempt()? == attempt, "Stale print attempt");
     match output::prepare(&store, &lock, &mut job) {
-        Err(e) if e.is::<approval::Review>() => Ok(()),
+        Err(_) if job.state == JobState::Held => Ok(()),
         result => result,
     }
 }

@@ -13,12 +13,83 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
 pub const RECEIPT: &str = ".labelize-job.json";
 const MAX_RECEIPT: u64 = 8 * 1024 * 1024;
+
+/// A missing previously available output directory can mean that a removable
+/// volume was detached. Never recreate it on the volume underneath.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Target {
+    existing: bool,
+    device: Option<u64>,
+}
+impl Target {
+    pub fn capture(dir: &Path) -> Self {
+        let existing = dir.is_dir();
+        #[cfg(unix)]
+        let device = {
+            use std::os::unix::fs::MetadataExt;
+            dir.ancestors()
+                .find_map(|p| std::fs::metadata(p).ok().map(|m| m.dev()))
+        };
+        #[cfg(windows)]
+        let device = dir
+            .ancestors()
+            .find(|p| p.exists())
+            .and_then(windows_volume);
+        #[cfg(not(any(windows, unix)))]
+        let device = None;
+        Self { existing, device }
+    }
+    pub fn check(&self, dir: &Path) -> Result<()> {
+        let now = Self::capture(dir);
+        ensure!(
+            !self.existing || now.existing,
+            "The saved output folder is unavailable"
+        );
+        ensure!(
+            self.device.is_none() || self.device == now.device,
+            "The output volume changed"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume(path: &Path) -> Option<u64> {
+    use std::{
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeInformationByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    let handle = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut serial = 0;
+    // SAFETY: The directory handle remains open, the serial output is writable
+    // and all other, optional volume information is omitted.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw_handle(),
+            null_mut(),
+            0,
+            &mut serial,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            0,
+        )
+    };
+    (ok != 0).then_some(u64::from(serial))
+}
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -34,6 +105,30 @@ fn regular(path: &Path) -> Result<u64> {
 }
 
 impl JobRecord {
+    pub fn check_target(&self) -> Result<()> {
+        if let Some(target) = &self.lifecycle.target {
+            target.check(&self.settings.output_dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn discard_staged(&self) -> Result<()> {
+        // Only a matched receipt proves that all files are ours. An
+        // incomplete folder without proof is left for manual inspection.
+        let dir = self.staging()?;
+        if dir.try_exists()? {
+            let (receipt, _) = read_receipt(&dir.join(RECEIPT))?;
+            receipt.validate_identity(self)?;
+            receipt.verify_contents(&dir)?;
+            for item in receipt.manifest {
+                fs::remove_file(dir.join(item.name))?;
+            }
+            fs::remove_file(dir.join(RECEIPT))?;
+            fs::remove_dir(dir)?;
+        }
+        Ok(())
+    }
+
     pub fn input_digest(&self, paths: &AppPaths) -> Result<String> {
         self.input.validate_paths()?;
         let dir = paths.job_dir(&self.id)?;
@@ -94,7 +189,12 @@ impl JobRecord {
         let stamp = chrono::DateTime::parse_from_rfc3339(&self.created_at)?
             .format("%Y%m%d-%H%M%S")
             .to_string();
-        Ok(format!("{stamp}_{}", self.id))
+        let generation = self.lifecycle.delivery_generation;
+        if generation == 0 {
+            Ok(format!("{stamp}_{}", self.id))
+        } else {
+            Ok(format!("{stamp}_{}_reissue-{generation}", self.id))
+        }
     }
 
     pub fn destination(&self) -> Result<PathBuf> {
@@ -127,7 +227,7 @@ impl JobRecord {
         ))?))
     }
 
-    fn file_name(&self, index: usize) -> Result<String> {
+    pub fn file_name(&self, index: usize) -> Result<String> {
         let base = self.output_base()?;
         Ok(match self.settings.format {
             OutputFormat::Png => format!("{base}-{:04}.png", index + 1),
@@ -277,6 +377,60 @@ impl OutputReceipt {
         Ok(())
     }
 
+    /// V1 has no digests or attempt identifier. Credit a positive match only.
+    /// Absence alone can never prove non-delivery.
+    pub(crate) fn legacy(paths: &AppPaths, job: &JobRecord) -> Result<Self> {
+        let dir = job.destination()?;
+        ensure!(
+            fs::symlink_metadata(&dir)?.is_dir(),
+            "Missing original output directory"
+        );
+        let (receipt, _) = read_receipt(&dir.join(RECEIPT))?;
+        ensure!(
+            receipt.version == 0
+                && job
+                    .engine
+                    .as_ref()
+                    .is_none_or(|id| receipt.engine.as_ref() == Some(id)),
+            "Unrecognized legacy receipt"
+        );
+        receipt.validate_paths(job)?;
+        let spool = paths.job_dir(&job.id)?.join("receipt.json");
+        if spool.try_exists()? {
+            ensure!(
+                read_receipt(&spool)?.0 == receipt,
+                "Legacy receipts disagree"
+            );
+        }
+        for path in &receipt.files {
+            // Legacy receipts cannot authenticate the file contents. Require
+            // complete container boundaries, even when a truncated file
+            // still has the right signature, name and owner.
+            let len = regular(path)?;
+            let mut file = fs::File::open(path)?;
+            let mut header = [0; 8];
+            file.read_exact(&mut header)?;
+            let mut end = [0; 64];
+            let n = len.min(end.len() as u64) as usize;
+            file.seek(SeekFrom::End(-(n as i64)))?;
+            file.read_exact(&mut end[..n])?;
+            let trailer = &end[..n];
+            ensure!(
+                match job.settings.format {
+                    OutputFormat::Png =>
+                        header == *b"\x89PNG\r\n\x1a\n"
+                            && trailer.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82"),
+                    OutputFormat::Pdf =>
+                        header.starts_with(b"%PDF-") && trailer.trim_ascii_end().ends_with(b"%%EOF"),
+                    OutputFormat::Zpl =>
+                        header.starts_with(b"^XA") && trailer.trim_ascii_end().ends_with(b"^XZ"),
+                },
+                "Invalid legacy output"
+            );
+        }
+        Ok(receipt)
+    }
+
     pub fn committed(job: &JobRecord) -> Result<Self> {
         let intent = job
             .lifecycle
@@ -362,6 +516,7 @@ impl JobLock {
             fs::read_dir(&dir)?.count() == receipt.files.len() + 1,
             "Unexpected files in the staging directory"
         );
+        job.check_target()?;
         let destination = job.destination()?;
         ensure!(!destination.try_exists()?, "The destination already exists");
         job.lifecycle.intent = Some(CommitIntent {
@@ -399,6 +554,7 @@ impl JobLock {
             fs::read_dir(&directory)?.count() == receipt.files.len() + 1,
             "Unexpected files in the staging directory"
         );
+        job.check_target()?;
         publish::exclusive(&directory, &intent.directory)
             .context("Cannot publish output exclusively")?;
         sync_parent(&intent.directory)?;
@@ -409,7 +565,7 @@ impl JobLock {
         self.record_intent(store, job)?;
         self.publish(store, job)?;
         let receipt = OutputReceipt::committed(job)?;
-        store.mark_verified(job, &receipt)?;
+        store.mark_verified(job, &receipt, false)?;
         Ok(receipt)
     }
 }
@@ -450,6 +606,16 @@ impl Store {
                 return Err(error);
             }
         };
+        #[cfg(feature = "render")]
+        if job.engine.is_none() && !matches!(job.input, PrintJobInput::RasterPages { .. }) {
+            match engine::Client::new(&self.paths) {
+                Ok(client) => job.engine = Some(client.identity),
+                Err(error) => {
+                    self.pause_dependency(job, &error)?;
+                    return Err(error);
+                }
+            }
+        }
         job.state = JobState::Processing;
         job.attempts = attempts;
         job.lifecycle.attempt = Some(uuid::Uuid::new_v4().to_string());
@@ -465,17 +631,22 @@ impl Store {
             "Receipt is not from the current committed attempt"
         );
         if job.state != JobState::Saved {
-            self.mark_verified(&mut job, receipt)?;
+            self.mark_verified(&mut job, receipt, false)?;
         }
         Ok(job)
     }
-    fn mark_verified(&self, job: &mut JobRecord, receipt: &OutputReceipt) -> Result<()> {
+    fn mark_verified(
+        &self,
+        job: &mut JobRecord,
+        receipt: &OutputReceipt,
+        recovered: bool,
+    ) -> Result<()> {
         job.state = JobState::Saved;
         job.page_count = receipt.page_count;
         job.output_files = receipt.files.clone();
         job.updated_at = Utc::now().to_rfc3339();
         job.error = None;
-        self.put(job)
+        self.put_notice(job, recovered.then_some("reconciled"))
     }
 
     pub fn attempt_failed(&self, attempt: &JobRecord, error: String) -> Result<()> {
@@ -500,7 +671,7 @@ impl Store {
         ensure!(job.state == JobState::Committing, "No commit to reconcile");
         match OutputReceipt::committed(job) {
             Ok(receipt) => {
-                self.mark_verified(job, &receipt)?;
+                self.mark_verified(job, &receipt, true)?;
             }
             Err(error) => {
                 job.state = JobState::Held;

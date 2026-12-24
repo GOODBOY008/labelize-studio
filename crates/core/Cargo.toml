@@ -40,3 +40,4 @@ rxing = { version = "0.9", default-features = false, features = ["decoders", "on
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

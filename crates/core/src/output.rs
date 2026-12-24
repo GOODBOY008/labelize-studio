@@ -49,11 +49,29 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
         job.state == JobState::Processing && job.lifecycle.intent.is_none(),
         "Stale worker"
     );
-    job.verify_input(&store.paths)?;
+    if let Err(e) = job
+        .verify_input(&store.paths)
+        .and_then(|_| job.check_target())
+    {
+        store.pause_dependency(job, &e)?;
+        return Err(e);
+    }
     if matches!(job.input, PrintJobInput::RasterPages { .. }) {
         return render_job_inner(&store.paths, job);
     }
-    let client = engine::Client::pinned(&store.paths, job.engine.as_ref())?;
+    let client = match engine::Client::pinned(&store.paths, job.engine.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            store.pause_dependency(job, &e)?;
+            return Err(e);
+        }
+    };
+    if let Some((_, kind)) = job.label_input(&store.paths)? {
+        if let Err(e) = approval::use_job_api(&client.identity, kind, &job.settings) {
+            store.pause_dependency(job, &e)?;
+            return Err(e);
+        }
+    }
     job.engine = Some(client.identity.clone());
     if !matches!(
         job.input,

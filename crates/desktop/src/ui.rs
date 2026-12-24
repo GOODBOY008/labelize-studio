@@ -1121,11 +1121,17 @@ impl PrinterApp {
         let (heading, accept) = match decision {
             Decision::Approve => (Text::ReviewPrint, Text::AcceptWarning),
             Decision::Cancel => (Text::CancelJob, Text::CancelJob),
+            Decision::Reissue => (Text::ReissueWarning, Text::ReissueJob),
+            Decision::ConfirmDelivered => (Text::MarkDeliveredQuestion, Text::MarkDelivered),
+            Decision::RetryCurrent => (Text::RetryEngineQuestion, Text::UseCurrentEngine),
+            Decision::ResumeOriginal => (Text::ResumeOriginal, Text::ResumeOriginal),
         };
         let detail = format!(
             "{}\n{}\n{}",
             job.title,
-            job.settings.output_dir.display(),
+            job.destination()
+                .unwrap_or_else(|_| job.settings.output_dir.clone())
+                .display(),
             self.preferences
                 .language
                 .print_warnings(&job.lifecycle.warnings)
@@ -1375,6 +1381,56 @@ impl PrinterApp {
                             .format(Text::JobId, &[("id", &job.id)]),
                     ),
                 );
+                if let Some(intent) = &job.lifecycle.intent {
+                    row = row.child(div().text_xs().child(format!(
+                        "{} · {}",
+                        job.updated_at,
+                        self.preferences.language.format(
+                            Text::JobAttemptEvidence,
+                            &[
+                                ("attempt", &job.attempts.to_string()),
+                                ("pages", &intent.page_count.to_string()),
+                                ("count", &intent.file_count.to_string())
+                            ]
+                        )
+                    )));
+                    if job.state == JobState::Held {
+                        let files = (0..intent.file_count.min(labelize_printer_core::MAX_PAGES))
+                            .filter_map(|i| job.file_name(i).ok())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        row = row
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .id("expected-files")
+                                    .max_h(px(160.))
+                                    .overflow_y_scroll()
+                                    .child(files),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(intent.receipt_sha256.clone()),
+                            );
+                    }
+                }
+                for record in &job.lifecycle.decisions {
+                    let action = match record.decision {
+                        Decision::Approve => Text::AcceptWarning,
+                        Decision::Cancel => Text::CancelJob,
+                        Decision::RetryCurrent => Text::UseCurrentEngine,
+                        Decision::ResumeOriginal => Text::ResumeOriginal,
+                        Decision::ConfirmDelivered => Text::MarkDelivered,
+                        Decision::Reissue => Text::ReissueJob,
+                    };
+                    row = row.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} · {}",
+                        record.at,
+                        self.text(action)
+                    )));
+                }
                 for file in &job.output_files {
                     row = row.child(
                         div()
@@ -1428,6 +1484,55 @@ impl PrinterApp {
             }
             if job.state == JobState::Held {
                 let key = job.lifecycle.hold;
+                let actions = match key {
+                    Some(HoldReason::Dependency) => Some([
+                        (Decision::ResumeOriginal, Text::ResumeOriginal),
+                        (Decision::RetryCurrent, Text::UseCurrentEngine),
+                    ]),
+                    Some(HoldReason::VerifyDelivery) => Some([
+                        (Decision::ConfirmDelivered, Text::MarkDelivered),
+                        (Decision::Reissue, Text::ReissueJob),
+                    ]),
+                    _ => None,
+                };
+                if let Some(actions) = actions {
+                    if key == Some(HoldReason::VerifyDelivery) {
+                        row = row.child(
+                            div()
+                                .text_sm()
+                                .child(self.text(Text::MissingDeliveryEvidence)),
+                        );
+                    }
+                    if let Some(engine) = &job.engine {
+                        row = row.child(div().text_xs().child(engine.package_id()));
+                    }
+                    if let Ok(path) = job.destination() {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                    let parent = job.settings.output_dir.clone();
+                    controls = controls.child(
+                        Button::new("inspect-destination")
+                            .small()
+                            .label(self.text(Text::OpenFolder))
+                            .on_click(cx.listener(move |s, _, _, cx| s.open_path(&parent, cx))),
+                    );
+                    for (index, (decision, label)) in actions.into_iter().enumerate() {
+                        let held = job.clone();
+                        controls = controls.child(
+                            Button::new(("resolve", index))
+                                .label(self.text(label))
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.confirm_job(&held, decision, window, cx)
+                                })),
+                        );
+                    }
+                }
                 if key == Some(HoldReason::Approval) {
                     row = row.child(
                         div().text_xs().text_color(rgb(0x734103)).child(
@@ -1810,6 +1915,68 @@ impl Render for PrinterApp {
                             .on_click(
                                 cx.listener(|s, _, w, cx| s.change_page(Page::Updates, w, cx)),
                             ),
+                    ),
+            );
+        }
+        if let Some(n) = self
+            .snapshot
+            .as_ref()
+            .map(|s| &s.notices)
+            .filter(|n| n.through > 0)
+        {
+            let through = n.through;
+            let filter = if n.verify + n.approval + n.dependency > 0 {
+                JobFilter::Held
+            } else {
+                JobFilter::All
+            };
+            let summary = [
+                (n.resumed, Text::ResumedCount),
+                (n.reconciled, Text::ReconciledCount),
+                (n.interrupted, Text::InterruptedCount),
+                (n.approval, Text::ApprovalCount),
+                (n.verify, Text::DeliveryCheckCount),
+                (n.dependency, Text::DependencyCount),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, key)| {
+                self.preferences
+                    .language
+                    .format(key, &[("count", &n.to_string())])
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+            content = content.child(
+                button_row()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0xfff3d6))
+                    .text_xs()
+                    .text_color(rgb(0x734103))
+                    .child(div().flex_1().min_w(px(140.)).child(summary))
+                    .child(
+                        Button::new("review-recovery")
+                            .small()
+                            .ghost()
+                            .label(self.text(Text::RecoveryDetails))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.change_page(Page::Jobs, w, cx);
+                                s.send(Work::Browse(filter, 0), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ack-recovery")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(self.text(Text::DismissNotice))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.send(Work::Acknowledge(through), cx)
+                            })),
                     ),
             );
         }

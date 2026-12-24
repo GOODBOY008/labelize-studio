@@ -177,12 +177,12 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
                 return None
             pid = eventually(worker_pid)
             os.kill(pid, signal.SIGKILL)
-            failed = eventually(lambda: finished('worker-crash'))
-            assert failed['state'] == 'failed' and failed['transport_complete']
-            retried = cli('retry', crash_job['id'], '--wait')
+            retried = eventually(lambda: finished('worker-crash'), timeout=180)
+            assert retried['transport_complete'] and retried['lifecycle']['automatic_retries'] == 1
+            assert cli('status')['notices']['resumed'] >= 1
             assert retried['id'] == crash_job['id'] and retried['state'] == 'saved' and retried['page_count'] == 100
             assert retried['attempts'] == 2
-            print('PASS worker crash is isolated; retry keeps the job ID and saves all 100 pages')
+            print('PASS worker crash recovery keeps the job ID and saves all 100 pages')
 
         # Restart the real service and verify committed output/history survives.
         daemon.terminate(); daemon.wait(timeout=10); time.sleep(2.2)
