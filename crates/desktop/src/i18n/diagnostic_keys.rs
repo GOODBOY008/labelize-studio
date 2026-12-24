@@ -71,6 +71,8 @@ pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
         "Renderer timed out" => Text::DiagnosticRendererTimeout,
         "Preview cancelled" => Text::DiagnosticPreviewCancelled,
         "Output failed" => Text::DiagnosticOutputFailed,
+        "Waiting for confirmation" => Text::AwaitingApproval,
+        "Cancelled" => Text::JobCancelled,
         "The job is still in the background queue. Check Recent jobs before submitting again." => Text::DiagnosticWaitBackground,
         "Cannot open label file" => Text::DiagnosticOpenLabel,
         "Choose a regular file" => Text::DiagnosticRegularFile,

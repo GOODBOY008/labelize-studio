@@ -24,6 +24,7 @@ assert s['version'] == sys.argv[1], s['version']
 settings=s['settings'];settings.update(autostart=False,output_dir='/tmp/labelize-system-output',format='pdf')
 p=pathlib.Path('/tmp/labelize-settings.json');p.write_text(json.dumps(settings))
 call('settings','--file',str(p));call('install')
+subprocess.run(['dbus-run-session','--','python3','scripts/test/linux-update-printer.py',sys.argv[1]],check=True,timeout=100)
 source=call('test-print','--wait')
 subprocess.run(['lp','-d','LabelizePrinter','-n','2','-o','media=na_index-4x6_4x6in',source['output_files'][0]],check=True)
 for _ in range(300):

@@ -1,11 +1,46 @@
 //! A local Studio session can inspect data and change preferences without
 //! starting the scheduler or creating a printer listener.
 use crate::{
-    engine, ipc, maintenance, platform, AppPaths, DataOwner, JobFilter, PlatformStatus, Request,
-    Settings, Snapshot, Store,
+    engine, ipc, maintenance, platform, AppPaths, DataOwner, JobFilter, JobRecord, JobState,
+    PlatformStatus, Request, Settings, Snapshot, Store, WORKER_TIMEOUT_SECONDS,
 };
 use anyhow::{bail, ensure, Context, Result};
-use std::fs;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+/// Desktop and CLI users wait for the same persisted result. A waiting
+/// client owns neither the queue nor the deadline of a render attempt.
+pub fn wait_for_job(paths: &AppPaths, id: &str) -> Result<JobRecord> {
+    wait_until(
+        paths,
+        id,
+        Instant::now() + Duration::from_secs(WORKER_TIMEOUT_SECONDS + 30),
+    )
+}
+
+fn wait_until(paths: &AppPaths, id: &str, deadline: Instant) -> Result<JobRecord> {
+    loop {
+        let job = Store::open(paths.clone())?.job(id)?;
+        match job.state {
+            JobState::Saved => return Ok(job),
+            JobState::Held if job.lifecycle.hold == Some(crate::HoldReason::Approval) => {
+                bail!("Waiting for confirmation")
+            }
+            JobState::Cancelled => bail!("Cancelled"),
+            JobState::Failed | JobState::Held => {
+                bail!("{}", job.error.unwrap_or_else(|| "Output failed".into()))
+            }
+            _ => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("The job is still in the background queue. Check Recent jobs before submitting again.");
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+}
 
 pub fn snapshot(
     store: &Store,
@@ -167,6 +202,46 @@ pub fn dismiss(paths: &AppPaths, through: u64) -> Result<()> {
     } else {
         ipc::request(paths, Request::AcknowledgeNotices { through })?
             .decode::<serde_json::Value>()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_after_scheduler_loss_is_bounded_and_never_requeues() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let paths = AppPaths::new(home.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        let file = home.path().join("test.zpl");
+        fs::write(&file, b"^XA^FO4,4^GB8,8,2^FS^XZ")?;
+        let job = store.import_zpl(&file, "pending", "local-zpl")?;
+        assert_eq!(job.state, JobState::Queued);
+        let error = wait_until(&paths, &job.id, Instant::now()).unwrap_err();
+        assert!(error.to_string().contains("background queue"));
+        let pending = store.job(&job.id)?;
+        assert_eq!(pending.state, JobState::Queued);
+        assert_eq!(pending.lifecycle.revision, job.lifecycle.revision);
+        assert_eq!(store.jobs(2)?.len(), 1);
+        store.transition(&job.id, JobState::Failed, Some("render failed".into()))?;
+        let error = wait_until(&paths, &job.id, Instant::now()).unwrap_err();
+        assert_eq!(error.to_string(), "render failed");
+        let mut held = store.job(&job.id)?;
+        held.error = None;
+        held.state = JobState::Held;
+        held.lifecycle.hold = Some(crate::HoldReason::Approval);
+        store.put(&mut held)?;
+        assert_eq!(
+            wait_for_job(&paths, &job.id).unwrap_err().to_string(),
+            "Waiting for confirmation"
+        );
+        store.decide(&job.id, held.lifecycle.revision, crate::Decision::Cancel)?;
+        assert_eq!(
+            wait_for_job(&paths, &job.id).unwrap_err().to_string(),
+            "Cancelled"
+        );
         Ok(())
     }
 }

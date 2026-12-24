@@ -18,6 +18,7 @@ pub enum Activity {
 
 pub enum Work {
     Refresh,
+    Resume,
     Save(Settings),
     Install(Settings),
     Test(Option<Settings>),
@@ -31,7 +32,7 @@ pub enum Work {
 impl Work {
     pub fn activity(&self) -> Activity {
         match self {
-            Self::Refresh => Activity::Refresh,
+            Self::Refresh | Self::Resume => Activity::Refresh,
             Self::Save(_) => Activity::Save,
             Self::Install(_) => Activity::Install,
             Self::Test(_) => Activity::Test,
@@ -76,21 +77,30 @@ pub fn spawn(paths: AppPaths) -> (mpsc::Sender<Work>, async_channel::Receiver<Ev
         // cannot arrive after a completed save or release its busy state.
         let mut page = (JobFilter::All, 0);
         while let Some(event) = match commands.recv_timeout(Duration::from_secs(1)) {
-            Ok(work) => Some(Event::Completed {
-                activity: work.activity(),
-                updates_settings: work.updates_settings(),
-                result: {
-                    if let Work::Browse(filter, offset) = &work {
-                        page = (*filter, *offset);
+            Ok(work) => {
+                let activity = work.activity();
+                let updates_settings = work.updates_settings();
+                let resume = matches!(work, Work::Resume);
+                if let Work::Browse(filter, offset) = &work {
+                    page = (*filter, *offset);
+                }
+                if matches!(work, Work::Test(_)) {
+                    page = (JobFilter::All, 0);
+                }
+                let result = execute(&paths, work, &mut session)
+                    .and_then(|s| browse(&paths, s, &mut page))
+                    .map_err(|error| format!("{error:#}"));
+                Some(if resume {
+                    // Recovery is independent of any user action already in flight.
+                    Event::Status(result)
+                } else {
+                    Event::Completed {
+                        activity,
+                        updates_settings,
+                        result,
                     }
-                    if matches!(work, Work::Test(_)) {
-                        page = (JobFilter::All, 0);
-                    }
-                    execute(&paths, work, &mut session)
-                        .and_then(|s| browse(&paths, s, &mut page))
-                        .map_err(|error| format!("{error:#}"))
-                },
-            }),
+                })
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => Some(Event::Status(
                 session
                     .read(&paths, false)
@@ -130,7 +140,10 @@ fn execute(
     session: &mut control::LocalSession,
 ) -> anyhow::Result<Snapshot> {
     match work {
-        Work::Refresh => return session.read(paths, true),
+        Work::Refresh | Work::Resume => {
+            control::start_if_needed(paths)?;
+            return session.read(paths, matches!(work, Work::Refresh));
+        }
         Work::Save(settings) => control::save(paths, settings)?,
         Work::Install(settings) => {
             control::save(paths, settings)?;

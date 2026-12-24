@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::Result;
 use labelize_printer_core::{
     approval::{self, Review},
     document::{
@@ -10,7 +10,7 @@ use labelize_printer_core::{
         Client,
     },
     paths::{atomic_write, private_dir},
-    platform, AppPaths, JobRecord, JobState, Settings, WORKER_TIMEOUT_SECONDS,
+    platform, AppPaths, JobRecord, Settings,
 };
 use std::{
     fs,
@@ -19,8 +19,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    thread,
-    time::{Duration, Instant},
 };
 
 pub struct Preview {
@@ -196,21 +194,7 @@ impl PreparedExport {
 }
 
 pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {
-    let start = Instant::now();
-    loop {
-        let job = labelize_printer_core::Store::open(paths.clone())?.job(&id)?;
-        match job.state {
-            JobState::Saved => return Ok(job.output_files),
-            JobState::Failed | JobState::Held | JobState::Cancelled => {
-                bail!("{}", job.error.unwrap_or_else(|| "Output failed".into()))
-            }
-            _ => {}
-        }
-        if start.elapsed() > Duration::from_secs(WORKER_TIMEOUT_SECONDS + 30) {
-            bail!("The job is still in the background queue. Check Recent jobs before submitting again.");
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    Ok(labelize_printer_core::control::wait_for_job(paths, &id)?.output_files)
 }
 
 #[cfg(test)]
