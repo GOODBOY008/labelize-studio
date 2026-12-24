@@ -10,7 +10,8 @@ pub mod output;
 pub mod paths;
 pub mod platform;
 pub mod store;
+pub mod submission;
 
 pub use model::*;
 pub use paths::AppPaths;
-pub use store::Store;
+pub use store::{DataOwner, Store};

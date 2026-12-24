@@ -26,6 +26,11 @@ pub enum RenderMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::engine::protocol::JobPolicy::is_legacy"
+    )]
+    pub job_policy: crate::engine::protocol::JobPolicy,
     pub output_dir: PathBuf,
     pub format: OutputFormat,
     #[serde(default)]
@@ -54,6 +59,7 @@ impl Default for Settings {
             .join("Labelize");
         Self {
             output_dir,
+            job_policy: Default::default(),
             format: OutputFormat::Pdf,
             render_mode: RenderMode::Raster,
             antialias: false,
@@ -176,18 +182,75 @@ pub enum PrintJobInput {
     },
 }
 
+impl PrintJobInput {
+    pub fn validate_paths(&self) -> Result<()> {
+        let check = |file: &std::path::Path| {
+            anyhow::ensure!(
+                file.file_name() == Some(file.as_os_str()),
+                "Invalid job input path"
+            );
+            Ok(())
+        };
+        match self {
+            Self::Zpl { file } | Self::LabelFile { file, .. } => check(file),
+            Self::RasterPages { pages } => pages.iter().try_for_each(|p| check(&p.file)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Receiving,
     Queued,
     Processing,
+    Held,
+    Committing,
+    Cancelled,
     Saved,
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    Approval,
+    Dependency,
+    VerifyDelivery,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lifecycle {
+    /// Zero denotes a pre-migration record with no commit protocol.
+    pub version: u32,
+    pub revision: u64,
+    pub request_fingerprint: Option<String>,
+    pub input_sha256: Option<String>,
+    pub hold: Option<HoldReason>,
+    pub warnings: Vec<crate::engine::protocol::JobWarning>,
+    pub warning_key: Option<String>,
+    pub approval: Option<String>,
+}
+
+/// The desktop allocates the UUID before sending. It also serves as the job
+/// primary key, so a lost reply cannot turn a resend into another job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentSubmission {
+    pub id: String,
+    pub title: String,
+    pub language: crate::document::DocumentKind,
+    pub settings: Settings,
+    pub engine: crate::engine::protocol::Identity,
+    pub input_sha256: String,
+    #[serde(default)]
+    pub approval: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JobRecord {
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
     pub id: String,
     pub title: String,
     pub created_at: String,
@@ -253,6 +316,9 @@ pub enum Request {
     SubmitZpl {
         path: PathBuf,
         title: String,
+    },
+    SubmitDocumentV2 {
+        submission: Box<DocumentSubmission>,
     },
     SubmitDocument {
         path: PathBuf,

@@ -265,7 +265,11 @@ fn run() -> Result<()> {
     if matches!(request, Request::Install | Request::Uninstall) {
         platform::ensure_daemon(&paths)?;
     }
-    if matches!(request, Request::Shutdown) && ipc::request(&paths, Request::Status).is_err() {
+    if matches!(request, Request::Shutdown) {
+        if let Some(reply) = ipc::stop_if_running(&paths)? {
+            let value: serde_json::Value = reply.decode()?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
         return Ok(());
     }
     if matches!(request, Request::Watch) {
@@ -300,7 +304,9 @@ fn wait_for_job(paths: &AppPaths, id: &str) -> Result<JobRecord> {
         let job: JobRecord = ipc::request(paths, Request::Job { id: id.into() })?.decode()?;
         match job.state {
             JobState::Saved => return Ok(job),
-            JobState::Failed => bail!("{}", job.error.unwrap_or_else(|| "Print failed".into())),
+            JobState::Failed | JobState::Held | JobState::Cancelled => {
+                bail!("{}", job.error.unwrap_or_else(|| "Print failed".into()))
+            }
             _ => (),
         }
         thread::sleep(Duration::from_millis(200));
@@ -324,22 +330,15 @@ fn serve(paths: AppPaths) -> Result<()> {
     if maintenance::pending(&paths).exists() {
         return Ok(());
     }
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(paths.root.join("daemon.lock"))?;
-    if lock.try_lock_exclusive().is_err() {
-        // Successful exit prevents the login supervisor repeatedly starting a second daemon.
-        if ipc::request(&paths, Request::Status).is_ok() {
-            return Ok(());
-        }
-        bail!("Another background instance owns the data directory");
-    }
+    let owner = match DataOwner::acquire(&paths) {
+        Ok(owner) => owner,
+        Err(_) if ipc::request(&paths, Request::Status).is_ok() => return Ok(()),
+        Err(e) => return Err(e),
+    };
     paths.ensure_token()?;
-    let store = Store::open(paths.clone())?;
+    let store = Store::open_owned(paths.clone(), &owner)?;
     store.recover()?;
+    submission::recover_submissions(&store)?;
     let mut settings = store.settings()?;
     let raw_listener = bind_raw(&mut settings);
     if !settings.setup_complete {
@@ -598,6 +597,9 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         Request::SubmitZpl { path, title } => {
             serde_json::to_value(store.import_zpl(&path, &title, "local-zpl")?)?
         }
+        Request::SubmitDocumentV2 { submission } => {
+            serde_json::to_value(store.accept_document(&submission)?)?
+        }
         Request::SubmitDocument {
             path,
             title,
@@ -845,7 +847,7 @@ fn spool_raw(mut stream: TcpStream, paths: AppPaths) -> Result<()> {
         file.sync_all()?;
         job.transport_complete = true;
         job.state = JobState::Queued;
-        store.put(&job)?;
+        store.put(&mut job)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -863,7 +865,7 @@ fn schedule(paths: AppPaths) {
                 job.state = JobState::Processing;
                 job.attempts += 1;
                 job.updated_at = chrono::Utc::now().to_rfc3339();
-                store.put(&job)?;
+                store.put(&mut job)?;
                 if let Err(error) = process_job(&paths, &store, &job) {
                     store.transition(&job.id, JobState::Failed, Some(format!("{error:#}")))?;
                 }
@@ -933,7 +935,7 @@ fn worker(paths: &AppPaths, id: &str) -> Result<()> {
     } else {
         let engine = engine::Client::pinned(paths, job.engine.as_ref())?;
         job.engine = Some(engine.identity.clone());
-        store.put(&job)?;
+        store.put(&mut job)?;
         engine.scope(|| output::render_job(paths, &job))?
     };
     atomic_write(

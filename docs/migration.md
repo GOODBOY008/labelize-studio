@@ -4,6 +4,33 @@ Labelize Studio v0.4.0 is the next version of Labelize Printer. It combines the
 label workspace, visual designer, PDF/PNG export, and local virtual printer
 under one application name. The system print dialog still lists **Labelize Printer**.
 
+## Upgrading a Studio workspace and print history
+
+The job-aware build uses database schema 2. Before upgrading, finish active
+exports, quit all old Studio windows and stop the old background process.
+The local control socket is versioned so an old service cannot silently
+ignore new print settings. The explicit `stop` command can still ask a
+previous service to shut down when idle.
+
+Keep the original profile, including its job folders, draft blobs and engine
+packages. Allow room for a complete database backup. If an old worker,
+installation lock or insufficient free space prevents migration, resolve that
+condition and reopen Studio.
+
+On first use Studio takes an exclusive ownership lock, copies the v1 database
+including committed WAL data into a new `printer-v1-<uuid>.sqlite3` file and
+checks the copy before applying a transaction. The existing `workspace/`
+drafts remain in place. New saves use `workspace-v2/` with the preceding
+manifest retained for recovery. Keep both generations until the new session,
+output files and job history have been checked.
+
+Older documents retain their paper settings. An interrupted delivery with
+inconclusive evidence requires manual verification before any reissue. A
+backup is a snapshot of the upgrade point. Once new work has been accepted,
+use a compatible build to recover it. Never reset the schema version or
+replace the live profile with the old snapshot. Doing so may lose jobs or
+repeat an export that another system already consumed.
+
 ## Upgrade
 
 Wait for accepted print jobs to finish and quit the desktop so its workspace is

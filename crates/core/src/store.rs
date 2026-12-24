@@ -1,6 +1,7 @@
 use crate::{paths::private_dir, *};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
+use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs, path::Path, time::Duration};
 
@@ -9,25 +10,180 @@ pub struct Store {
     pub paths: AppPaths,
 }
 
+/// Held by the sole background scheduler. Migration takes the same lock, so
+/// an older process cannot continue to write through a pre-migration connection.
+pub struct DataOwner {
+    lock: fs::File,
+    root: std::path::PathBuf,
+}
+
+impl Drop for DataOwner {
+    fn drop(&mut self) {
+        // Do not wait for an unrelated, concurrently spawning child to
+        // close its inherited descriptor before the next owner can start.
+        let _ = FileExt::unlock(&self.lock);
+    }
+}
+
+impl DataOwner {
+    pub fn acquire(paths: &AppPaths) -> Result<Self> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(paths.root.join("daemon.lock"))?;
+        lock.try_lock_exclusive()
+            .context("Another background instance owns the data directory")?;
+        Ok(Self {
+            lock,
+            root: paths.root.clone(),
+        })
+    }
+}
+
+fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Result<()> {
+    let mut workers = Vec::new();
+    let _maintenance;
+    if version == 1 {
+        _maintenance = engine::installation_lock(paths)?;
+        maintenance::require_ready(paths)?;
+        let pages: u64 = connection.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        let size: u64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        ensure!(
+            fs2::available_space(&paths.root)? >= pages.saturating_mul(size).saturating_mul(2),
+            "Insufficient disk space for the database backup and upgrade"
+        );
+        // A worker can outlive a crashed v1 scheduler. Hold its lock until
+        // the new user_version is visible to any late-starting child.
+        let mut active = connection.prepare("SELECT id FROM jobs WHERE state='\"processing\"'")?;
+        for row in active.query_map([], |row| row.get::<_, String>(0))? {
+            let dir = paths.job_dir(&row?)?;
+            if dir.try_exists()? {
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(dir.join("render.lock"))?;
+                file.try_lock_exclusive()
+                    .context("A previous render worker is still running")?;
+                workers.push(file);
+            }
+        }
+        drop(active);
+        // VACUUM INTO includes committed WAL frames. Never replace an earlier
+        // backup after a failed upgrade or copy a live database file by itself.
+        let backup = paths
+            .root
+            .join(format!("printer-v1-{}.sqlite3", uuid::Uuid::new_v4()));
+        connection.execute(
+            "VACUUM INTO ?1",
+            [backup.to_str().context("Invalid backup path")?],
+        )?;
+        crate::paths::private_file(&backup)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&backup)?
+            .sync_all()?;
+        crate::paths::sync_parent(&backup)?;
+        let check =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "Database backup verification failed");
+    }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let actual: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if actual == 2 {
+        return Ok(());
+    }
+    ensure!(
+        actual == version,
+        "Unexpected database schema during upgrade"
+    );
+    if version == 0 {
+        tx.execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, created TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL);
+            CREATE INDEX jobs_state ON jobs(state,created);")?;
+    } else {
+        tx.execute_batch("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;")?;
+        let mut query = tx.prepare("SELECT id,state,body FROM jobs")?;
+        let rows = query.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, state, body) = row?;
+            let mut job: JobRecord =
+                serde_json::from_str(&body).context("Cannot migrate job record")?;
+            ensure!(
+                id == job.id && serde_json::to_string(&job.state)? == state,
+                "Job index differs from job data"
+            );
+            uuid::Uuid::parse_str(&id)?;
+            job.input.validate_paths()?;
+            job.lifecycle.revision = 1;
+            if job.state == JobState::Processing {
+                // A v1 worker could have published output without leaving a
+                // database receipt. Never infer non-delivery from a missing file.
+                job.state = JobState::Held;
+                job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+                job.error = Some("Verify delivery of the interrupted legacy job".into());
+            }
+            tx.execute(
+                "UPDATE jobs SET body=?1,state=?2 WHERE id=?3",
+                params![
+                    serde_json::to_string(&job)?,
+                    serde_json::to_string(&job.state)?,
+                    id
+                ],
+            )?;
+        }
+        if let Some(body) = tx
+            .query_row("SELECT body FROM settings WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            serde_json::from_str::<Settings>(&body).context("Cannot migrate settings")?;
+        }
+    }
+    tx.execute_batch("PRAGMA user_version=2;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(paths: AppPaths) -> Result<Self> {
-        let connection = Connection::open(paths.database())?;
+        Self::open_with_owner(paths, None)
+    }
+    pub fn open_owned(paths: AppPaths, owner: &DataOwner) -> Result<Self> {
+        ensure!(paths.root == owner.root, "Mismatched database owner");
+        Self::open_with_owner(paths, Some(owner))
+    }
+    fn open_with_owner(paths: AppPaths, owner: Option<&DataOwner>) -> Result<Self> {
+        let mut connection = Connection::open(paths.database())?;
         connection.busy_timeout(Duration::from_secs(10))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        anyhow::ensure!(
-            version <= 1,
+        ensure!(
+            version <= 2,
             "Database was created by a newer application version"
         );
-        if version == 0 {
-            connection.execute_batch("BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, created TEXT NOT NULL, body TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
-            PRAGMA user_version=1; COMMIT;")?;
+        let _ownership = if version == 1 && owner.is_none() {
+            Some(DataOwner::acquire(&paths)?)
+        } else {
+            None
+        };
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        if version != 2 {
+            migrate(&mut connection, &paths, version)?;
         }
         Ok(Self { connection, paths })
     }
+
     pub fn settings(&self) -> Result<Settings> {
         let value: Option<String> = self
             .connection
@@ -43,21 +199,42 @@ impl Store {
             [serde_json::to_string(settings)?])?;
         Ok(())
     }
-    pub fn put(&self, job: &JobRecord) -> Result<()> {
-        let state = serde_json::to_string(&job.state)?;
-        self.connection.execute(
-            "INSERT INTO jobs(id,state,created,body) VALUES(?1,?2,?3,?4)
-            ON CONFLICT(id) DO UPDATE SET state=excluded.state,body=excluded.body",
-            params![job.id, state, job.created_at, serde_json::to_string(job)?],
-        )?;
-        Ok(())
+    /// A stale worker, retry or confirmation may not overwrite a newer
+    /// decision. Persist the indexed state and the record in a single write.
+    pub fn put(&self, job: &mut JobRecord) -> Result<()> {
+        let expected = job.lifecycle.revision;
+        job.lifecycle.revision = expected.checked_add(1).context("Job revision exhausted")?;
+        let write = (|| -> Result<()> {
+            let state = serde_json::to_string(&job.state)?;
+            let body = serde_json::to_string(job)?;
+            if expected == 0 {
+                self.connection.execute(
+                    "INSERT INTO jobs(id,state,created,body,revision) VALUES(?1,?2,?3,?4,1)",
+                    params![job.id, state, job.created_at, body],
+                )?;
+            } else {
+                let changed=self.connection.execute(
+                    "UPDATE jobs SET state=?1,body=?2,revision=revision+1 WHERE id=?3 AND revision=?4",
+                    params![state,body,job.id,expected])?;
+                ensure!(changed == 1, "Job changed while handling this request");
+            }
+            Ok(())
+        })();
+        if write.is_err() {
+            job.lifecycle.revision = expected;
+        }
+        write
     }
-    pub fn job(&self, id: &str) -> Result<JobRecord> {
-        let body: String = self
+    pub(crate) fn known_job(&self, id: &str) -> Result<Option<JobRecord>> {
+        let body: Option<String> = self
             .connection
             .query_row("SELECT body FROM jobs WHERE id=?1", [id], |r| r.get(0))
-            .context("Print job not found")?;
-        Ok(serde_json::from_str(&body)?)
+            .optional()?;
+        body.map(|s| serde_json::from_str(&s).map_err(Into::into))
+            .transpose()
+    }
+    pub fn job(&self, id: &str) -> Result<JobRecord> {
+        self.known_job(id)?.context("Print job not found")
     }
     pub fn jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
         let mut stmt = self
@@ -80,7 +257,7 @@ impl Store {
     }
     pub fn has_active_jobs(&self) -> Result<bool> {
         Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('\"receiving\"','\"queued\"','\"processing\"'))",
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('\"receiving\"','\"queued\"','\"processing\"','\"committing\"'))",
             [], |r| r.get(0),
         )?)
     }
@@ -91,12 +268,35 @@ impl Store {
         input: PrintJobInput,
         state: JobState,
     ) -> Result<JobRecord> {
-        let id = uuid::Uuid::new_v4().to_string();
+        let mut job = self.new_record(
+            uuid::Uuid::new_v4().to_string(),
+            title,
+            source,
+            input,
+            state,
+        )?;
+        self.put(&mut job)?;
+        Ok(job)
+    }
+    fn new_record(
+        &self,
+        id: String,
+        title: &str,
+        source: &str,
+        input: PrintJobInput,
+        state: JobState,
+    ) -> Result<JobRecord> {
         let now = Utc::now().to_rfc3339();
-        private_dir(&self.paths.job_dir(&id)?)?;
+        let dir = self.paths.job_dir(&id)?;
+        private_dir(&dir)?;
+        crate::paths::sync_parent(&dir)?;
         let settings = self.settings()?;
         settings.validate_for(None)?;
         let job = JobRecord {
+            lifecycle: Lifecycle {
+                version: 2,
+                ..Lifecycle::default()
+            },
             engine: None,
             id,
             title: title.chars().take(200).collect(),
@@ -112,7 +312,6 @@ impl Store {
             error: None,
             attempts: 0,
         };
-        self.put(&job)?;
         Ok(job)
     }
     pub fn transition(
@@ -123,13 +322,16 @@ impl Store {
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
         if job.state == JobState::Failed && state == JobState::Queued {
+            job.lifecycle.approval = None;
+            job.lifecycle.warning_key = None;
+            job.lifecycle.warnings.clear();
             // A user retry selects the current engine; crash recovery retains its pin.
             job.engine = None;
         }
         job.state = state;
         job.error = error;
         job.updated_at = Utc::now().to_rfc3339();
-        self.put(&job)?;
+        self.put(&mut job)?;
         Ok(job)
     }
     pub fn import_zpl(&self, path: &Path, title: &str, source: &str) -> Result<JobRecord> {
@@ -150,7 +352,7 @@ impl Store {
             copy_bounded(path, &dest, MAX_INPUT_BYTES)?;
             job.state = JobState::Queued;
             job.transport_complete = true;
-            self.put(&job)
+            self.put(&mut job)
         })();
         if let Err(e) = result {
             self.transition(
@@ -212,11 +414,79 @@ impl Store {
             );
             job.transport_complete = true;
             job.state = JobState::Queued;
-            self.put(&job)
+            self.put(&mut job)
         })();
         if let Err(error) = result {
             self.transition(
                 &job.id,
+                JobState::Failed,
+                Some(format!("Document import failed: {error:#}")),
+            )?;
+            return Err(error);
+        }
+        Ok(job)
+    }
+    pub fn accept_document(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
+        let id = &submission.id;
+        let input = submission.input_path(&self.paths)?;
+        let fingerprint = submission.fingerprint()?;
+        let existing = || -> Result<Option<JobRecord>> {
+            let Some(job) = self.known_job(id)? else {
+                return Ok(None);
+            };
+            ensure!(
+                job.lifecycle.request_fingerprint.as_ref() == Some(&fingerprint),
+                "Request ID reused with different content or settings"
+            );
+            Ok(Some(job))
+        };
+        if let Some(job) = existing()? {
+            return Ok(job);
+        }
+        submission.engine.validate()?;
+        submission
+            .settings
+            .validate_for(Some(submission.language))?;
+        ensure!(
+            fs::symlink_metadata(&input)?.is_file(),
+            "Invalid submission input"
+        );
+        let mut job = self.new_record(
+            id.clone(),
+            &submission.title,
+            "document",
+            PrintJobInput::LabelFile {
+                file: "input.label".into(),
+                language: submission.language,
+            },
+            JobState::Receiving,
+        )?;
+        job.settings = submission.settings.clone();
+        job.engine = Some(submission.engine.clone());
+        job.lifecycle.request_fingerprint = Some(fingerprint.clone());
+        job.lifecycle.approval = submission.approval.clone();
+        if let Err(error) = self.put(&mut job) {
+            if let Some(known) = existing()? {
+                return Ok(known);
+            }
+            return Err(error);
+        }
+        let result = (|| -> Result<()> {
+            let dest = self.paths.job_dir(id)?.join("input.label");
+            copy_bounded(&input, &dest, MAX_INPUT_BYTES)?;
+            let digest = crate::engine::hash(&dest)?;
+            ensure!(
+                digest == submission.input_sha256,
+                "Document changed during submission"
+            );
+            job.lifecycle.input_sha256 = Some(digest);
+            job.transport_complete = true;
+            job.state = JobState::Queued;
+            self.put(&mut job)
+        })();
+        if let Err(error) = result {
+            self.transition(
+                id,
                 JobState::Failed,
                 Some(format!("Document import failed: {error:#}")),
             )?;
@@ -305,7 +575,7 @@ impl Store {
             };
             job.state = JobState::Queued;
             job.transport_complete = true;
-            self.put(&job)
+            self.put(&mut job)
         })();
         if let Err(e) = result {
             self.transition(
@@ -325,7 +595,16 @@ impl Store {
         if !job.transport_complete {
             bail!("Incomplete transport: resubmit the original print job");
         }
-        self.transition(id, JobState::Queued, None)
+        let mut job = job;
+        job.engine = None;
+        job.lifecycle.approval = None;
+        job.lifecycle.warning_key = None;
+        job.lifecycle.warnings.clear();
+        job.state = JobState::Queued;
+        job.updated_at = Utc::now().to_rfc3339();
+        job.error = None;
+        self.put(&mut job)?;
+        Ok(job)
     }
     pub fn recover(&self) -> Result<()> {
         let mut stmt = self
@@ -358,7 +637,7 @@ impl Store {
         job.engine = receipt.engine.clone();
         job.updated_at = Utc::now().to_rfc3339();
         job.error = None;
-        self.put(&job)?;
+        self.put(&mut job)?;
         Ok(job)
     }
 }
@@ -380,5 +659,6 @@ fn copy_bounded(src: &Path, dest: &Path, maximum: u64) -> Result<()> {
     output.sync_all()?;
     drop(output);
     fs::rename(tmp, dest)?;
+    crate::paths::sync_parent(dest)?;
     Ok(())
 }

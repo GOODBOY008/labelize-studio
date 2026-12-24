@@ -115,7 +115,9 @@ with tempfile.TemporaryDirectory(prefix='labelize-update-') as work:
             # Lose the commit response deliberately: the service must still exit cleanly.
             hashed = 0xcbf29ce484222325
             for byte in str(state).encode(): hashed = ((hashed ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-            endpoint = pathlib.Path(tempfile.gettempdir()) / f'labelize-printer-{hashed:016x}' / 'ipc.sock'
+            legacy = pathlib.Path(tempfile.gettempdir()) / f'labelize-printer-{hashed:016x}' / 'ipc.sock'
+            assert not legacy.exists(), 'A v1 client could still write to this daemon'
+            endpoint = pathlib.Path(tempfile.gettempdir()) / f'labelize-v2-{hashed:016x}' / 'ipc.sock'
             stream = socket.socket(socket.AF_UNIX); stream.connect(str(endpoint))
             stream.sendall((json.dumps(dict(token=(state/'ipc.token').read_text(), request=dict(command='commit_update', token=token))) + '\n').encode())
             stream.shutdown(socket.SHUT_RDWR); stream.close()

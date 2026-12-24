@@ -928,7 +928,7 @@ impl Render for Workbench {
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 // Preserve a complete forensic copy before acknowledging recovery errors.
-                                let root = s.paths.root.join("workspace");
+                                let root = s.paths.root.join("workspace-v2");
                                 let archive = s
                                     .paths
                                     .root
