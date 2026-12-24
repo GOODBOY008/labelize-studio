@@ -228,7 +228,7 @@ pub struct Lifecycle {
     pub request_fingerprint: Option<String>,
     pub input_sha256: Option<String>,
     pub hold: Option<HoldReason>,
-    pub warnings: Vec<crate::engine::protocol::JobWarning>,
+    pub warnings: Vec<crate::approval::Notice>,
     pub warning_key: Option<String>,
     pub approval: Option<String>,
 }
@@ -293,8 +293,42 @@ pub struct Snapshot {
     pub engine: Option<crate::engine::Status>,
     pub settings: Settings,
     pub jobs: Vec<JobRecord>,
+    #[serde(default)]
+    pub held_count: usize,
+    #[serde(default)]
+    pub job_total: usize,
+    #[serde(default)]
+    pub job_offset: usize,
+    #[serde(default)]
+    pub job_filter: JobFilter,
     pub raw_listening: bool,
     pub platform: PlatformStatus,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobFilter {
+    #[default]
+    All,
+    Active,
+    Saved,
+    Failed,
+    Held,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Approve,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JobList {
+    pub total: usize,
+    pub held: usize,
+    pub offset: usize,
+    pub jobs: Vec<JobRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +375,15 @@ pub enum Request {
     },
     Job {
         id: String,
+    },
+    Jobs {
+        filter: JobFilter,
+        offset: usize,
+    },
+    Decide {
+        id: String,
+        revision: u64,
+        decision: Decision,
     },
     Retry {
         id: String,

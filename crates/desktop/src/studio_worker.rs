@@ -1,10 +1,14 @@
 use anyhow::{bail, Result};
 use labelize_printer_core::{
+    approval::{self, Review},
     document::{
         DocumentKind, PreviewPage, PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB,
         TEMPLATE_REPORT,
     },
-    engine::protocol::Identity,
+    engine::{
+        protocol::{Identity, JobOutput, JobReport, JobRequest},
+        Client,
+    },
     ipc,
     paths::{atomic_write, private_dir},
     platform, AppPaths, JobRecord, JobState, Request, Settings, WORKER_TIMEOUT_SECONDS,
@@ -25,6 +29,7 @@ pub struct Preview {
     pub pages: Vec<PreviewPage>,
     pub template: Option<TemplateReport>,
     pub engine: Identity,
+    pub report: Option<JobReport>,
 }
 
 pub fn preview(
@@ -44,6 +49,43 @@ pub fn preview(
         .tempdir_in(cache)?;
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
+    let mut settings = settings;
+    if template.is_none() && approval::use_job_api(&engine.identity, kind, &settings)? {
+        settings.job_policy.clock_unix_ms = Some(chrono::Utc::now().timestamp_millis());
+        let report = engine.render_job_cancel(
+            &JobRequest {
+                input,
+                kind,
+                directory: directory.path().into(),
+                policy: settings.job_policy,
+                settings,
+                output: JobOutput::Preview,
+            },
+            Some(&cancelled),
+        )?;
+        let pages: Vec<PreviewPage> = report
+            .pages
+            .iter()
+            .map(|p| PreviewPage {
+                file: p.file.clone().expect("validated preview file"),
+                width_mm: p.width_mm,
+                height_mm: p.height_mm,
+                width: p.width,
+                height: p.height,
+            })
+            .collect();
+        atomic_write(
+            &directory.path().join("pages.json"),
+            &serde_json::to_vec(&pages)?,
+        )?;
+        return Ok(Preview {
+            directory: Arc::new(directory),
+            pages,
+            template: None,
+            engine: engine.identity.clone(),
+            report: Some(report),
+        });
+    }
     let request_path = directory.path().join("request.json");
     let has_template = template.is_some();
     atomic_write(
@@ -89,6 +131,7 @@ pub fn preview(
         pages,
         template,
         engine: engine.identity.clone(),
+        report: None,
     })
 }
 
@@ -131,27 +174,84 @@ impl ExportInput {
     }
 }
 
-pub fn submit(
+/// Nothing in this directory is admitted to the queue. Cancelling the prompt
+/// drops the frozen input without creating a job or retaining a decision.
+pub struct PreparedExport {
+    input: tempfile::TempDir,
+    request: labelize_printer_core::DocumentSubmission,
+    pub review: Option<Review>,
+}
+
+pub fn preflight(
     paths: &AppPaths,
     source: ExportInput,
     kind: DocumentKind,
-    settings: Settings,
+    mut settings: Settings,
     title: String,
-) -> Result<JobRecord> {
-    platform::ensure_daemon(paths)?;
-    let engine = labelize_printer_core::engine::Client::new(paths)?;
-    let mut submission = labelize_printer_core::DocumentSubmission {
-        id: uuid::Uuid::new_v4().to_string(),
-        title,
-        language: kind,
-        settings,
-        engine: engine.identity.clone(),
-        input_sha256: String::new(),
-        approval: None,
+) -> Result<PreparedExport> {
+    settings.validate_for(Some(kind))?;
+    let engine = Client::new(paths)?;
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("input");
+    let identity = source.stage(&input, &engine.identity)?;
+    anyhow::ensure!(
+        identity == engine.identity,
+        "Engine changed. Refresh the preview before exporting"
+    );
+    let id = uuid::Uuid::new_v4().to_string();
+    let digest = labelize_printer_core::engine::hash(&input)?;
+    let review = if approval::use_job_api(&identity, kind, &settings)? {
+        settings
+            .job_policy
+            .clock_unix_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        let report = engine.render_job(&JobRequest {
+            input,
+            kind,
+            directory: directory.path().into(),
+            settings: settings.clone(),
+            policy: settings.job_policy,
+            output: JobOutput::Inspect,
+        })?;
+        Review::from_report(&id, &digest, &settings, &identity, &report)?
+    } else {
+        None
     };
-    submission.stage(paths, |input| source.stage(input, &engine.identity))?;
-    drop(engine);
-    submission.send(paths)
+    Ok(PreparedExport {
+        input: directory,
+        review,
+        request: labelize_printer_core::DocumentSubmission {
+            id,
+            title,
+            language: kind,
+            settings,
+            engine: identity,
+            input_sha256: digest,
+            approval: None,
+        },
+    })
+}
+
+impl PreparedExport {
+    pub fn submit(mut self, paths: &AppPaths, approved: bool) -> Result<JobRecord> {
+        anyhow::ensure!(
+            approved || self.review.is_none(),
+            "Print warnings require confirmation"
+        );
+        platform::ensure_daemon(paths)?;
+        let identity = self.request.engine.clone();
+        let digest = self.request.input_sha256.clone();
+        self.request.approval = self.review.map(|r| r.key);
+        self.request.stage(paths, |dest| {
+            fs::copy(self.input.path().join("input"), dest)?;
+            anyhow::ensure!(
+                labelize_printer_core::engine::hash(dest)? == digest,
+                "Input changed after preview"
+            );
+            Ok(identity)
+        })?;
+        self.request.send(paths)
+    }
 }
 
 pub fn wait_for_output(paths: &AppPaths, id: String) -> Result<Vec<PathBuf>> {

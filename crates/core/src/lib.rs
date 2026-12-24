@@ -1,3 +1,4 @@
+pub mod approval;
 #[cfg(feature = "render")]
 pub mod design;
 pub mod document;

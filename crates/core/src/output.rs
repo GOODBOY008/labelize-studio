@@ -1,4 +1,8 @@
-use crate::{paths::atomic_write, *};
+use crate::{
+    engine::protocol::{JobOutput, JobRequest},
+    paths::atomic_write,
+    *,
+};
 use anyhow::{Context, Result};
 use flate2::{write::ZlibEncoder, Compression};
 use image::GrayImage;
@@ -83,25 +87,14 @@ fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<OutputReceipt> 
             &base,
         );
         match &job.input {
-            PrintJobInput::Zpl { file } => {
-                let file = job_file(paths, &job.id, file)?;
-                anyhow::ensure!(
-                    fs::metadata(&file)?.len() <= MAX_INPUT_BYTES,
-                    "ZPL exceeds 64 MiB"
-                );
-                sink.document(
-                    &crate::document::read_input(&file)?,
-                    crate::document::DocumentKind::Zpl,
-                    &job.settings,
-                )?;
-            }
-            PrintJobInput::LabelFile { file, language } => {
-                let file = job_file(paths, &job.id, file)?;
-                sink.document(
-                    &crate::document::read_input(&file)?,
-                    *language,
-                    &job.settings,
-                )?;
+            PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. } => {
+                let (file, kind) = job.label_input(paths)?.context("Expected printer input")?;
+                let client = engine::Client::discover()?;
+                if approval::use_job_api(&client.identity, kind, &job.settings)? {
+                    sink.print_job(job, &client, file, kind)?;
+                } else {
+                    sink.document(&crate::document::read_input(&file)?, kind, &job.settings)?;
+                }
             }
             PrintJobInput::RasterPages { pages } => {
                 anyhow::ensure!(
@@ -184,6 +177,79 @@ impl PageSink {
             count: 0,
         }
     }
+    fn print_job(
+        &mut self,
+        job: &JobRecord,
+        client: &engine::Client,
+        input: PathBuf,
+        kind: document::DocumentKind,
+    ) -> Result<()> {
+        let digest = engine::hash(&input)?;
+        anyhow::ensure!(
+            job.lifecycle
+                .input_sha256
+                .as_ref()
+                .is_none_or(|d| d == &digest),
+            "Input changed after acceptance"
+        );
+        let scratch = tempfile::tempdir()?;
+        let settings = &job.settings;
+        let vector_pdf =
+            self.format == OutputFormat::Pdf && settings.render_mode == RenderMode::Vector;
+        let report = client.render_job(&JobRequest {
+            input: input.clone(),
+            kind,
+            settings: settings.clone(),
+            directory: scratch.path().into(),
+            policy: settings.job_policy,
+            output: if vector_pdf {
+                JobOutput::VectorPdf
+            } else {
+                JobOutput::Render
+            },
+        })?;
+        anyhow::ensure!(
+            engine::hash(&input)? == digest,
+            "Input changed during rendering"
+        );
+        if let Some(review) =
+            approval::Review::from_report(&job.id, &digest, settings, &client.identity, &report)?
+        {
+            if job.lifecycle.approval.as_ref() != Some(&review.key) {
+                return Err(review.into());
+            }
+        }
+        if vector_pdf {
+            let name = format!("{}.pdf", self.base);
+            atomic_write(
+                &self.temp_dir.join(&name),
+                &fs::read(scratch.path().join("output.pdf"))?,
+            )?;
+            self.files.push(self.final_dir.join(name));
+            self.count = report.pages.len();
+        } else {
+            let dpi = 25.4 * f64::from(settings.dpmm) * f64::from(settings.output_scale());
+            for page in report.pages {
+                let file = scratch
+                    .path()
+                    .join(page.file.context("Missing engine output")?);
+                let pixels = image::open(file)?.to_luma8();
+                anyhow::ensure!(
+                    pixels.dimensions() == (page.width, page.height),
+                    "Output dimensions changed"
+                );
+                self.push(RenderedPage {
+                    pixels,
+                    width_mm: page.width_mm,
+                    height_mm: page.height_mm,
+                    dpi_x: dpi,
+                    dpi_y: dpi,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn document(
         &mut self,
         bytes: &[u8],

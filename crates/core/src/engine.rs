@@ -282,11 +282,18 @@ impl Client {
     }
 
     pub fn render_job(&self, request: &protocol::JobRequest) -> Result<protocol::JobReport> {
+        self.render_job_cancel(request, None)
+    }
+    pub fn render_job_cancel(
+        &self,
+        request: &protocol::JobRequest,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReport> {
         run_job(
             &self.binary,
             &self.identity,
             request,
-            None,
+            cancel,
             Duration::from_secs(WORKER_TIMEOUT_SECONDS),
         )
     }

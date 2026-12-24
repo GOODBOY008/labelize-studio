@@ -169,3 +169,37 @@ fn capabilities_are_optional_but_atomic() -> Result<()> {
     assert!(!identity.supports_jobs());
     Ok(())
 }
+
+#[test]
+fn acceptance_is_bound_to_one_exact_export_but_not_to_display_text() -> Result<()> {
+    use labelize_printer_core::approval::Review;
+    let temp = tempfile::tempdir()?;
+    let (client, mut req) = job(temp.path())?;
+    req.policy.paper = PaperMode::Fixed;
+    req.settings.job_policy = req.policy;
+    let mut report = client.render_job(&req)?;
+    let digest = engine::hash(&req.input)?;
+    let settings = &req.settings;
+    let identity = &client.identity;
+    let key = |id: &str,
+               d: &str,
+               s: &Settings,
+               e: &engine::protocol::Identity,
+               r: &engine::protocol::JobReport| {
+        Review::from_report(id, d, s, e, r).unwrap().unwrap().key
+    };
+    let k = key("a", &digest, settings, identity, &report);
+    assert_ne!(k, key("b", &digest, settings, identity, &report));
+    assert_ne!(k, key("a", "different", settings, identity, &report));
+    let mut other = identity.clone();
+    other.revision += 1;
+    assert_ne!(k, key("a", &digest, settings, &other, &report));
+    let mut output = settings.clone();
+    output.format = OutputFormat::Pdf;
+    assert_ne!(k, key("a", &digest, &output, identity, &report));
+    report.pages[1].warnings[0].message = "Localized wording".into();
+    assert_eq!(k, key("a", &digest, settings, identity, &report));
+    report.pages[1].width_mm += 1.;
+    assert_ne!(k, key("a", &digest, settings, identity, &report));
+    Ok(())
+}
