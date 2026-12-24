@@ -143,23 +143,84 @@ pub fn vector_pdf(
     Ok((fs::read(output)?, count))
 }
 pub fn preview(request: &PreviewRequest, directory: &Path) -> Result<Vec<PreviewPage>> {
-    fs::create_dir_all(directory)?;
-    let request_file = directory.join("request.json");
-    atomic_write(&request_file, &serde_json::to_vec(request)?)?;
-    let result = Client::discover()?.call(
-        Operation::Preview {
-            request: request_file,
-            directory: directory.into(),
-        },
-        None,
-    )?;
-    let pages: Vec<PreviewPage> =
-        serde_json::from_value(result).context("Invalid engine preview")?;
-    ensure!(pages.len() <= MAX_PAGES, "Invalid engine page count");
-    for page in &pages {
-        validate_media(page.width_mm, page.height_mm)?;
-        validate_pixels(page.width, page.height)?;
-        artifact_path(directory, &page.file)?;
-    }
+    let (pages, _) = preview_with_report(&Client::discover()?, request, directory, None)?;
     Ok(pages)
+}
+
+/// Both the desktop and the CLI consume the exact same engine result. The
+/// old preview operation remains available for designs, template binding
+/// and compatible jobs on engines without printer job support.
+pub fn preview_with_report(
+    client: &Client,
+    request: &PreviewRequest,
+    directory: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(Vec<PreviewPage>, Option<crate::engine::protocol::JobReport>)> {
+    use crate::engine::protocol::{JobOutput, JobRequest};
+    fs::create_dir_all(directory)?;
+    let kind = request
+        .template
+        .as_ref()
+        .map_or(request.kind, |t| t.language.document_kind());
+    let jobs = crate::approval::use_job_api(&client.identity, kind, &request.settings)?;
+    let mut settings = request.settings.clone();
+    if jobs {
+        settings
+            .job_policy
+            .clock_unix_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+    }
+    let mut input = request.input.clone();
+    if !jobs || request.template.is_some() {
+        let request_file = directory.join("request.json");
+        let mut wire = serde_json::to_value(request)?;
+        wire["settings"] = serde_json::to_value(&settings)?;
+        atomic_write(&request_file, &serde_json::to_vec(&wire)?)?;
+        let result = client.call(
+            Operation::Preview {
+                request: request_file,
+                directory: directory.into(),
+            },
+            cancel,
+        )?;
+        let pages: Vec<PreviewPage> =
+            serde_json::from_value(result).context("Invalid engine preview")?;
+        ensure!(pages.len() <= MAX_PAGES, "Invalid engine page count");
+        for page in &pages {
+            validate_media(page.width_mm, page.height_mm)?;
+            validate_pixels(page.width, page.height)?;
+            artifact_path(directory, &page.file)?;
+        }
+        if !jobs || pages.is_empty() {
+            return Ok((pages, None));
+        }
+        // Preview and export both use the same filled bytes. Reuse the
+        // binding result even if the source or sample data has since changed.
+        input = artifact_path(directory, Path::new(super::FILLED_JOB))?;
+    }
+    let report = client.render_job_cancel(
+        &JobRequest {
+            input,
+            kind,
+            directory: directory.into(),
+            policy: settings.job_policy,
+            settings,
+            output: JobOutput::Preview,
+        },
+        cancel,
+    )?;
+    let pages = report
+        .pages
+        .iter()
+        .map(|page| PreviewPage {
+            file: page.file.clone().expect("validated preview file"),
+            width_mm: page.width_mm,
+            height_mm: page.height_mm,
+            width: page.width,
+            height: page.height,
+        })
+        .collect::<Vec<_>>();
+    atomic_write(&directory.join("pages.json"), &serde_json::to_vec(&pages)?)?;
+    atomic_write(&directory.join("job.json"), &serde_json::to_vec(&report)?)?;
+    Ok((pages, Some(report)))
 }

@@ -23,6 +23,7 @@ use labelize_printer_core::{
         TextFont, VerticalAlign,
     },
     document::{self, DocumentKind},
+    engine::protocol::{MediaSource, PaperMode},
     paths::atomic_write,
     AppPaths, OutputFormat, RenderMode, Settings,
 };
@@ -147,10 +148,10 @@ impl Studio {
                 .rows(20)
                 .soft_wrap(false)
         });
-        for input in fields.iter().chain(std::iter::once(&editor)) {
-            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+        for (index, input) in fields.iter().chain(std::iter::once(&editor)).enumerate() {
+            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.form_changed(cx) {
-                    if this.parameter_mode && this.design.is_none() {
+                    if (this.parameter_mode || index < 2) && this.design.is_none() {
                         this.render_options_changed(cx);
                     } else {
                         this.changed(cx);
@@ -1644,6 +1645,89 @@ impl Studio {
         )
     }
 
+    fn paper_controls(&self, cx: &mut Context<Self>) -> Div {
+        let paper = self.options.job_policy.paper;
+        let legacy_epl = self.kind == DocumentKind::Epl && paper == PaperMode::Compatible;
+        let selected = match paper {
+            PaperMode::Compatible if legacy_epl => PaperMode::Fixed,
+            PaperMode::Compatible => PaperMode::Follow,
+            other => other,
+        };
+        let help = if legacy_epl {
+            Text::LegacyMediaHelp
+        } else if paper == PaperMode::Fixed {
+            Text::FixedMediaHelp
+        } else {
+            Text::FileMediaHelp
+        };
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                segments().children(
+                    [
+                        (PaperMode::Follow, Text::FollowJob),
+                        (PaperMode::Fixed, Text::FixedPaper),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (mode, label))| {
+                        segment(("document-paper", i), self.t(label), selected == mode)
+                            .small()
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.options.job_policy.paper != mode {
+                                    s.options.job_policy.paper = mode;
+                                    s.render_options_changed(cx);
+                                }
+                            }))
+                    }),
+                ),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(self.t(help)));
+        if let Some(page) = self
+            .fresh_preview()
+            .and_then(|p| p.report.as_ref())
+            .and_then(|r| r.pages.get(self.page))
+        {
+            let source = |from: MediaSource, declared: Option<f64>| {
+                let text = self.t(match from {
+                    MediaSource::Declared => Text::AxisDeclared,
+                    MediaSource::Inherited => Text::AxisInherited,
+                    MediaSource::Fallback => Text::AxisFallback,
+                    MediaSource::Fixed => Text::AxisFixed,
+                });
+                if let (MediaSource::Fixed, Some(v)) = (from, declared) {
+                    return format!(
+                        "{} · {}",
+                        text,
+                        self.language
+                            .format(Text::DeclaredSize, &[("size", &number(v))])
+                    );
+                }
+                text.to_string()
+            };
+            controls = controls.child(div().text_xs().text_color(rgb(ACCENT)).child(
+                self.language.format(
+                    Text::PaperDimensions,
+                    &[
+                        ("width", &number(page.width_mm)),
+                        ("height", &number(page.height_mm)),
+                        (
+                            "source_w",
+                            &source(page.width_source, page.declared_width_mm),
+                        ),
+                        (
+                            "source_h",
+                            &source(page.height_source, page.declared_height_mm),
+                        ),
+                    ],
+                ),
+            ));
+        }
+        controls
+    }
+
     fn inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut content = div()
             .flex()
@@ -1651,6 +1735,9 @@ impl Studio {
             .gap_3()
             .p_4()
             .child(panel_heading(IconName::File, self.t(Text::PageSettings)))
+            .when(self.design.is_none(), |panel| {
+                panel.child(self.paper_controls(cx))
+            })
             .child(
                 field_row()
                     .child(self.field(0, self.t(Text::WidthMm)))
@@ -1672,28 +1759,26 @@ impl Studio {
         if self.parameter_mode {
             content = content.child(self.record_panel());
         } else if self.design.is_none() {
-            content = content
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(self.t(Text::FileMediaHelp)),
-                )
-                .child(
-                    segments().children(DocumentKind::LANGUAGES.into_iter().enumerate().map(
-                        |(i, kind)| {
-                            segment(("file-language", i), kind.name(), self.kind == kind)
-                                .xsmall()
-                                .h_6()
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if s.kind != kind {
-                                        s.kind = kind;
-                                        s.changed(cx);
+            content = content.child(
+                segments().children(DocumentKind::LANGUAGES.into_iter().enumerate().map(
+                    |(i, kind)| {
+                        segment(("file-language", i), kind.name(), self.kind == kind)
+                            .xsmall()
+                            .h_6()
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.kind != kind {
+                                    s.kind = kind;
+                                    if kind == DocumentKind::Epl
+                                        && s.options.job_policy.paper == PaperMode::Compatible
+                                    {
+                                        s.options.job_policy.paper = PaperMode::Follow;
                                     }
-                                }))
-                        },
-                    )),
-                );
+                                    s.render_options_changed(cx);
+                                }
+                            }))
+                    },
+                )),
+            );
         }
         if !self.parameter_mode && self.selected_object().is_some() {
             content = content

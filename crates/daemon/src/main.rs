@@ -80,6 +80,9 @@ enum Action {
         /// Choose pdf or png for this job, or zpl for a design.
         #[arg(long, value_parser = parse_output_format)]
         format: Option<OutputFormat>,
+        /// Use declared media per page, or keep the configured paper for every page.
+        #[arg(long,value_parser=["follow","fixed"])]
+        paper: Option<String>,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value = "Label print job")]
@@ -222,6 +225,7 @@ fn run() -> Result<()> {
         Action::Submit {
             path,
             format,
+            paper,
             wait,
             title,
         } => {
@@ -229,13 +233,24 @@ fn run() -> Result<()> {
             let bytes = document::read_input(&path)?;
             let kind = engine::Client::new(&paths)?
                 .scope(|| document::DocumentKind::detect(&path, &bytes))?;
-            if kind == document::DocumentKind::Zpl && format.is_none() {
+            if kind == document::DocumentKind::Zpl && format.is_none() && paper.is_none() {
                 (Request::SubmitZpl { path, title }, wait)
             } else {
                 let snapshot: Snapshot = ipc::request(&paths, Request::Status)?.decode()?;
                 let mut settings = snapshot.settings;
                 if let Some(format) = format {
                     settings.format = format;
+                }
+                if let Some(paper) = paper {
+                    anyhow::ensure!(
+                        kind != document::DocumentKind::Design,
+                        "Designs use their own paper size"
+                    );
+                    settings.job_policy.paper = if paper == "fixed" {
+                        engine::protocol::PaperMode::Fixed
+                    } else {
+                        engine::protocol::PaperMode::Follow
+                    };
                 }
                 (
                     Request::SubmitDocument {

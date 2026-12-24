@@ -132,7 +132,13 @@ Select the target printer's resolution under **Page settings**, choose **ZPL** i
 
 To print data from your application, bind a field such as `{{name}}` to text or barcodes in **New design**. Choose **ZPL**, **TSPL/TSC**, **EPL2**, **CPCL** or **DPL** and select **Parameter preview** to enter field values or paste a JSON record. **Export print template…** saves a reusable file that Studio can also reopen for parameter preview. Bundle the resulting file with your application and fill each record using Labelize’s CLI, HTTP API or SDK. The shipping example uses the same order number as text, Code 128 and QR. [Editable shipping label](examples/print-templates/shipping.labelize.json) · [Application integration and language support](docs/print-templates.md)
 
-Opening an existing printer-language file shows its source and preview. The embedded Labelize engine determines which commands are supported. Studio expands ZPL `^PQ` copies once. Other languages use the engine's copy behavior.
+Opening an existing printer-language file shows its source and preview. The embedded Labelize engine determines which commands are supported. Labelize expands ZPL `^PQ` copies once. Other languages use the engine's copy behavior.
+
+Under **Page settings**, choose **Follow job** to use each page's declared width and height. A missing dimension inherits the last declaration in that job or uses the configured default. New EPL files use this mode. At 8 dots/mm, `q384` and `Q256,24` give a 48 × 32 mm label (384 × 256 pixels at 1×). The 24-dot gap stays outside the image.
+
+Choose **Fixed paper** for one size throughout the file. Content stays at its original coordinates. Review any clipping or media warnings before exporting. Existing drafts keep their saved paper behavior. A recent path without a draft opens as a new document. These choices never rewrite printer commands.
+
+**Jobs → Needs attention** lists paused jobs independently of recent activity. Check the affected pages and dimensions, preview again, then accept the warning for that output or cancel the job. A missing engine requires an update or restoration. A truncated binary field cannot be approved.
 
 | Shortcut | Action |
 | --- | --- |
@@ -150,7 +156,7 @@ Opening an existing printer-language file shows its source and preview. The embe
 
 Closing an edited tab offers **Save / Discard / Cancel**. Closing the window saves the workspace and leaves accepted output jobs running. On reopening, tabs, raw drafts (including incomplete fields), page selection, zoom, and export options are restored. Drafts autosave locally after one second; they do not overwrite source files or clear the unsaved indicator. If the source changes externally, saving offers a conflict prompt. Missing source files can be located again without losing the draft.
 
-The interface uses a compact sidebar below 1000 logical pixels and an inspector drawer with an overflow toolbar below 700. **Jobs** filters the latest 100 records; **Recent files** keeps 20 paths. Preview runs in one cancellable child process at a time and is bounded to 128 Mi pixels; exports retain the [job resource limits](docs/architecture.md#resource-limits-and-retention).
+The interface uses a compact sidebar below 1000 logical pixels and an inspector drawer with an overflow toolbar below 700. **Jobs** filters the entire history by state and searches the current page by name or ID. **Recent files** keeps 20 paths. Preview runs in one cancellable child process at a time and is bounded to 128 Mi pixels; exports retain the [job resource limits](docs/architecture.md#resource-limits-and-retention).
 
 ## How it works
 
