@@ -173,6 +173,31 @@ impl Store {
         Ok(job)
     }
 
+    fn interrupt_reception(&self, job: &mut JobRecord) -> Result<()> {
+        job.state = JobState::Failed;
+        job.transport_complete = false;
+        job.error = Some("Reception interrupted. Resubmit the original print job".into());
+        job.updated_at = Utc::now().to_rfc3339();
+        self.put_notice(job, Some("interrupted"))
+    }
+
+    /// Call under the admission gate after the IPP adapter has exited.
+    /// A live RAW transfer can still finish, regardless of its age.
+    pub fn interrupt_ipp_receptions(&self) -> Result<()> {
+        let receptions = self
+            .connection
+            .prepare("SELECT body FROM jobs WHERE state='\"receiving\"'")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for body in receptions {
+            let mut job: JobRecord = serde_json::from_str(&body)?;
+            if job.source.starts_with("ipp:") {
+                self.interrupt_reception(&mut job)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Startup owns admission and can fail unfinished streams. Subsequent
     /// scheduler sweeps must leave newly arriving RAW/IPP streams alone.
     pub fn recover(&self) -> Result<()> {
@@ -195,11 +220,7 @@ impl Store {
         for id in ids {
             let mut job = self.job(&id)?;
             if job.state == JobState::Receiving && startup {
-                job.state = JobState::Failed;
-                job.transport_complete = false;
-                job.error = Some("Reception interrupted. Resubmit the original print job".into());
-                job.updated_at = Utc::now().to_rfc3339();
-                self.put_notice(&mut job, Some("interrupted"))?;
+                self.interrupt_reception(&mut job)?;
                 continue;
             }
             if job.state == JobState::Queued && startup {

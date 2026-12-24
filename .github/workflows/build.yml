@@ -99,6 +99,9 @@ jobs:
       - run: cargo test -p labelize-studio-engine --release --locked
       - run: cargo test -p labelize-printer-core --release --locked
       - run: cargo test -p labelize-printer --lib --release --locked
+      - name: Check printer ownership and rollback with in-memory cmdlets
+        shell: powershell
+        run: ./scripts/test/windows-queue.ps1
       - run: python scripts/test/update-smoke.py --profile release
       - run: python scripts/test/smoke.py --profile release --skip-ipp
       - run: python scripts/package/collect-licenses.py

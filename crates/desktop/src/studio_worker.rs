@@ -10,7 +10,7 @@ use labelize_printer_core::{
         Client,
     },
     paths::{atomic_write, private_dir},
-    platform, AppPaths, JobRecord, Settings,
+    AppPaths, JobRecord, Settings,
 };
 use std::{
     fs,
@@ -177,7 +177,6 @@ impl PreparedExport {
             approved || self.review.is_none(),
             "Print warnings require confirmation"
         );
-        platform::ensure_daemon(paths)?;
         let identity = self.request.engine.clone();
         let digest = self.request.input_sha256.clone();
         self.request.approval = self.review.map(|r| r.key);

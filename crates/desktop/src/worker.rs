@@ -1,6 +1,6 @@
 use anyhow::Context;
 use labelize_printer_core::{
-    control, ipc, platform, AppPaths, Decision, JobFilter, Request, Settings, Snapshot, Store,
+    control, platform, AppPaths, Decision, JobFilter, Request, Settings, Snapshot, Store,
 };
 use std::{sync::mpsc, time::Duration};
 
@@ -147,8 +147,7 @@ fn execute(
         Work::Save(settings) => control::save(paths, settings)?,
         Work::Install(settings) => {
             control::save(paths, settings)?;
-            platform::ensure_daemon(paths)?;
-            return ipc::request(paths, Request::Install)
+            return platform::request_work(paths, Request::Install)
                 .and_then(|response| response.decode())
                 .context("输出设置已保存，打印机配置失败");
         }
@@ -156,14 +155,12 @@ fn execute(
             if let Some(settings) = settings {
                 control::save(paths, settings)?;
             }
-            platform::ensure_daemon(paths)?;
-            ipc::request(paths, Request::TestPrint)?.decode::<serde_json::Value>()?;
+            platform::request_work(paths, Request::TestPrint)?.decode::<serde_json::Value>()?;
         }
         Work::Acknowledge(through) => control::dismiss(paths, through)?,
         Work::Browse(..) => {}
         Work::Decide(id, revision, decision) => {
-            platform::ensure_daemon(paths)?;
-            ipc::request(
+            platform::request_work(
                 paths,
                 Request::Decide {
                     id,
@@ -174,12 +171,10 @@ fn execute(
             .decode::<serde_json::Value>()?;
         }
         Work::Retry(id) => {
-            platform::ensure_daemon(paths)?;
-            ipc::request(paths, Request::Retry { id })?.decode::<serde_json::Value>()?;
+            platform::request_work(paths, Request::Retry { id })?.decode::<serde_json::Value>()?;
         }
         Work::Remove => {
-            platform::ensure_daemon(paths)?;
-            return ipc::request(paths, Request::Uninstall)?.decode();
+            return platform::request_work(paths, Request::Uninstall)?.decode();
         }
     }
     session.read(paths, false)

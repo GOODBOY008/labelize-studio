@@ -3,7 +3,7 @@
 use crate::{
     engine, ipc,
     paths::{atomic_write, private_dir, sync_parent},
-    AppPaths, DocumentSubmission, JobRecord, JobState, Request, Store,
+    platform, AppPaths, DocumentSubmission, JobRecord, JobState, Request, Store,
 };
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -78,7 +78,7 @@ impl DocumentSubmission {
 
     pub fn send(&self, paths: &AppPaths) -> Result<JobRecord> {
         let send = || {
-            ipc::request(
+            platform::request_work(
                 paths,
                 Request::SubmitDocumentV2 {
                     submission: Box::new(self.clone()),

@@ -1,8 +1,52 @@
 # Acceptance record
 
-Updated 2026-11-25. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-24. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
+
+## Print lifecycle and optional printer (development checks, 2026-12-24)
+
+These checks compare Studio `60e261f` with a development build using the
+published [Labelize 1.15.0](https://github.com/GOODBOY008/labelize/releases/tag/v1.15.0)
+SDK. The Studio installer version is unchanged.
+
+| Check | Observation |
+| --- | --- |
+| Network and local media | The published arm64 server captured `q384` and `Q256,24` at 8 dots/mm as 384 × 256 pixels with 1,920 black pixels and byte-identical source. Studio followed the same job and matched both PNG pages after a second `q640`. Poppler reported 48 × 32 and 80 × 32 mm for both raster and vector PDF. The incomplete final page failed. Ordinary `/convert` retained its four size combinations in both rendering modes. |
+| Compatibility | All four old and new host/engine combinations retained a 480 × 320 compatible EPL canvas. Sixteen raster/vector comparisons of five printer languages, counted bitmap data and designs kept identical legacy PNG output across removal of the adapter's parser rules. |
+| Profile upgrade | [The two-build test](../scripts/test/profile-upgrade.py) used the published v0.6.1 binaries extracted from both macOS packages (arm64 and Intel via Rosetta) and the Debian 12 amd64 package. It verified blocked writes while a v1 owner was live, explicit shutdown, a consistent backup and four unchanged IDs. A matching receipt reconciled once. Truncated output stayed held. A legacy failure retried at 800 × 480, the explicit follow job at 384 × 256. The v1 process refused to reopen the upgraded database. |
+| Recovery | Repeated the ten delivery fault tests ten times on macOS arm64. They cover altered inputs and manifests, a simulated volume identity change, a missing folder, a collision, failed database writes and operator decisions. Killing a real renderer resumed all 100 pages under the original ID. A dedicated Debian tmpfs exercised an actual disk-full error and successful same-ID retry. |
+| Transport | The macOS and Debian smoke tests exercised normal RAW EOF, reset, timeout and non-retryable partial jobs, PWG and Apple raster copies, and a failed output. Get-Job-Attributes reported completion for successful jobs and abort for the failed delivery. Killing PAPPL with 1,001 newer history entries interrupted the old IPP reception while a concurrent RAW job completed. |
+| Desktop | On X11, closing the last window during a 20-page export exited cleanly and left one complete PDF from one attempt. The runner then stopped. On macOS arm64, X11 and nested Wayland, new and recent-only EPL profiles opened at 384 × 256. Reopening the path of a restored v1 tab kept 800 × 480. English and Chinese warning details, approval, cancellation and long destinations were inspected with 510 × 580 and 1180 × 800 X11 windows. |
+| Printer integration | An installed Debian 12 amd64 build verified its update receipt and resumed an enabled queue while keeping an ordinary profile offline. It refused to replace a same-name queue, rolled back a failed login registration, reconnected to its saved endpoint, processed two copies through CUPS and PAPPL, and retained history after removal. Windows GNU cross-build and NSIS extraction checks passed. PowerShell used in-memory printer cmdlets for ownership and rollback tests. |
+
+The two debug builds opened `examples/shipping-demo.zpl` in fresh profiles.
+We alternated build order and recorded medians on one Apple Silicon host.
+
+| Observation | Studio `60e261f` | Job-aware build |
+| --- | ---: | ---: |
+| macOS arm64, launch to two-page preview manifest (5 runs) | 0.729 s | 0.498 s |
+| macOS arm64, first CLI submission to saved PDF (5 runs) | 0.507 s | 0.680 s |
+| Debian 12 amd64 in Docker, launch to visible source text (7 runs) | 2.015 s | 2.093 s |
+| Same container, launch to first edit saved (7 runs) | 2.374 s | 2.438 s |
+
+The desktop test used Xvfb and software rendering. After one warmup for each
+build it waited for the source control, opened it, checked for visible text,
+inserted one space and saved. The temporary file had to match that edit
+byte for byte. The preview timing measures a file on disk, so it cannot
+predict when the editor is ready. These figures include startup and local
+I/O and are specific to the test environment.
+
+The old profile had a runner and two listeners at idle. The new ordinary
+profile had none, both before the first submission and two seconds after
+completion. In English and Chinese X11 sessions, a probe recorded no system
+queue lookup during launch, preview or output settings. Opening system
+printer settings triggered one lookup without starting a print service.
+
+Real Windows x64 ZDesigner printing, macOS login and system queue changes,
+native Linux login integration, physical volume replacement and power loss
+remain outside this development run. Earlier installer results below apply
+only to their stated versions.
 
 ## Platform modules and standalone updater
 

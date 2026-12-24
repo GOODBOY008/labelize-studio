@@ -428,10 +428,11 @@ impl PrinterApp {
             }
         }
         #[cfg(windows)]
-        if sync_form
-            || self.snapshot.as_ref().is_none_or(|previous| {
-                previous.platform.windows_drivers != snapshot.platform.windows_drivers
-            })
+        if (snapshot.settings.setup_complete || snapshot.platform != Default::default())
+            && (sync_form
+                || self.snapshot.as_ref().is_none_or(|previous| {
+                    previous.platform.windows_drivers != snapshot.platform.windows_drivers
+                }))
         {
             let drivers = &snapshot.platform.windows_drivers;
             if self
@@ -469,6 +470,9 @@ impl PrinterApp {
             self.focus.focus(window);
             self.scroll.set_offset(Point::default());
             self.notice = None;
+            if page == Page::Setup && !self.printer_enabled() {
+                self.send(Work::Refresh, cx);
+            }
             cx.notify();
         }
     }
@@ -485,6 +489,22 @@ impl PrinterApp {
         self.snapshot.is_some() && self.connection_error.is_none()
     }
 
+    fn printer_enabled(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.settings.setup_complete)
+    }
+    fn printer_ready(&self) -> bool {
+        self.connected()
+            && self.queue_installed()
+            && self.snapshot.as_ref().is_some_and(|s| {
+                if cfg!(windows) {
+                    s.raw_listening
+                } else {
+                    s.platform.ipp_running
+                }
+            })
+    }
     fn queue_installed(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.settings.setup_complete && snapshot.platform.queue_installed
@@ -540,7 +560,11 @@ impl PrinterApp {
         }
         #[cfg(windows)]
         {
-            self.draft.windows_driver.is_some()
+            self.draft.windows_driver.as_ref().is_some_and(|driver| {
+                self.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.platform.windows_drivers.contains(driver))
+            })
         }
         #[cfg(not(windows))]
         true
@@ -652,7 +676,7 @@ impl PrinterApp {
     }
 
     fn confirm_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.connected() || !self.queue_installed() {
+        if self.busy() || !self.connected() || !self.printer_enabled() {
             return;
         }
         self.modal = true;
@@ -752,11 +776,13 @@ impl PrinterApp {
             );
         }
         nav = nav.child(div().flex_1());
-        let ready = self.queue_installed() && self.connected();
+        let ready = self.printer_ready();
         let status = self.text(if ready {
             Text::PrinterReady
-        } else {
+        } else if self.printer_enabled() {
             Text::PrinterNotReady
+        } else {
+            Text::PrinterOff
         });
         nav = nav
             .child(
@@ -969,27 +995,33 @@ impl PrinterApp {
                         self.text(Text::MediaDescription)
                     }),
             )
-            .child(
-                button_row().child(
-                    choice_button("autostart", self.draft.autostart)
-                        .outline()
-                        .label(if self.draft.autostart {
-                            self.text(Text::AutostartOn)
-                        } else {
-                            self.text(Text::AutostartOff)
-                        })
-                        .disabled(disabled)
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.draft.autostart = !app.draft.autostart;
-                            cx.notify();
-                        })),
-                ),
-            )
+            .when(self.page == Page::Setup || self.printer_enabled(), |form| {
+                form.child(
+                    button_row().child(
+                        choice_button("autostart", self.draft.autostart)
+                            .outline()
+                            .label(if self.draft.autostart {
+                                self.text(Text::AutostartOn)
+                            } else {
+                                self.text(Text::AutostartOff)
+                            })
+                            .disabled(disabled)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.draft.autostart = !app.draft.autostart;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
     }
 
     fn setup(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let backend = if self.connected() {
-            self.text(Text::Connected)
+        let backend = if self.connected() && !self.printer_enabled() {
+            self.text(Text::LocalExports)
+        } else if self.printer_ready() {
+            self.text(Text::PrinterReady)
+        } else if self.printer_enabled() {
+            self.text(Text::PrinterNotReady)
         } else if self.connection_error.is_some() {
             self.text(Text::Disconnected)
         } else {
@@ -1008,7 +1040,11 @@ impl PrinterApp {
                     .items_center()
                     .child(badge(
                         backend,
-                        if self.connected() { 0x17603d } else { MUTED },
+                        if self.printer_ready() {
+                            0x17603d
+                        } else {
+                            MUTED
+                        },
                     ))
                     .child(badge(queue, MUTED))
                     .child(self.refresh_button(cx)),
@@ -1079,7 +1115,15 @@ impl PrinterApp {
             .gap_4()
             .min_w_0()
             .child(self.form(compact, cx))
-            .when(self.queue_installed(), |this| {
+            .when(!self.printer_enabled(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(self.text(Text::LocalExportHint)),
+                )
+            })
+            .when(self.printer_enabled(), |this| {
                 this.child(
                     card(compact)
                         .child(section_title(self.text(Text::SystemQueue)))
@@ -1617,7 +1661,7 @@ impl PrinterApp {
                             .primary()
                             .label(if self.activity == Some(Activity::Install) {
                                 self.text(Text::Configuring)
-                            } else if self.queue_installed() {
+                            } else if self.printer_enabled() {
                                 self.text(Text::RepairPrinter)
                             } else {
                                 self.text(Text::AddPrinter)

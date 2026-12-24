@@ -166,7 +166,16 @@ fn main() -> anyhow::Result<()> {
         ]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // The X11 close callback still holds a mutable platform
+                // borrow. Quit from the next foreground task after it returns.
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
             }
         })
         .detach();

@@ -3,6 +3,8 @@ use super::Text;
 // Match complete diagnostic messages from the printer engine and document workers.
 pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
     Some(match message {
+        "Printer registration could not be verified. Repair the printer in Settings."=> Text::PrinterRepairRequired,
+        "A different printer already uses the LabelizePrinter queue name" =>Text::DifferentPrinter,
         "Input changed after acceptance" | "Input changed during rendering" => Text::InputChangedAfterAcceptance,
         "The saved output folder is unavailable" | "The output volume changed" => Text::OutputUnavailable,
         "Rendering was interrupted again. Review the job before retrying" => Text::RetryInterrupted,

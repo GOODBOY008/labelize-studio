@@ -33,6 +33,15 @@ pub(super) fn diagnostics(paths: &AppPaths, status: &mut PlatformStatus) {
     }
 }
 
+pub(super) fn has_managed_queue(settings: &Settings) -> Result<bool> {
+    Ok(checked(
+        powershell_script("windows/install-queue.ps1")?
+            .arg("-ProbePort")
+            .arg(settings.raw_port.to_string()),
+    )
+    .is_ok())
+}
+
 pub(super) fn install_queue(paths: &AppPaths, settings: &Settings) -> Result<()> {
     ensure!(
         settings
@@ -51,8 +60,15 @@ pub(super) fn install_queue(paths: &AppPaths, settings: &Settings) -> Result<()>
     Ok(())
 }
 
-pub(super) fn uninstall_queue() -> Result<()> {
-    checked(powershell_script("windows/install-queue.ps1")?.arg("-Remove"))?;
+pub(super) fn uninstall_queue(paths: &AppPaths, settings: &Settings) -> Result<()> {
+    let config = paths.root.join("install.json");
+    atomic_write(&config, &serde_json::to_vec(settings)?)?;
+    checked(
+        powershell_script("windows/install-queue.ps1")?
+            .arg("-ConfigPath")
+            .arg(config)
+            .arg("-Remove"),
+    )?;
     Ok(())
 }
 
