@@ -408,7 +408,23 @@ fn run() -> Result<()> {
     if matches!(request, Request::Watch) {
         let startup = platform::startup_lock(&paths)?;
         fs2::FileExt::lock_exclusive(&startup)?;
-        let mut stream = interprocess::local_socket::Stream::connect(ipc::endpoint(&paths)?)?;
+        let mut stream = match interprocess::local_socket::Stream::connect(ipc::endpoint(&paths)?) {
+            Ok(stream) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                // A fast local export may have finished and closed its pipe
+                // before this client launched. Read history without waking it.
+                let last = control::LocalSession::default().read(&paths, false)?;
+                drop(startup);
+                println!("{}", serde_json::to_string(&Response::success(last))?);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         drop(startup);
         ipc::write_json(
             &mut stream,

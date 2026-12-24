@@ -109,7 +109,7 @@ To export a host-filled template, run `target/debug/labelize-printer-daemon expo
 | --- | --- |
 | `settings` | Print settings as JSON. |
 | `settings --file config.json` | Validate and save settings for new jobs. |
-| `watch` | Stream snapshots from a running service. A local export runner sends one last snapshot on drain and closes the stream. |
+| `watch` | Stream snapshots from a running service. A local runner sends a final snapshot on drain and closes the stream. An offline profile returns one stored snapshot without starting a runner. |
 | `refresh` | Detect installed drivers, queues, and platform state again. |
 | `install` | Register or repair the local printer and configured login service. |
 | `uninstall` | Remove the queue and the current user's login service. |
