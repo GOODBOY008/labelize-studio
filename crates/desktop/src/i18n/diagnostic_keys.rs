@@ -3,6 +3,12 @@ use super::Text;
 // Match complete diagnostic messages from the printer engine and document workers.
 pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
     Some(match message {
+        "Input changed after acceptance" | "Input changed during rendering" => Text::InputChangedAfterAcceptance,
+        "The saved output folder is unavailable" | "The output volume changed" => Text::OutputUnavailable,
+        "Rendering was interrupted again. Review the job before retrying" => Text::RetryInterrupted,
+        "This paper mode requires a newer Labelize engine" => Text::NewerEngineRequired,
+        "Engine changed. Refresh the preview before exporting" => Text::ChangedEnginePreview,
+        "Verify delivery of the interrupted legacy job" | "Cannot verify the previous delivery" => Text::MissingDeliveryEvidence,
         labelize_printer_core::document::UnsupportedBarTender::GUIDANCE => Text::BarTenderExport,
         "Missing required value" => Text::DiagnosticMissingValue,
         "Empty barcode value" => Text::DiagnosticEmptyBarcode,

@@ -5,7 +5,10 @@ use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs, path::Path, time::Duration};
 
+mod recovery;
+
 pub struct Store {
+    selected_engine: Option<crate::engine::protocol::Identity>,
     connection: Connection,
     pub paths: AppPaths,
 }
@@ -101,6 +104,7 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
         actual == version,
         "Unexpected database schema during upgrade"
     );
+    tx.execute_batch(recovery::NOTICES)?;
     if version == 0 {
         tx.execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
             CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, created TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -129,9 +133,16 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
             if job.state == JobState::Processing {
                 // A v1 worker could have published output without leaving a
                 // database receipt. Never infer non-delivery from a missing file.
-                job.state = JobState::Held;
-                job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
-                job.error = Some("Verify delivery of the interrupted legacy job".into());
+                recovery::legacy(paths, &mut job);
+                recovery::notify(
+                    &tx,
+                    &job,
+                    Some(if job.state == JobState::Saved {
+                        "reconciled"
+                    } else {
+                        "verify"
+                    }),
+                )?;
             }
             tx.execute(
                 "UPDATE jobs SET body=?1,state=?2 WHERE id=?3",
@@ -181,7 +192,19 @@ impl Store {
         if version != 2 {
             migrate(&mut connection, &paths, version)?;
         }
-        Ok(Self { connection, paths })
+        connection.execute_batch(recovery::NOTICES)?;
+        Ok(Self {
+            connection,
+            paths,
+            selected_engine: None,
+        })
+    }
+
+    /// Admission can use the already-probed identity even while a new engine
+    /// waits for existing leases. It never waits behind a long-running render.
+    pub fn with_engine(mut self, identity: Option<crate::engine::protocol::Identity>) -> Self {
+        self.selected_engine = identity;
+        self
     }
 
     pub fn settings(&self) -> Result<Settings> {
@@ -202,6 +225,28 @@ impl Store {
     /// A stale worker, retry or confirmation may not overwrite a newer
     /// decision. Persist the indexed state and the record in a single write.
     pub fn put(&self, job: &mut JobRecord) -> Result<()> {
+        self.put_notice(job, None)
+    }
+    pub(crate) fn put_notice(&self, job: &mut JobRecord, notice: Option<&str>) -> Result<()> {
+        if job.state == JobState::Queued && job.transport_complete {
+            job.lifecycle
+                .target
+                .get_or_insert_with(|| delivery::Target::capture(&job.settings.output_dir));
+            if job.engine.as_ref().is_some_and(|e| e.supports_jobs())
+                && !matches!(
+                    job.input,
+                    PrintJobInput::LabelFile {
+                        language: document::DocumentKind::Design,
+                        ..
+                    }
+                )
+            {
+                job.settings
+                    .job_policy
+                    .clock_unix_ms
+                    .get_or_insert_with(|| Utc::now().timestamp_millis());
+            }
+        }
         if job.state == JobState::Queued
             && job.transport_complete
             && job.lifecycle.input_sha256.is_none()
@@ -211,20 +256,23 @@ impl Store {
         let expected = job.lifecycle.revision;
         job.lifecycle.revision = expected.checked_add(1).context("Job revision exhausted")?;
         let write = (|| -> Result<()> {
+            let tx = self.connection.unchecked_transaction()?;
             let state = serde_json::to_string(&job.state)?;
             let body = serde_json::to_string(job)?;
             if expected == 0 {
-                self.connection.execute(
+                tx.execute(
                     "INSERT INTO jobs(id,state,created,body,revision) VALUES(?1,?2,?3,?4,1)",
                     params![job.id, state, job.created_at, body],
                 )?;
             } else {
-                let changed = self.connection.execute(
+                let changed = tx.execute(
                     "UPDATE jobs SET state=?1,body=?2,revision=revision+1 WHERE id=?3 AND revision=?4",
                     params![state, body, job.id, expected],
                 )?;
                 ensure!(changed == 1, "Job changed while handling this request");
             }
+            recovery::notify(&tx, job, notice)?;
+            tx.commit()?;
             Ok(())
         })();
         if write.is_err() {
@@ -310,38 +358,6 @@ impl Store {
         self.put(job)
     }
 
-    pub fn decide(&self, id: &str, revision: u64, decision: Decision) -> Result<JobRecord> {
-        let mut job = self.job(id)?;
-        ensure!(
-            job.lifecycle.revision == revision && job.state == JobState::Held,
-            "This job has changed. Refresh its details"
-        );
-        match (job.lifecycle.hold, decision) {
-            (Some(HoldReason::Approval), Decision::Approve) => {
-                let key = job
-                    .lifecycle
-                    .warning_key
-                    .as_deref()
-                    .context("Missing warning key")?;
-                ensure!(
-                    !job.lifecycle.warnings.is_empty() && job.transport_complete,
-                    "Missing warnings or input"
-                );
-                job.lifecycle.approval = Some(key.to_owned());
-                job.state = JobState::Queued;
-            }
-            (Some(HoldReason::Approval | HoldReason::Dependency), Decision::Cancel) => {
-                job.state = JobState::Cancelled;
-            }
-            _ => bail!("This decision does not apply to the current hold"),
-        }
-        job.lifecycle.hold = None;
-        job.error = None;
-        job.updated_at = Utc::now().to_rfc3339();
-        self.put(&mut job)?;
-        Ok(job)
-    }
-
     pub fn queued(&self) -> Result<Option<JobRecord>> {
         let body: Option<String> = self
             .connection
@@ -396,7 +412,11 @@ impl Store {
                 version: 2,
                 ..Lifecycle::default()
             },
-            engine: None,
+            engine: if matches!(input, PrintJobInput::RasterPages { .. }) {
+                None
+            } else {
+                self.selected_engine.clone()
+            },
             id,
             title: title.chars().take(200).collect(),
             source: source.into(),
@@ -514,7 +534,7 @@ impl Store {
             JobState::Receiving,
         )?;
         job.settings = settings;
-        job.engine = engine;
+        job.engine = engine.or(job.engine);
         let result = (|| -> Result<()> {
             copy_bounded(
                 path,
@@ -709,77 +729,9 @@ impl Store {
             bail!("Incomplete transport: resubmit the original print job");
         }
         let mut job = job;
-        job.engine = None;
-        job.lifecycle.approval = None;
-        job.lifecycle.warning_key = None;
-        job.lifecycle.warnings.clear();
-        job.state = JobState::Queued;
-        job.updated_at = Utc::now().to_rfc3339();
-        job.error = None;
+        self.reset_retry(&mut job);
         self.put(&mut job)?;
         Ok(job)
-    }
-    pub fn recover(&self) -> Result<()> {
-        self.recover_matching(true)
-    }
-    pub fn recover_workers(&self) -> Result<()> {
-        self.recover_matching(false)
-    }
-    fn recover_matching(&self, startup: bool) -> Result<()> {
-        // A renderer may outlive its scheduler. Retry locked attempts on
-        // later scheduling passes, but never interrupt live receptions.
-        let query = if startup {
-            "SELECT id FROM jobs WHERE state IN ('\"processing\"','\"committing\"','\"receiving\"')"
-        } else {
-            "SELECT id FROM jobs WHERE state IN ('\"processing\"','\"committing\"')"
-        };
-        let ids = self
-            .connection
-            .prepare(query)?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for id in ids {
-            let mut job = self.job(&id)?;
-            if startup && job.state == JobState::Receiving {
-                self.transition(
-                    &id,
-                    JobState::Failed,
-                    Some("Reception interrupted. Resubmit the original print job".into()),
-                )?;
-                continue;
-            }
-            let _guard = match delivery::JobLock::try_acquire(&self.paths, &id) {
-                Ok(Some(guard)) => guard,
-                Ok(None) => continue,
-                Err(error) => {
-                    job.state = JobState::Held;
-                    job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
-                    job.error = Some(format!("Cannot verify the previous delivery. {error:#}"));
-                    self.put(&mut job)?;
-                    continue;
-                }
-            };
-            job = self.job(&id)?;
-            if job.state == JobState::Committing {
-                self.reconcile_commit(&mut job)?;
-            } else if job.state == JobState::Processing {
-                if job.attempt().is_ok() && job.lifecycle.intent.is_none() {
-                    if let Err(error) = job.verify_input(&self.paths) {
-                        job.state = JobState::Failed;
-                        job.error = Some(format!("Cannot resume print job. {error:#}"));
-                    } else {
-                        job.state = JobState::Queued;
-                        job.error = None;
-                    }
-                } else {
-                    job.state = JobState::Held;
-                    job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
-                }
-                job.updated_at = Utc::now().to_rfc3339();
-                self.put(&mut job)?;
-            }
-        }
-        Ok(())
     }
 }
 

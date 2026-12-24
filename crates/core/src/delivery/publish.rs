@@ -31,10 +31,7 @@ pub(super) fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub(super) fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
     let wide = |p: &Path| -> io::Result<Vec<u16>> {
         let mut v: Vec<_> = p.as_os_str().encode_wide().collect();
         if v.contains(&0) {
@@ -45,7 +42,6 @@ pub(super) fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
     };
     let old = wide(from)?;
     let new = wide(to)?;
-    const MOVEFILE_WRITE_THROUGH: u32 = 8;
     // SAFETY: The buffers contain valid terminated Windows paths. No
     // REPLACE_EXISTING or COPY_ALLOWED flag is supplied.
     if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {

@@ -231,6 +231,10 @@ pub struct Lifecycle {
     pub warnings: Vec<crate::approval::Notice>,
     /// A random token binds a child to the specific attempt that started it.
     pub attempt: Option<String>,
+    pub automatic_retries: u32,
+    pub delivery_generation: u32,
+    pub target: Option<crate::delivery::Target>,
+    pub decisions: Vec<DecisionRecord>,
     pub intent: Option<CommitIntent>,
     pub warning_key: Option<String>,
     pub approval: Option<String>,
@@ -319,6 +323,8 @@ pub struct PlatformStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub notices: RecoverySummary,
     pub version: String,
     #[serde(default)]
     pub engine: Option<crate::engine::Status>,
@@ -352,6 +358,33 @@ pub enum JobFilter {
 pub enum Decision {
     Approve,
     Cancel,
+    /// The operator restored the saved engine or destination.
+    ResumeOriginal,
+    /// User-initiated retry with the currently selected engine.
+    RetryCurrent,
+    ConfirmDelivered,
+    Reissue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub at: String,
+    pub decision: Decision,
+    pub attempt: Option<String>,
+    pub engine: Option<crate::engine::protocol::Identity>,
+    pub previous_intent: Option<CommitIntent>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RecoverySummary {
+    pub through: u64,
+    pub resumed: usize,
+    pub reconciled: usize,
+    pub interrupted: usize,
+    pub approval: usize,
+    pub verify: usize,
+    pub dependency: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -365,6 +398,9 @@ pub struct JobList {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
+    AcknowledgeNotices {
+        through: u64,
+    },
     EngineStatus,
     ActivateEngine {
         package_id: String,

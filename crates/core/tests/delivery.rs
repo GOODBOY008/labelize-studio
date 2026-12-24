@@ -166,35 +166,260 @@ fn missing_or_inconsistent_delivery_is_never_replayed() -> Result<()> {
 }
 
 #[test]
-fn an_unreadable_legacy_input_releases_the_front_of_the_queue() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let paths = AppPaths::new(tmp.path().join("profile"))?;
-    let store = Store::open(paths.clone())?;
-    store.save_settings(&Settings {
-        output_dir: tmp.path().join("out"),
-        ..Default::default()
-    })?;
-    let input = tmp.path().join("label.zpl");
-    fs::write(&input, b"^XA^FO4,4^GB4,4,1^FS^XZ")?;
-    let mut first = store.import_zpl(&input, "old input", "test")?;
-    first.lifecycle.input_sha256 = None;
-    let db = rusqlite::Connection::open(paths.database())?;
-    db.execute(
-        "UPDATE jobs SET body=?1, created='0' WHERE id=?2",
-        rusqlite::params![serde_json::to_string(&first)?, first.id],
+fn restart_preserves_engine_and_settings_and_is_bounded_after_repeated_crashes() -> Result<()> {
+    let (_tmp, store, mut job, guard) = claimed(OutputFormat::Pdf)?;
+    output::prepare(&store, &guard, &mut job)?;
+    let prior = job.attempt()?.to_owned();
+    let staged = job.staging()?;
+    store.recover()?;
+    assert_eq!(store.job(&job.id)?.state, JobState::Processing);
+    drop(guard);
+    store.recover_workers()?;
+    let mut queued = store.job(&job.id)?;
+    assert_eq!(queued.settings, job.settings);
+    assert_eq!(queued.engine, job.engine);
+    assert!(queued.engine.is_some());
+    assert_eq!(queued.state, JobState::Queued);
+    assert!(!staged.exists());
+    assert_eq!(store.notices()?.resumed, 1);
+    let notification = store.notices()?.through;
+    store.claim(&mut queued)?;
+    assert_ne!(queued.attempt()?, prior);
+    store.attempt_failed(&job, "stale process".into())?;
+    assert_eq!(store.job(&job.id)?, queued);
+    store.recover_workers()?;
+    let held = store.job(&job.id)?;
+    assert_eq!(held.lifecycle.hold, Some(HoldReason::Dependency));
+    assert_eq!(held.attempts, 2);
+    store.acknowledge_notices(notification)?;
+    assert_eq!(store.notices()?.dependency, 1);
+    store.acknowledge_notices(store.notices()?.through)?;
+    store.recover()?;
+    assert_eq!(store.notices()?.through, 0);
+    let resumed = store.decide(
+        &held.id,
+        held.lifecycle.revision,
+        labelize_printer_core::Decision::ResumeOriginal,
     )?;
-    fs::remove_file(paths.job_dir(&first.id)?.join("input.zpl"))?;
-    let later = store.import_zpl(&input, "later", "test")?;
-    let mut selected = store.queued()?.unwrap();
-    assert_eq!(selected.id, first.id);
-    assert!(store.claim(&mut selected).is_err());
-    let failed = store.job(&first.id)?;
-    assert_eq!(failed.state, JobState::Failed);
-    assert!(failed.error.is_some());
-    assert_eq!(failed.attempts, 0);
-    assert_eq!(store.queued()?.unwrap().id, later.id);
-    output::render_job(&paths, &later)?;
-    assert_eq!(store.job(&later.id)?.state, JobState::Saved);
-    assert!(!store.has_active_jobs()?);
+    assert_eq!(resumed.engine, job.engine);
+    assert_eq!(resumed.lifecycle.automatic_retries, 0);
+    Ok(())
+}
+
+#[test]
+fn manual_verification_records_the_decision_and_reissue_never_overwrites() -> Result<()> {
+    use labelize_printer_core::Decision;
+    for decision in [Decision::Reissue, Decision::ConfirmDelivered] {
+        let (_tmp, store, mut job, guard) = claimed(OutputFormat::Pdf)?;
+        output::prepare(&store, &guard, &mut job)?;
+        guard.record_intent(&store, &mut job)?;
+        guard.publish(&store, &job)?;
+        let previous = OutputReceipt::committed(&job)?;
+        fs::remove_file(job.destination()?.join(RECEIPT))?;
+        let bytes = fs::read(&previous.files[0])?;
+        drop(guard);
+        store.recover()?;
+        assert_eq!(store.notices()?.verify, 1);
+        let held = store.job(&job.id)?;
+        let revision = held.lifecycle.revision;
+        for other in [
+            Decision::Cancel,
+            Decision::Approve,
+            Decision::ResumeOriginal,
+            Decision::RetryCurrent,
+        ] {
+            assert!(store.decide(&job.id, revision, other).is_err());
+        }
+        let resolved = store.decide(&job.id, revision, decision)?;
+        assert!(store.decide(&job.id, revision, decision).is_err());
+        let history = &resolved.lifecycle.decisions[0];
+        assert_eq!(history.previous_intent, job.lifecycle.intent);
+        assert_eq!(history.decision, decision);
+        assert_eq!(store.notices()?.verify, 0);
+        if decision == Decision::Reissue {
+            assert_eq!(resolved.state, JobState::Queued);
+            assert_ne!(resolved.destination()?, job.destination()?);
+            let receipt = output::render_job(&store.paths, &resolved)?;
+            assert_eq!(receipt.attempt_number, 2);
+            assert_ne!(receipt.files, previous.files);
+        } else {
+            assert_eq!(resolved.state, JobState::Saved);
+            assert_eq!(resolved.attempts, 1);
+            assert_eq!(resolved.page_count, 3);
+            assert!(resolved.output_files.is_empty());
+        }
+        assert_eq!(fs::read(&previous.files[0])?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_folder_changed_input_and_unavailable_engine_pause_separately() -> Result<()> {
+    use labelize_printer_core::Decision;
+    for issue in ["folder", "input", "engine"] {
+        let (_tmp, store, mut job, guard) = claimed(OutputFormat::Pdf)?;
+        let dir = &job.settings.output_dir.clone();
+        if issue == "engine" {
+            job.engine.as_mut().unwrap().revision += 123;
+        } else if issue == "folder" {
+            fs::create_dir(dir)?;
+            job.lifecycle.target = Some(labelize_printer_core::delivery::Target::capture(dir));
+            fs::remove_dir(dir)?;
+        } else {
+            fs::write(store.paths.job_dir(&job.id)?.join("input.zpl"), b"changed")?;
+        }
+        store.put(&mut job)?;
+        assert!(output::prepare(&store, &guard, &mut job).is_err());
+        drop(guard);
+        let paused = store.job(&job.id)?;
+        assert_eq!(
+            paused.lifecycle.hold,
+            Some(HoldReason::Dependency),
+            "{issue}"
+        );
+        assert!(store.queued()?.is_none());
+        assert!(!dir.exists());
+        if issue == "engine" {
+            let queued =
+                store.decide(&job.id, paused.lifecycle.revision, Decision::RetryCurrent)?;
+            let saved = output::render_job(&store.paths, &queued)?;
+            assert_ne!(saved.engine, paused.engine);
+        } else {
+            assert!(store
+                .decide(&job.id, paused.lifecycle.revision, Decision::ResumeOriginal)
+                .is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_delivery_requires_original_receipt_and_complete_files() -> Result<()> {
+    for (format, fault) in [
+        (OutputFormat::Pdf, "intact"),
+        (OutputFormat::Png, "intact"),
+        (OutputFormat::Png, "truncated"),
+        (OutputFormat::Pdf, "truncated"),
+        (OutputFormat::Pdf, "disagreement"),
+        (OutputFormat::Png, "missing"),
+    ] {
+        let (_tmp, store, mut job, guard) = claimed(format)?;
+        output::prepare(&store, &guard, &mut job)?;
+        guard.record_intent(&store, &mut job)?;
+        guard.publish(&store, &job)?;
+        let receipt = OutputReceipt::committed(&job)?;
+        let paths = store.paths.clone();
+        drop(guard);
+        drop(store);
+        // Reproduce the v1 crash gap after the whole directory was published
+        // but before the scheduler could persist its final bookkeeping.
+        let old = serde_json::json!({
+            "job_id": job.id, "engine": job.engine,
+            "page_count": receipt.page_count, "files": receipt.files,
+        });
+        fs::write(job.destination()?.join(RECEIPT), serde_json::to_vec(&old)?)?;
+        let last = receipt.files.last().unwrap();
+        match fault {
+            "truncated" => fs::OpenOptions::new().write(true).open(last)?.set_len(12)?,
+            "missing" => fs::remove_file(last)?,
+            "disagreement" => {
+                let mut copy = old.clone();
+                copy["page_count"] = 4.into();
+                fs::write(
+                    paths.job_dir(&job.id)?.join("receipt.json"),
+                    serde_json::to_vec(&copy)?,
+                )?;
+            }
+            _ => (),
+        }
+        let db = rusqlite::Connection::open(paths.database())?;
+        db.execute_batch("ALTER TABLE jobs DROP COLUMN revision; PRAGMA user_version=1;")?;
+        let mut body = serde_json::to_value(&job)?;
+        body.as_object_mut().unwrap().remove("lifecycle");
+        body["state"] = "processing".into();
+        db.execute(
+            "UPDATE jobs SET state=?1,body=?2",
+            ["\"processing\"", &body.to_string()],
+        )?;
+        drop(db);
+        let store = Store::open(paths)?;
+        store.recover()?;
+        store.recover()?;
+        let migrated = store.job(&job.id)?;
+        assert_eq!(migrated.attempts, 1);
+        assert_eq!(fs::read_dir(&job.settings.output_dir)?.count(), 1);
+        assert!(store.queued()?.is_none());
+        if fault == "intact" {
+            assert_eq!(migrated.state, JobState::Saved);
+            assert_eq!(migrated.output_files, receipt.files);
+            assert_eq!(store.notices()?.reconciled, 1);
+        } else {
+            assert_eq!(migrated.lifecycle.hold, Some(HoldReason::VerifyDelivery));
+            assert_eq!(store.notices()?.verify, 1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recovery_does_not_write_to_a_replaced_volume() -> Result<()> {
+    let (_tmp, store, mut job, guard) = claimed(OutputFormat::Pdf)?;
+    let dir = &job.settings.output_dir.clone();
+    fs::create_dir(dir)?;
+    let mut captured = serde_json::to_value(labelize_printer_core::delivery::Target::capture(dir))?;
+    captured["device"] = (captured["device"].as_u64().unwrap() ^ 1).into();
+    job.lifecycle.target = Some(serde_json::from_value(captured)?);
+    store.put(&mut job)?;
+    assert!(output::prepare(&store, &guard, &mut job).is_err());
+    drop(guard);
+    store.recover()?;
+    assert_eq!(
+        store.job(&job.id)?.lifecycle.hold,
+        Some(HoldReason::Dependency)
+    );
+    assert_eq!(fs::read_dir(dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_legacy_input_releases_the_front_of_the_queue() -> Result<()> {
+    for startup in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        store.save_settings(&Settings {
+            output_dir: tmp.path().join("out"),
+            ..Default::default()
+        })?;
+        let input = tmp.path().join("label.zpl");
+        fs::write(&input, b"^XA^FO4,4^GB4,4,1^FS^XZ")?;
+        let mut first = store.import_zpl(&input, "old input", "test")?;
+        first.lifecycle.input_sha256 = None;
+        let db = rusqlite::Connection::open(paths.database())?;
+        db.execute(
+            "UPDATE jobs SET body=?1, created='0' WHERE id=?2",
+            rusqlite::params![serde_json::to_string(&first)?, first.id],
+        )?;
+        fs::remove_file(paths.job_dir(&first.id)?.join("input.zpl"))?;
+        let later = store.import_zpl(&input, "later", "test")?;
+        let mut selected = store.queued()?.unwrap();
+        assert_eq!(selected.id, first.id);
+        if startup {
+            store.recover()?;
+            assert_eq!(store.notices()?.interrupted, 1);
+            assert!(store.retry(&first.id).is_err());
+        } else {
+            assert!(store.claim(&mut selected).is_err());
+        }
+        let failed = store.job(&first.id)?;
+        assert_eq!(failed.state, JobState::Failed);
+        assert!(failed.error.is_some());
+        assert_eq!(failed.attempts, 0);
+        assert_eq!(store.queued()?.unwrap().id, later.id);
+        output::render_job(&paths, &store.job(&later.id)?)?;
+        assert_eq!(store.job(&later.id)?.state, JobState::Saved);
+        assert!(!store.has_active_jobs()?);
+    }
     Ok(())
 }

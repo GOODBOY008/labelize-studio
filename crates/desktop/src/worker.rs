@@ -23,6 +23,7 @@ pub enum Work {
     Test(Option<Settings>),
     Retry(String),
     Browse(JobFilter, usize),
+    Acknowledge(u64),
     Decide(String, u64, Decision),
     Remove,
 }
@@ -35,7 +36,7 @@ impl Work {
             Self::Install(_) => Activity::Install,
             Self::Test(_) => Activity::Test,
             Self::Retry(_) => Activity::Retry,
-            Self::Browse(..) => Activity::Browse,
+            Self::Browse(..) | Self::Acknowledge(_) => Activity::Browse,
             Self::Decide(..) => Activity::Decide,
             Self::Remove => Activity::Remove,
         }
@@ -155,6 +156,10 @@ fn execute(paths: &AppPaths, work: Work) -> anyhow::Result<Snapshot> {
                 save(paths, settings)?;
             }
             ipc::request(paths, Request::TestPrint)?.decode::<serde_json::Value>()?;
+        }
+        Work::Acknowledge(through) => {
+            ipc::request(paths, Request::AcknowledgeNotices { through })?
+                .decode::<serde_json::Value>()?;
         }
         Work::Browse(..) => {}
         Work::Decide(id, revision, decision) => {
