@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod job;
 mod renderer;
+pub use job::render_job;
 pub use renderer::{
     check_input_format, detect, parse, preview, render, vector_pdf, UnsupportedBarTender,
 };

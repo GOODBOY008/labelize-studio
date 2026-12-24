@@ -34,19 +34,30 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def adapter_revision(candidate, requested):
+    revisions = json.loads((ROOT / 'crates/engine/adapter-revisions.json').read_text())
+    minimum = revisions.get(candidate, 1)
+    revision = minimum if requested is None else requested
+    if not minimum <= revision <= 99999:
+        raise ValueError(f'Expected adapter revision {minimum} to 99999 for {candidate}')
+    return revision
+
+
 def discover(args):
     if args.locked:
         with (ROOT / 'crates/engine/Cargo.toml').open('rb') as source:
             pin = tomllib.load(source)['dependencies']['labelize']['version']
         if not pin.startswith('='):
             raise ValueError('Expected an exact Labelize version')
-        write_outputs(version(pin[1:]), args.revision, True)
+        candidate = version(pin[1:])
+        write_outputs(candidate, adapter_revision(candidate, args.revision), True)
         return
     upstream = api('GOODBOY008/labelize/releases/' + ('tags/v' + version(args.version) if args.version else 'latest'))
     candidate = version(upstream['tag_name'].removeprefix('v'))
     if upstream['draft'] or upstream['prerelease']:
         raise ValueError('Only stable Labelize releases can be packaged')
-    tag = f'engine-p1-v{candidate}-r{args.revision}'
+    revision = adapter_revision(candidate, args.revision)
+    tag = f'engine-p1-v{candidate}-r{revision}'
     try:
         existing = api('GOODBOY008/labelize-studio/releases/tags/' + tag)
         needed = existing['draft']
@@ -64,7 +75,7 @@ def discover(args):
         if error.code != 404:
             raise
         needed = False
-    write_outputs(candidate, args.revision, needed)
+    write_outputs(candidate, revision, needed)
 
 
 def write_outputs(candidate, revision, needed):
@@ -101,7 +112,14 @@ def package(args):
         identity = json.loads(info.read_text())
     if identity['protocol'] != 1 or not all(v in identity['design_versions'] for v in range(1, 5)):
         raise ValueError('Incompatible runtime metadata')
-    version(identity['labelize_version'])
+    required = {'detect', 'render', 'vector_pdf', 'preview', 'design_zpl', 'export_template',
+                'job_media_v1', 'job_diagnostics_v1'}
+    if not required.issubset(identity['capabilities']):
+        raise ValueError('Engine does not implement the job protocol')
+    with (ROOT / 'crates/engine/Cargo.toml').open('rb') as stream:
+        pinned = tomllib.load(stream)['dependencies']['labelize']['version']
+    if pinned != '=' + version(identity['labelize_version']):
+        raise ValueError('Engine identity differs from pinned SDK version')
     manifest = {'identity': identity, 'binary_sha256': sha(binary), 'source_commit': os.environ.get('GITHUB_SHA'), 'lock_sha256': sha(ROOT / 'Cargo.lock')}
     metadata = out / f"engine-{identity['target']}.json"
     metadata.write_text(json.dumps(manifest, indent=2) + '\n')
@@ -124,18 +142,17 @@ def package(args):
     print(json.dumps({'tag': f"engine-p1-v{identity['labelize_version']}-r{identity['revision']}", 'archive': str(archive), 'metadata': str(metadata)}))
 
 
-parser = argparse.ArgumentParser(description=__doc__)
-commands = parser.add_subparsers(dest='command', required=True)
-discovery = commands.add_parser('discover')
-discovery.add_argument('--version', default='')
-discovery.add_argument('--locked', action='store_true', help='Build the checked-in pin for PR validation')
-discovery.add_argument('--revision', type=int, default=1)
-pin = commands.add_parser('prepare')
-pin.add_argument('--version', required=True)
-bundle = commands.add_parser('package')
-bundle.add_argument('--binary', required=True)
-bundle.add_argument('--output', default='dist/engine')
-args = parser.parse_args()
-if hasattr(args, 'revision') and not 1 <= args.revision <= 99999:
-    parser.error('Revision must be between 1 and 99999')
-{'discover': discover, 'prepare': prepare, 'package': package}[args.command](args)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    discovery = commands.add_parser('discover')
+    discovery.add_argument('--version', default='')
+    discovery.add_argument('--locked', action='store_true', help='Build the checked-in pin for PR validation')
+    discovery.add_argument('--revision', type=int)
+    pin = commands.add_parser('prepare')
+    pin.add_argument('--version', required=True)
+    bundle = commands.add_parser('package')
+    bundle.add_argument('--binary', required=True)
+    bundle.add_argument('--output', default='dist/engine')
+    args = parser.parse_args()
+    {'discover': discover, 'prepare': prepare, 'package': package}[args.command](args)

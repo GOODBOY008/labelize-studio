@@ -818,6 +818,9 @@ fn template_previews_match_native_jobs_and_scan() {
                             "100",
                             "--height",
                             "50",
+                            // Studio defaults to binary output. Newer Labelize CLI
+                            // versions preserve grayscale for PNG unless specified.
+                            "--no-antialias",
                             "-o",
                         ])
                         .arg(&out)

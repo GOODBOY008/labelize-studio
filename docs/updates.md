@@ -14,9 +14,31 @@ The previous package and the engine included in the installer remain available. 
 
 The daemon CLI exposes `engine`, `engine --activate PACKAGE_ID`, `engine --rollback`, and `engine --bundled`; use the usual `--data-dir` to target an isolated instance. Engine information is also included in status snapshots and rendered job records.
 
+### Optional job protocol
+
+Protocol 1 keeps the original operations for compatible documents. An engine
+offering both `job_media_v1` and `job_diagnostics_v1` also accepts
+`render_job_v1`. It can inspect a printer job, prepare a preview, render PNG
+pages or encode vector PDF into a private directory. The reply echoes the
+paper policy, reference clock, output type and document kind. The host checks
+the engine identity, page and copy order, dimensions and artifact paths
+before consuming the result.
+
+New update offers must include both capabilities. Installed legacy engines
+remain available for compatible work and rollback. Old hosts continue to use the
+existing operations. A new host refuses an explicit media policy if the
+selected engine cannot honor it. Updater probes include an EPL render and
+an approximation diagnostic for engines that advertise both capabilities.
+
 ### Engine publishing
 
 The [engine workflow](../.github/workflows/engine.yml) checks upstream stable Labelize releases every six hours, waits for the crates.io version, and resolves one shared lockfile before building the exact pinned dependency from one workflow commit. Manual dispatch accepts a stable version and positive adapter revision. The Windows x64, macOS ARM64/x64 and Debian 12 amd64 jobs must pass the engine regression and protocol tests before publication.
+
+The bundled engine and release discovery share the minimum revision in
+[adapter-revisions.json](../crates/engine/adapter-revisions.json). For Labelize
+1.15.0 the job protocol starts at revision 2. Revision 1 is reserved for
+scheduled builds using the earlier adapter. Other SDK versions start at
+revision 1 unless listed. An explicit rebuild can use a higher revision.
 
 Packages use `engine-p1-vX.Y.Z-rN` tags and contain the executable, `engine.json`, the build lockfile and dependency notices. Per-target manifests and `SHA256SUMS` accompany the archives. Every engine release is explicitly non-latest, keeping `/releases/latest` on the Studio installer channel. Studio's application updater ignores engine tags; engine discovery requires protocol 1, the running architecture, existing design versions and all required operations. An incompatible upstream change blocks engine publication until the adapter is fixed; it does not force an application release.
 

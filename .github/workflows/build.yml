@@ -59,7 +59,8 @@ jobs:
       - name: Compare Studio parameter previews with Labelize CLI
         if: matrix.arch == 'arm64'
         run: |
-          cargo install labelize --version '=1.13.0' --features cli --locked --debug
+          pin=$(python3 -c "import tomllib; print(tomllib.load(open('crates/engine/Cargo.toml', 'rb'))['dependencies']['labelize']['version'])")
+          cargo install labelize --version "$pin" --features cli --locked --debug
           LABELIZE_CLI=labelize cargo test -p labelize-studio-engine --release --locked --test print_templates template_previews_match_native_jobs_and_scan
       - run: cargo test -p labelize-printer --lib --bins --release --locked
       - run: python3 scripts/test/update-smoke.py --profile release

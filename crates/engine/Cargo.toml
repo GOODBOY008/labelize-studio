@@ -11,7 +11,7 @@ render = []
 
 [dependencies]
 labelize-printer-core = { workspace = true, features = ["render"] }
-labelize = { version = "=1.13.0", default-features = false, features = ["vector"] }
+labelize = { version = "=1.15.0", default-features = false, features = ["vector"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

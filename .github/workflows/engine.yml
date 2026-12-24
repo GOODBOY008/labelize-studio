@@ -20,8 +20,8 @@ on:
         required: false
         type: string
       revision:
-        description: 'Engine adapter revision'
-        default: '1'
+        description: 'Engine adapter revision (blank uses the bundled revision)'
+        required: false
         type: string
 
 permissions:
@@ -51,12 +51,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.version }}
-          REQUESTED_REVISION: ${{ inputs.revision || '1' }}
+          REQUESTED_REVISION: ${{ inputs.revision }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             python3 scripts/engine/release.py discover --locked
           else
-            python3 scripts/engine/release.py discover --version "$REQUESTED_VERSION" --revision "$REQUESTED_REVISION"
+            args=(--version "$REQUESTED_VERSION")
+            if [[ -n "$REQUESTED_REVISION" ]]; then
+              args+=(--revision "$REQUESTED_REVISION")
+            fi
+            python3 scripts/engine/release.py discover "${args[@]}"
           fi
       - run: python3 -m unittest discover -s scripts/engine -p 'test_*.py'
       - if: github.event_name != 'pull_request' && steps.discover.outputs.needed == 'true'

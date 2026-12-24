@@ -3,7 +3,9 @@ pub use labelize_printer_core::*;
 pub mod design;
 pub mod document;
 use anyhow::{ensure, Result};
-use engine::protocol::{Identity, Operation, PageArtifact, CAPABILITIES, PROTOCOL};
+use engine::protocol::{
+    Identity, Operation, PageArtifact, CAPABILITIES, JOB_CAPABILITIES, PROTOCOL,
+};
 use std::{fs, path::Path};
 
 pub fn identity() -> Identity {
@@ -12,13 +14,20 @@ pub fn identity() -> Identity {
         labelize_version: env!("LABELIZE_ENGINE_VERSION").into(),
         revision: env!("LABELIZE_ENGINE_REVISION").parse().unwrap(),
         target: engine::protocol::target().into(),
-        capabilities: CAPABILITIES.iter().map(|v| (*v).into()).collect(),
+        capabilities: CAPABILITIES
+            .iter()
+            .chain(JOB_CAPABILITIES)
+            .map(|v| (*v).into())
+            .collect(),
         design_versions: (1..=4).collect(),
     }
 }
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        Operation::RenderJobV1 { request } => {
+            Ok(serde_json::to_value(document::render_job(&request)?)?)
+        }
         Operation::Detect { input, source_name } => Ok(serde_json::to_value(document::detect(
             &source_name,
             &read_bounded(&input, MAX_INPUT_BYTES)?,

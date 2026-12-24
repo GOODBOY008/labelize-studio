@@ -95,6 +95,17 @@ fn fetch(asset: &Asset, cancel: &AtomicBool) -> Result<Vec<u8>> {
     )?;
     Ok(bytes)
 }
+/// Installed legacy engines remain valid for compatible documents and
+/// rollback. Newly offered updates must implement both job operations.
+fn validate_offer(identity: &Identity) -> Result<()> {
+    identity.validate()?;
+    ensure!(
+        identity.supports_jobs(),
+        "This engine update is missing the job protocol"
+    );
+    Ok(())
+}
+
 pub fn check(current: &Identity) -> Result<Option<Offer>> {
     let current_version = (Version::parse(&current.labelize_version)?, current.revision);
     let client = agent(Duration::from_secs(20));
@@ -147,7 +158,7 @@ pub fn check(current: &Identity) -> Result<Option<Offer>> {
         let metadata = find(&release, &format!("engine-{target}.json"), 65536)?;
         let installed: Installed =
             serde_json::from_slice(&fetch(&metadata, &AtomicBool::new(false))?)?;
-        if installed.identity.validate().is_err() {
+        if validate_offer(&installed.identity).is_err() {
             continue;
         }
         ensure!(
@@ -185,7 +196,7 @@ pub fn install(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<String> {
     cancelled(cancel)?;
-    offer.installed.identity.validate()?;
+    validate_offer(&offer.installed.identity)?;
     ensure!(
         offer.tag == offer.installed.identity.package_id(),
         "Invalid engine package ID"
@@ -327,6 +338,27 @@ fn unpack(reader: impl Read, directory: &Path, cancel: &AtomicBool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_legacy_identity_can_be_restored_but_cannot_be_offered_as_a_job_update() {
+        use runtime::protocol::{CAPABILITIES, JOB_CAPABILITIES};
+        let mut identity = Identity {
+            protocol: PROTOCOL,
+            labelize_version: "1.15.0".into(),
+            revision: 1,
+            target: runtime::protocol::target().into(),
+            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            design_versions: (1..=4).collect(),
+        };
+        identity.validate().unwrap();
+        assert!(validate_offer(&identity).is_err());
+        for cap in JOB_CAPABILITIES {
+            identity.capabilities.push(cap.to_string());
+        }
+        validate_offer(&identity).unwrap();
+        identity.protocol += 1;
+        assert!(validate_offer(&identity).is_err());
+    }
+
     #[test]
     fn channel_tags_cannot_be_confused_with_application_or_prerelease_versions() {
         assert_eq!(

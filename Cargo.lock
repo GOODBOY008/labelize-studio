@@ -859,7 +859,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d07810323774040b619dd63b07e5496fe9b82f954feb9c280dc6342a66e6fc07"
 dependencies = [
- "datamatrix",
+ "datamatrix 0.3.3",
  "image",
  "qrcode 0.14.1",
 ]
@@ -1570,6 +1570,16 @@ name = "datamatrix"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2d3882a013aca40e2e24f0e454ef7a581a50c603d67eded130013ab641a289d"
+dependencies = [
+ "arrayvec",
+ "flagset",
+]
+
+[[package]]
+name = "datamatrix"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1a8c379011e820125c0106245edc8cbe6f7fcc14dc33eebbe7daf762ecf7e08"
 dependencies = [
  "arrayvec",
  "flagset",
@@ -3627,22 +3637,23 @@ dependencies = [
 
 [[package]]
 name = "labelize"
-version = "1.13.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb8b787908a590695563ccc94cfa292cf8986038b4c2b458e23839391bbb21de"
+checksum = "b0be988de2f957ae5b7d006f8c6c8a0fce2bb8cef60c81ca930c19f75064b715"
 dependencies = [
  "ab_glyph",
  "anyd",
  "base64 0.23.1",
  "bwipp-rs",
  "chrono",
- "datamatrix",
+ "datamatrix 0.4.1",
  "encoding_rs",
  "flate2",
  "image",
  "imageproc",
  "krilla",
- "lopdf",
+ "lopdf 0.48.0",
+ "oxilangtag",
  "png 0.18.1",
  "qrcode 0.15.0",
  "rustybuzz 0.20.1",
@@ -3650,6 +3661,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny-skia 0.12.0",
  "unicode-bidi",
+ "unicode-normalization",
  "unicode-script",
  "unicode-segmentation",
  "write-fonts 0.56.0",
@@ -3694,7 +3706,7 @@ dependencies = [
  "image",
  "interprocess",
  "libc",
- "lopdf",
+ "lopdf 0.47.0",
  "png 0.18.1",
  "rusqlite",
  "rxing",
@@ -3759,7 +3771,7 @@ dependencies = [
  "labelize",
  "labelize-printer-core",
  "labelize-printer-updater",
- "lopdf",
+ "lopdf 0.47.0",
  "png 0.18.1",
  "rxing",
  "serde",
@@ -3942,6 +3954,34 @@ dependencies = [
  "md-5 0.11.0",
  "nom 8.0.0",
  "rand 0.10.3",
+ "rangemap",
+ "rayon",
+ "sha2 0.11.1",
+ "stringprep",
+ "thiserror 2.0.21",
+ "weezl 0.2.1",
+]
+
+[[package]]
+name = "lopdf"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e32d92ba4102ffe82657c3a174078dac23c6ba3190357ff0dd4e8c10585a3328"
+dependencies = [
+ "aes 0.9.4",
+ "bitflags 2.13.2",
+ "brotli-decompressor",
+ "cbc 0.2.1",
+ "chrono",
+ "ecb",
+ "encoding_rs",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap",
+ "itoa",
+ "log",
+ "md-5 0.11.0",
+ "nom 8.0.0",
  "rangemap",
  "rayon",
  "sha2 0.11.1",
@@ -4732,6 +4772,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser 0.25.1",
+]
+
+[[package]]
+name = "oxilangtag"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3b4eb570abd4a1dcb062c31fd37b832264d9dc7292c3e69acfe926c87b063f"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

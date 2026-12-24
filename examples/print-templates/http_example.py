@@ -27,7 +27,7 @@ def main():
         "values": json.loads(args.order.read_text(encoding="utf-8")),
     }
     job = post(base + "/template/fill", json.dumps(request).encode(), "application/json")
-    preview = post(base + "/convert?output=png&dpmm=8&width=100&height=50", job,
+    preview = post(base + "/convert?output=png&antialias=false&dpmm=8&width=100&height=50", job,
                    "application/" + language)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / ("order." + language)).write_bytes(job)
