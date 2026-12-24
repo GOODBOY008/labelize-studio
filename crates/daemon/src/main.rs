@@ -1,6 +1,5 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use fs2::FileExt;
 use interprocess::local_socket::prelude::*;
 use labelize_printer_core::{
     ipc,
@@ -142,6 +141,7 @@ enum Action {
     #[command(hide = true)]
     Worker {
         id: String,
+        attempt: String,
     },
 }
 
@@ -210,7 +210,7 @@ fn run() -> Result<()> {
             engine::Client::new(&paths)?.scope(|| document::preview(&request, &output))?;
             return Ok(());
         }
-        Action::Worker { id } => return worker(&paths, &id),
+        Action::Worker { id, attempt } => return worker(&paths, &id, &attempt),
         Action::BeginRaster { title, source } => {
             let job: JobRecord =
                 ipc::request(&paths, Request::BeginRaster { title, source })?.decode()?;
@@ -911,6 +911,7 @@ fn spool_raw(mut stream: TcpStream, paths: AppPaths) -> Result<()> {
         }
         anyhow::ensure!(total > 0, "Empty RAW connection");
         file.sync_all()?;
+        paths::sync_parent(&path)?;
         job.transport_complete = true;
         job.state = JobState::Queued;
         store.put(&mut job)?;
@@ -928,12 +929,10 @@ fn schedule(paths: AppPaths) {
         let result = (|| -> Result<()> {
             let store = Store::open(paths.clone())?;
             if let Some(mut job) = store.queued()? {
-                job.state = JobState::Processing;
-                job.attempts += 1;
-                job.updated_at = chrono::Utc::now().to_rfc3339();
-                store.put(&mut job)?;
+                store.claim(&mut job)?;
                 if let Err(error) = process_job(&paths, &store, &job) {
-                    store.transition(&job.id, JobState::Failed, Some(format!("{error:#}")))?;
+                    let _guard = delivery::JobLock::acquire(&paths, &job.id)?;
+                    store.attempt_failed(&job, format!("{error:#}"))?;
                 }
             }
             Ok(())
@@ -952,7 +951,7 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
     command
         .arg("--data-dir")
         .arg(&paths.root)
-        .args(["worker", &job.id])
+        .args(["worker", &job.id, job.attempt()?])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
@@ -972,12 +971,13 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
                     .read_to_string(&mut log)?;
                 bail!("Render worker failed ({status}): {}", log.trim());
             }
-            if store.job(&job.id)?.state != JobState::Processing {
+            let guard = delivery::JobLock::acquire(paths, &job.id)?;
+            let mut ready = store.job(&job.id)?;
+            if ready.state != JobState::Processing {
                 return Ok(());
             }
-            let receipt: OutputReceipt =
-                serde_json::from_slice(&fs::read(dir.join("receipt.json"))?)?;
-            store.record_receipt(&job.id, &receipt)?;
+            anyhow::ensure!(ready.attempt()? == job.attempt()?, "Stale render worker");
+            guard.commit(store, &mut ready)?;
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -989,55 +989,15 @@ fn process_job(paths: &AppPaths, store: &Store, job: &JobRecord) -> Result<()> {
     }
 }
 
-fn worker(paths: &AppPaths, id: &str) -> Result<()> {
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(paths.job_dir(id)?.join("render.lock"))?;
-    lock.lock_exclusive()?;
+fn worker(paths: &AppPaths, id: &str, attempt: &str) -> Result<()> {
+    let lock = delivery::JobLock::acquire(paths, id)?;
     let store = Store::open(paths.clone())?;
     let mut job = store.job(id)?;
-    let receipt = if matches!(job.input, PrintJobInput::RasterPages { .. }) {
-        output::render_job(paths, &job)?
-    } else {
-        let engine = engine::Client::pinned(paths, job.engine.as_ref())?;
-        job.engine = Some(engine.identity.clone());
-        if let Some((input, kind)) = job.label_input(paths)? {
-            let digest = engine::hash(&input)?;
-            anyhow::ensure!(
-                job.lifecycle
-                    .input_sha256
-                    .as_ref()
-                    .is_none_or(|expected| expected == &digest),
-                "Input changed after acceptance"
-            );
-            job.lifecycle.input_sha256 = Some(digest);
-            if kind != document::DocumentKind::Design && engine.identity.supports_jobs() {
-                job.settings
-                    .job_policy
-                    .clock_unix_ms
-                    .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
-            }
-        }
-        store.put(&mut job)?;
-        match engine.scope(|| output::render_job(paths, &job)) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                if let Some(review) = error.downcast_ref::<approval::Review>() {
-                    store.hold_review(&mut job, review)?;
-                    return Ok(());
-                }
-                return Err(error);
-            }
-        }
-    };
-    atomic_write(
-        &paths.job_dir(id)?.join("receipt.json"),
-        &serde_json::to_vec(&receipt)?,
-    )?;
-    Ok(())
+    anyhow::ensure!(job.attempt()? == attempt, "Stale print attempt");
+    match output::prepare(&store, &lock, &mut job) {
+        Err(e) if e.is::<approval::Review>() => Ok(()),
+        result => result,
+    }
 }
 
 fn start_adapter(service: &Service, settings: &Settings) -> Result<()> {

@@ -392,33 +392,38 @@ fn admission_recovery_retry_and_committed_receipts_keep_the_correct_engine() -> 
         Some(&identity),
         "Crash recovery must retain a preview pin"
     );
-    let mut receipt = output::render_job(&paths, &job)?;
-    assert_eq!(receipt.engine.as_ref(), Some(&identity));
-    let contents = fs::read(&receipt.files[0])?;
-    // Simulate an output committed by an earlier engine, followed by a failed
-    // database acknowledgement and a retry after the user switched engines.
-    let mut original_engine = identity.clone();
-    original_engine.revision += 100;
-    receipt.engine = Some(original_engine.clone());
-    let receipt_path = receipt.files[0]
-        .parent()
-        .unwrap()
-        .join(".labelize-job.json");
-    atomic_write(&receipt_path, &serde_json::to_vec(&receipt)?)?;
-    store.transition(
-        &job.id,
-        JobState::Failed,
-        Some("Database acknowledgement interrupted".into()),
+    let mut job = store.job(&job.id)?;
+    assert_eq!(job.state, JobState::Queued);
+    store.claim(&mut job)?;
+    let lock = labelize_printer_core::delivery::JobLock::acquire(&paths, &job.id)?;
+    output::prepare(&store, &lock, &mut job)?;
+    lock.record_intent(&store, &mut job)?;
+    lock.publish(&store, &job)?;
+    drop(lock);
+    // Commit is visible but not yet acknowledged. The stored identity wins
+    // even when the active engine changes before startup recovery.
+    let original = OutputReceipt::committed(&job)?;
+    let contents = fs::read(&original.files[0])?;
+    let mut forged = original.clone();
+    forged.engine.as_mut().unwrap().revision += 100;
+    assert!(store.record_receipt(&job.id, &forged).is_err());
+    assert!(store.retry(&job.id).is_err());
+    store.recover()?;
+    let saved = store.job(&job.id)?;
+    assert_eq!(saved.state, JobState::Saved);
+    assert_eq!(saved.engine.as_ref(), Some(&identity));
+    assert_eq!(fs::read(&original.files[0])?, contents);
+    // A manual retry of an actual pre-commit failure may select the active engine.
+    let mut failed = store.import_document_with_engine(
+        &source,
+        "retry",
+        DocumentKind::Zpl,
+        store.settings()?,
+        Some(identity),
     )?;
-    let retry = store.retry(&job.id)?;
-    assert!(
-        retry.engine.is_none(),
-        "A user retry must select the current engine"
-    );
-    let recovered = output::render_job(&paths, &retry)?;
-    let saved = store.record_receipt(&job.id, &recovered)?;
-    assert_eq!(saved.engine.as_ref(), Some(&original_engine));
-    assert_eq!(fs::read(&receipt.files[0])?, contents);
+    store.claim(&mut failed)?;
+    store.attempt_failed(&failed, "No output yet".into())?;
+    assert!(store.retry(&failed.id)?.engine.is_none());
     let legacy: OutputReceipt =
         serde_json::from_value(serde_json::json!({"job_id":job.id,"page_count":1,"files":[]}))?;
     assert!(legacy.engine.is_none());

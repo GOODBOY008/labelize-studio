@@ -1,0 +1,488 @@
+//! The renderer can prepare an attempt, but only the scheduler can publish it.
+//! Evidence is kept both with the output and in the private spool.
+mod publish;
+use crate::{
+    engine, paths::sync_parent, AppPaths, CommitIntent, HoldReason, JobRecord, JobState,
+    OutputFormat, OutputReceipt, PrintJobInput, Store, MAX_INPUT_BYTES, MAX_PAGES,
+};
+#[cfg(feature = "render")]
+use crate::{paths::atomic_write, FileProof};
+use anyhow::{ensure, Context, Result};
+use chrono::Utc;
+use fs2::FileExt;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+pub const RECEIPT: &str = ".labelize-job.json";
+const MAX_RECEIPT: u64 = 8 * 1024 * 1024;
+
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn regular(path: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "Expected a nonempty regular job file"
+    );
+    Ok(metadata.len())
+}
+
+impl JobRecord {
+    pub fn input_digest(&self, paths: &AppPaths) -> Result<String> {
+        self.input.validate_paths()?;
+        let dir = paths.job_dir(&self.id)?;
+        let mut total = 0_u64;
+        let mut hash = |name: &Path| -> Result<String> {
+            let file = dir.join(name);
+            total = total
+                .checked_add(regular(&file)?)
+                .context("Input size overflow")?;
+            ensure!(total <= MAX_INPUT_BYTES, "Input exceeds 64 MiB");
+            engine::hash(&file)
+        };
+        match &self.input {
+            PrintJobInput::LabelFile { file, .. } | PrintJobInput::Zpl { file } => hash(file),
+            PrintJobInput::RasterPages { pages } => {
+                ensure!(
+                    (1..=MAX_PAGES).contains(&pages.len()),
+                    "Invalid raster page count"
+                );
+                let contents = pages
+                    .iter()
+                    .map(|p| hash(&p.file))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(digest(&serde_json::to_vec(&(pages, contents))?))
+            }
+        }
+    }
+
+    pub fn verify_input(&self, paths: &AppPaths) -> Result<()> {
+        ensure!(self.transport_complete, "Incomplete input");
+        let expected = self
+            .lifecycle
+            .input_sha256
+            .as_deref()
+            .context("Missing input digest")?;
+        ensure!(
+            self.input_digest(paths)? == expected,
+            "Input changed after acceptance"
+        );
+        Ok(())
+    }
+
+    pub fn attempt(&self) -> Result<&str> {
+        let token = self
+            .lifecycle
+            .attempt
+            .as_deref()
+            .context("Missing attempt identifier")?;
+        ensure!(
+            uuid::Uuid::parse_str(token)?.to_string() == token,
+            "Invalid attempt identifier"
+        );
+        Ok(token)
+    }
+
+    pub fn output_base(&self) -> Result<String> {
+        uuid::Uuid::parse_str(&self.id)?;
+        let stamp = chrono::DateTime::parse_from_rfc3339(&self.created_at)?
+            .format("%Y%m%d-%H%M%S")
+            .to_string();
+        Ok(format!("{stamp}_{}", self.id))
+    }
+
+    pub fn destination(&self) -> Result<PathBuf> {
+        Ok(self.settings.output_dir.join(self.output_base()?))
+    }
+
+    pub fn staging(&self) -> Result<PathBuf> {
+        Ok(self.settings.output_dir.join(format!(
+            ".{}.{}.partial",
+            self.output_base()?,
+            self.attempt()?
+        )))
+    }
+
+    fn evidence(&self, paths: &AppPaths) -> Result<PathBuf> {
+        Ok(paths
+            .job_dir(&self.id)?
+            .join(format!("attempt-{}.json", self.attempt()?)))
+    }
+
+    fn snapshot_digest(&self) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(&(
+            &self.id,
+            &self.created_at,
+            &self.input,
+            &self.lifecycle.input_sha256,
+            &self.settings,
+            &self.engine,
+            &self.lifecycle.approval,
+        ))?))
+    }
+
+    fn file_name(&self, index: usize) -> Result<String> {
+        let base = self.output_base()?;
+        Ok(match self.settings.format {
+            OutputFormat::Png => format!("{base}-{:04}.png", index + 1),
+            OutputFormat::Pdf => format!("{base}.pdf"),
+            OutputFormat::Zpl => format!("{base}.zpl"),
+        })
+    }
+}
+
+fn read_receipt(file: &Path) -> Result<(OutputReceipt, String)> {
+    ensure!(regular(file)? <= MAX_RECEIPT, "Output receipt is too large");
+    let mut bytes = Vec::new();
+    fs::File::open(file)?
+        .take(MAX_RECEIPT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECEIPT,
+        "Output receipt is too large"
+    );
+    Ok((serde_json::from_slice(&bytes)?, digest(&bytes)))
+}
+
+impl OutputReceipt {
+    #[cfg(feature = "render")]
+    pub(crate) fn prepare(
+        job: &JobRecord,
+        paths: &AppPaths,
+        page_count: usize,
+        files: Vec<PathBuf>,
+    ) -> Result<Self> {
+        let directory = job.staging()?;
+        let mut manifest = Vec::new();
+        for i in 0..files.len() {
+            let name = job.file_name(i)?;
+            let file = directory.join(&name);
+            let bytes = regular(&file)?;
+            match job.settings.format {
+                OutputFormat::Pdf => {
+                    let doc = lopdf::Document::load(&file)?;
+                    ensure!(doc.get_pages().len() == page_count, "Incomplete PDF");
+                }
+                OutputFormat::Png => {
+                    let (width, height) = image::image_dimensions(&file)?;
+                    crate::validate_pixels(width, height)?;
+                }
+                OutputFormat::Zpl => {
+                    let data = fs::read(&file)?;
+                    ensure!(
+                        data.starts_with(b"^XA") && data.trim_ascii_end().ends_with(b"^XZ"),
+                        "Incomplete design output"
+                    );
+                }
+            }
+            manifest.push(FileProof {
+                name,
+                bytes,
+                sha256: engine::hash(&file)?,
+            });
+        }
+        job.verify_input(paths)?;
+        let receipt = Self {
+            version: 2,
+            job_id: job.id.clone(),
+            attempt: job.attempt()?.into(),
+            attempt_number: job.attempts,
+            input_sha256: job
+                .lifecycle
+                .input_sha256
+                .clone()
+                .context("Missing input")?,
+            snapshot_sha256: job.snapshot_digest()?,
+            page_count,
+            files,
+            engine: job.engine.clone(),
+            manifest,
+        };
+        receipt.validate_identity(job)?;
+        let data = serde_json::to_vec(&receipt)?;
+        ensure!(
+            data.len() as u64 <= MAX_RECEIPT,
+            "Output receipt is too large"
+        );
+        atomic_write(&directory.join(RECEIPT), &data)?;
+        sync_parent(&directory)?;
+        let spool = job.evidence(paths)?;
+        ensure!(!spool.try_exists()?, "Attempt evidence already exists");
+        atomic_write(&spool, &data)?;
+        Ok(receipt)
+    }
+
+    fn validate_paths(&self, job: &JobRecord) -> Result<()> {
+        ensure!(
+            self.job_id == job.id && (1..=MAX_PAGES).contains(&self.page_count),
+            "Receipt job or page count mismatch"
+        );
+        let count = match job.settings.format {
+            OutputFormat::Png => self.page_count,
+            OutputFormat::Pdf => 1,
+            OutputFormat::Zpl => {
+                ensure!(self.page_count == 1, "Invalid ZPL page count");
+                1
+            }
+        };
+        ensure!(self.files.len() == count, "Incomplete output file list");
+        for (i, path) in self.files.iter().enumerate() {
+            ensure!(
+                *path == job.destination()?.join(job.file_name(i)?),
+                "Unexpected output path"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_identity(&self, job: &JobRecord) -> Result<()> {
+        self.validate_paths(job)?;
+        ensure!(
+            self.version == 2
+                && self.attempt == job.attempt()?
+                && self.attempt_number == job.attempts
+                && self.engine == job.engine
+                && Some(&self.input_sha256) == job.lifecycle.input_sha256.as_ref()
+                && self.snapshot_sha256 == job.snapshot_digest()?
+                && self.manifest.len() == self.files.len(),
+            "Receipt does not match this attempt"
+        );
+        for (i, item) in self.manifest.iter().enumerate() {
+            ensure!(
+                item.name == job.file_name(i)? && item.bytes > 0,
+                "Unexpected manifest entry"
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_contents(&self, dir: &Path) -> Result<()> {
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "Expected an output directory"
+        );
+        for item in &self.manifest {
+            let file = dir.join(&item.name);
+            ensure!(
+                regular(&file)? == item.bytes && engine::hash(&file)? == item.sha256,
+                "Output file changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn committed(job: &JobRecord) -> Result<Self> {
+        let intent = job
+            .lifecycle
+            .intent
+            .as_ref()
+            .context("Missing commit intent")?;
+        ensure!(
+            job.destination()? == intent.directory && job.attempt()? == intent.attempt,
+            "Destination changed"
+        );
+        let (receipt, sha) = read_receipt(&intent.directory.join(RECEIPT))?;
+        ensure!(
+            sha == intent.receipt_sha256
+                && receipt.files.len() == intent.file_count
+                && receipt.page_count == intent.page_count,
+            "Committed receipt does not match the recorded intent"
+        );
+        receipt.validate_identity(job)?;
+        receipt.verify_contents(&intent.directory)?;
+        Ok(receipt)
+    }
+}
+
+/// Per-job exclusion spans verification, commit intent and publication. A child
+/// acquires it separately, then re-reads the specific attempt under the lock.
+pub struct JobLock {
+    file: fs::File,
+    dir: PathBuf,
+}
+
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can briefly inherit a handle before exec.
+        // A close alone would keep this attempt locked until that last
+        // duplicate disappears, even after its owner finished rendering.
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+impl JobLock {
+    pub fn acquire(paths: &AppPaths, id: &str) -> Result<Self> {
+        let dir = paths.job_dir(id)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("render.lock"))?;
+        file.try_lock_exclusive()
+            .context("Another worker owns this job")?;
+        Ok(Self { file, dir })
+    }
+
+    pub fn check(&self, store: &Store, job: &JobRecord) -> Result<()> {
+        ensure!(
+            store.paths.job_dir(&job.id)? == self.dir && store.job(&job.id)? == *job,
+            "Stale print attempt"
+        );
+        Ok(())
+    }
+
+    pub fn record_intent(&self, store: &Store, job: &mut JobRecord) -> Result<()> {
+        self.check(store, job)?;
+        ensure!(
+            job.state == JobState::Processing && job.lifecycle.intent.is_none(),
+            "Invalid commit state"
+        );
+        job.verify_input(&store.paths)?;
+        let dir = job.staging()?;
+        let (receipt, sha) = read_receipt(&job.evidence(&store.paths)?)?;
+        receipt.validate_identity(job)?;
+        ensure!(
+            read_receipt(&dir.join(RECEIPT))?.1 == sha,
+            "Staged receipt differs from spool"
+        );
+        receipt.verify_contents(&dir)?;
+        ensure!(
+            fs::read_dir(&dir)?.count() == receipt.files.len() + 1,
+            "Unexpected files in the staging directory"
+        );
+        let destination = job.destination()?;
+        ensure!(!destination.try_exists()?, "The destination already exists");
+        job.lifecycle.intent = Some(CommitIntent {
+            attempt: receipt.attempt,
+            directory: destination,
+            receipt_sha256: sha,
+            file_count: receipt.files.len(),
+            page_count: receipt.page_count,
+        });
+        job.state = JobState::Committing;
+        job.updated_at = Utc::now().to_rfc3339();
+        store.put(job)
+    }
+
+    /// An error after this point cannot be handled by the ordinary retry path.
+    pub fn publish(&self, store: &Store, job: &JobRecord) -> Result<()> {
+        self.check(store, job)?;
+        ensure!(job.state == JobState::Committing, "Missing commit state");
+        let intent = job
+            .lifecycle
+            .intent
+            .as_ref()
+            .context("Missing commit intent")?;
+        let directory = job.staging()?;
+        let (receipt, sha) = read_receipt(&directory.join(RECEIPT))?;
+        ensure!(
+            sha == intent.receipt_sha256
+                && intent.directory == job.destination()?
+                && intent.attempt == job.attempt()?,
+            "Staged receipt changed after commit intent"
+        );
+        receipt.validate_identity(job)?;
+        receipt.verify_contents(&directory)?;
+        ensure!(
+            fs::read_dir(&directory)?.count() == receipt.files.len() + 1,
+            "Unexpected files in the staging directory"
+        );
+        publish::exclusive(&directory, &intent.directory)
+            .context("Cannot publish output exclusively")?;
+        sync_parent(&intent.directory)?;
+        Ok(())
+    }
+
+    pub fn commit(&self, store: &Store, job: &mut JobRecord) -> Result<OutputReceipt> {
+        self.record_intent(store, job)?;
+        self.publish(store, job)?;
+        let receipt = OutputReceipt::committed(job)?;
+        store.mark_verified(job, &receipt)?;
+        Ok(receipt)
+    }
+}
+
+impl Store {
+    pub fn claim(&self, job: &mut JobRecord) -> Result<()> {
+        ensure!(
+            job.state == JobState::Queued
+                && job.transport_complete
+                && job.lifecycle.intent.is_none(),
+            "Job cannot be claimed"
+        );
+        if job.lifecycle.input_sha256.is_none() {
+            job.lifecycle.input_sha256 = Some(job.input_digest(&self.paths)?);
+        }
+        job.state = JobState::Processing;
+        job.attempts = job
+            .attempts
+            .checked_add(1)
+            .context("Print attempts exhausted")?;
+        job.lifecycle.attempt = Some(uuid::Uuid::new_v4().to_string());
+        job.updated_at = Utc::now().to_rfc3339();
+        self.put(job)
+    }
+
+    pub fn record_receipt(&self, id: &str, receipt: &OutputReceipt) -> Result<JobRecord> {
+        let mut job = self.job(id)?;
+        ensure!(
+            matches!(job.state, JobState::Committing | JobState::Saved)
+                && OutputReceipt::committed(&job)? == *receipt,
+            "Receipt is not from the current committed attempt"
+        );
+        if job.state != JobState::Saved {
+            self.mark_verified(&mut job, receipt)?;
+        }
+        Ok(job)
+    }
+    fn mark_verified(&self, job: &mut JobRecord, receipt: &OutputReceipt) -> Result<()> {
+        job.state = JobState::Saved;
+        job.page_count = receipt.page_count;
+        job.output_files = receipt.files.clone();
+        job.updated_at = Utc::now().to_rfc3339();
+        job.error = None;
+        self.put(job)
+    }
+
+    pub fn attempt_failed(&self, attempt: &JobRecord, error: String) -> Result<()> {
+        let mut current = self.job(&attempt.id)?;
+        if current.lifecycle.attempt != attempt.lifecycle.attempt {
+            return Ok(());
+        }
+        match current.state {
+            JobState::Committing => self.reconcile_commit(&mut current)?,
+            JobState::Processing => {
+                current.state = JobState::Failed;
+                current.error = Some(error.chars().take(4096).collect());
+                current.updated_at = Utc::now().to_rfc3339();
+                self.put(&mut current)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn reconcile_commit(&self, job: &mut JobRecord) -> Result<()> {
+        ensure!(job.state == JobState::Committing, "No commit to reconcile");
+        match OutputReceipt::committed(job) {
+            Ok(receipt) => {
+                self.mark_verified(job, &receipt)?;
+            }
+            Err(error) => {
+                job.state = JobState::Held;
+                job.lifecycle.hold = Some(HoldReason::VerifyDelivery);
+                job.updated_at = Utc::now().to_rfc3339();
+                job.error = Some(format!("Verify delivery before printing again. {error:#}"));
+                self.put(job)?;
+            }
+        }
+        Ok(())
+    }
+}
