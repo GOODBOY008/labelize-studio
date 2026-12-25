@@ -32,6 +32,11 @@ drafts remain in place. New saves use `workspace-v2/` with the preceding
 manifest retained for recovery. Keep both generations until the new session,
 output files and job history have been checked.
 
+For a pending warning from an earlier engine, choose **Retry with current engine**
+to repeat the inspection. The previous generic approval cannot authorize
+an export with a missing barcode. Jobs already in the commit phase use
+the original delivery evidence before any retry is considered.
+
 Older documents retain their paper settings. A v1 receipt has no file
 digests. Studio decodes the original grayscale PNG pages, or parses the PDF,
 checks its page count and verifies its page contents. An interrupted delivery

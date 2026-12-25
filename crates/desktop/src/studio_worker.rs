@@ -309,12 +309,17 @@ mod tests {
             let action = lang.text(action);
             if lang.locale() == "zh-CN" {
                 assert!(
-                    msg.contains("第 2 页") && msg.contains("条码完全超出"),
+                    msg.contains("第 2 页")
+                        && msg.contains("条码完全超出")
+                        && msg.contains("第 1 个对象（条码）"),
                     "{msg}"
                 );
                 assert_eq!(action, "确认缺少条码并导出");
             } else {
-                assert!(msg.contains("Page 2") && msg.contains("barcode"), "{msg}");
+                assert!(
+                    msg.contains("Page 2") && msg.contains("Object 1 (Barcode)"),
+                    "{msg}"
+                );
                 assert!(action.contains("missing barcodes"));
             }
         }

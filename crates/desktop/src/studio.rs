@@ -2689,7 +2689,60 @@ impl Render for Studio {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(toolbar);
+            .child(toolbar)
+            // Keep the status outside the measured paper. A warning must
+            // never hide the same ink the operator is being asked to inspect.
+            .when(
+                self.preview_error.is_some()
+                    || (print_warnings.is_some() && !self.source_mode)
+                    || (!self.source_mode
+                        && self.display.is_some()
+                        && (self.stale || self.image_loading)),
+                |area| {
+                    area.child(
+                        div()
+                            .id("preview-status")
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .mx_2()
+                            .mt_1()
+                            .max_h(px(80.))
+                            .overflow_y_scroll()
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(if self.preview_error.is_some() || missing {
+                                0xa22a34
+                            } else if info_only {
+                                ACCENT
+                            } else if print_warnings.is_some() {
+                                0x734103
+                            } else {
+                                MUTED
+                            }))
+                            .bg(rgb(if self.preview_error.is_some() || missing {
+                                0xfff0f0
+                            } else if info_only {
+                                TINT
+                            } else if print_warnings.is_some() {
+                                0xfff3d6
+                            } else {
+                                TINT
+                            }))
+                            .child(if let Some(e) = &self.preview_error {
+                                self.language.format(
+                                    Text::PreviewNotUpdated,
+                                    &[("reason", &e.display(self.language))],
+                                )
+                            } else if let Some(warnings) = print_warnings {
+                                warnings
+                            } else {
+                                self.t(Text::UpdatingPreview).into()
+                            }),
+                    )
+                },
+            );
         let weak = cx.weak_entity();
         center = center.child(
             div()
@@ -2716,57 +2769,6 @@ impl Render for Studio {
                     )
                     .absolute()
                     .inset_0(),
-                )
-                .when(
-                    self.preview_error.is_some()
-                        || (print_warnings.is_some() && !self.source_mode)
-                        || (!self.source_mode
-                            && self.display.is_some()
-                            && (self.stale || self.image_loading)),
-                    |area| {
-                        area.child(
-                            div()
-                                .id("preview-status")
-                                .absolute()
-                                .top_2()
-                                .left_2()
-                                .right_2()
-                                .max_h(px(80.))
-                                .overflow_y_scroll()
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgb(if self.preview_error.is_some() || missing {
-                                    0xa22a34
-                                } else if info_only {
-                                    ACCENT
-                                } else if print_warnings.is_some() {
-                                    0x734103
-                                } else {
-                                    MUTED
-                                }))
-                                .bg(rgb(if self.preview_error.is_some() || missing {
-                                    0xfff0f0
-                                } else if info_only {
-                                    TINT
-                                } else if print_warnings.is_some() {
-                                    0xfff3d6
-                                } else {
-                                    TINT
-                                }))
-                                .child(if let Some(e) = &self.preview_error {
-                                    self.language.format(
-                                        Text::PreviewNotUpdated,
-                                        &[("reason", &e.display(self.language))],
-                                    )
-                                } else if let Some(warnings) = print_warnings {
-                                    warnings
-                                } else {
-                                    self.t(Text::UpdatingPreview).into()
-                                }),
-                        )
-                    },
                 ),
         );
         if page_count > 1 && !self.source_mode {

@@ -110,31 +110,23 @@ impl Store {
         };
         match (job.lifecycle.hold, decision) {
             (Some(HoldReason::Approval), Decision::Approve) => {
+                // Version 1 approval cannot distinguish a lost symbol from
+                // a simple paper difference. Require a fresh version 2 report.
                 ensure!(
-                    !job.requires_diagnostics_v2(),
-                    "Use the current report to confirm this job"
+                    !job.needs_fresh_review(),
+                    "Retry with the current engine to review this older job"
                 );
-                let key = job
-                    .lifecycle
-                    .warning_key
-                    .as_deref()
-                    .context("Missing warning key")?;
-                ensure!(
-                    !job.lifecycle.warnings.is_empty()
-                        && job.transport_complete
-                        && job.lifecycle.intent.is_none(),
-                    "Missing warnings or input"
-                );
-                job.verify_input(&self.paths)?;
-                job.lifecycle.approval = Some(key.to_owned());
-                job.lifecycle.automatic_retries = 0;
-                job.state = JobState::Queued;
+                bail!("Use the current report to confirm this job");
             }
             (Some(HoldReason::Approval | HoldReason::Dependency), Decision::Cancel) => {
                 ensure!(job.lifecycle.intent.is_none(), "Verify delivery first");
                 job.state = JobState::Cancelled;
             }
             (Some(HoldReason::Dependency), Decision::ResumeOriginal) => {
+                ensure!(
+                    !job.needs_fresh_review(),
+                    "Retry with the current engine to review this older job"
+                );
                 job.verify_input(&self.paths)?;
                 job.check_target()?;
                 job.lifecycle.automatic_retries = 0;

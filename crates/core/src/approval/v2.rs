@@ -144,6 +144,17 @@ impl Confirmation {
 }
 
 impl JobRecord {
+    /// Legacy warnings cannot establish whether a barcode was missing.
+    /// Preserve the original snapshot for inspection and delivery evidence.
+    pub fn needs_fresh_review(&self) -> bool {
+        self.lifecycle.version < 3
+            && self.lifecycle.intent.is_none()
+            && (self.lifecycle.approval.is_some()
+                || self.lifecycle.warning_key.is_some()
+                || !self.lifecycle.warnings.is_empty()
+                || self.lifecycle.hold == Some(crate::HoldReason::Approval))
+    }
+
     pub fn requires_diagnostics_v2(&self) -> bool {
         self.lifecycle.version >= 3
             && matches!(

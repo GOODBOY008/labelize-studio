@@ -59,6 +59,11 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
     if matches!(job.input, PrintJobInput::RasterPages { .. }) {
         return render_job_inner(&store.paths, job, None);
     }
+    if job.needs_fresh_review() {
+        let error = anyhow::anyhow!("Retry with the current engine to review this older job");
+        store.pause_dependency(job, &error)?;
+        return Err(error);
+    }
     let client = match engine::Client::pinned(&store.paths, job.engine.as_ref()) {
         Ok(c) => c,
         Err(e) => {
@@ -328,9 +333,7 @@ impl PageSink {
         if let Some(review) =
             approval::Review::from_report(&job.id, &digest, settings, &client.identity, &report)?
         {
-            if job.lifecycle.approval.as_ref() != Some(&review.key) {
-                return Err(review.into());
-            }
+            return Err(review.into());
         }
         self.artifacts(settings, scratch.path(), report.pages)
     }
