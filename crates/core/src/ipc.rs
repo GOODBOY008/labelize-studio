@@ -7,7 +7,11 @@ use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::{prelude::*, ListenerOptions, Name, Stream};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
-use std::path::PathBuf;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+};
 
 const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 
@@ -26,10 +30,49 @@ fn endpoint_id(paths: &AppPaths, namespace: &str) -> String {
 
 #[cfg(unix)]
 fn socket_path(paths: &AppPaths, namespace: &str) -> PathBuf {
-    // Keep macOS sockaddr_un below its 104-byte limit even with long home paths.
-    std::env::temp_dir()
-        .join(endpoint_id(paths, namespace))
-        .join("ipc.sock")
+    unix_path(&std::env::temp_dir(), &endpoint_id(paths, namespace))
+}
+
+#[cfg(unix)]
+fn unix_path(temp: &Path, id: &str) -> PathBuf {
+    let default = temp.join(id).join("ipc.sock");
+    // macOS sun_path holds 104 bytes including the trailing NUL. Keep
+    // existing short endpoints byte-for-byte, including on Linux.
+    let capacity = if cfg!(target_os = "linux") { 108 } else { 104 };
+    if default.is_absolute() && default.as_os_str().len() < capacity {
+        default
+    } else {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        Path::new("/tmp")
+            .join(format!("{id}-{uid}"))
+            .join("ipc.sock")
+    }
+}
+
+#[cfg(unix)]
+fn check_parent(socket: &Path, create: bool) -> Result<()> {
+    let parent = socket.parent().context("Missing IPC directory")?;
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let meta = match fs::symlink_metadata(parent) {
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    // Never chmod or follow an existing directory supplied by another user.
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Unsafe IPC directory: {}",
+        parent.display()
+    );
+    Ok(())
 }
 
 pub fn endpoint(paths: &AppPaths) -> Result<Name<'static>> {
@@ -39,9 +82,9 @@ pub fn endpoint(paths: &AppPaths) -> Result<Name<'static>> {
 fn endpoint_for(paths: &AppPaths, namespace: &str) -> Result<Name<'static>> {
     #[cfg(unix)]
     {
-        Ok(socket_path(paths, namespace)
-            .to_fs_name::<GenericFilePath>()?
-            .into_owned())
+        let socket = socket_path(paths, namespace);
+        check_parent(&socket, false)?;
+        Ok(socket.to_fs_name::<GenericFilePath>()?.into_owned())
     }
     #[cfg(windows)]
     {
@@ -55,10 +98,13 @@ pub fn listener(paths: &AppPaths) -> Result<interprocess::local_socket::Listener
     #[cfg(unix)]
     {
         let socket = socket_path(paths, CURRENT);
-        crate::paths::private_dir(socket.parent().unwrap())?;
+        check_parent(&socket, true)?;
         // The caller holds the exclusive daemon lock before removing a stale socket.
-        if socket.exists() {
-            std::fs::remove_file(&socket)?;
+        match fs::symlink_metadata(&socket) {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&socket)?,
+            Ok(_) => anyhow::bail!("Unexpected entry at the IPC socket path"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let options = ListenerOptions::new().name(endpoint(paths)?);
@@ -174,4 +220,31 @@ pub fn read_json<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> R
         "Invalid or oversized IPC message"
     );
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_endpoint_is_short_private_and_distinct_per_profile() -> Result<()> {
+        let short = Path::new("/tmp");
+        let default = unix_path(short, "labelize-v2-0001");
+        assert_eq!(default, short.join("labelize-v2-0001/ipc.sock"));
+        let long = short.join("纸".repeat(40));
+        let first = unix_path(&long, "labelize-v2-0001");
+        assert!(first.as_os_str().len() < 104);
+        assert_ne!(first, unix_path(&long, "labelize-v2-0002"));
+        assert_ne!(first, unix_path(&long, "labelize-printer-0001"));
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("real");
+        check_parent(&real.join("ipc.sock"), true)?;
+        assert_eq!(fs::metadata(&real)?.mode() & 0o777, 0o700);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias)?;
+        for create in [true, false] {
+            assert!(check_parent(&alias.join("ipc.sock"), create).is_err());
+        }
+        Ok(())
+    }
 }
