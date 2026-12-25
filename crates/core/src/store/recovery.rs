@@ -78,6 +78,8 @@ impl Store {
         } else {
             self.selected_engine.clone()
         };
+        // A manual retry opts into the current host's delivery protections.
+        job.lifecycle.version = 3;
         job.lifecycle.approval = None;
         job.lifecycle.report = None;
         job.lifecycle.confirmation = None;

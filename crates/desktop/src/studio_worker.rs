@@ -1,12 +1,12 @@
 use anyhow::Result;
 use labelize_printer_core::{
-    approval::{self, Review},
+    approval::{Confirmation, Consent},
     document::{
         DocumentKind, PreviewPage, PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB,
         TEMPLATE_REPORT,
     },
     engine::{
-        protocol::{Identity, JobOutput, JobReport, JobRequest},
+        protocol::{Identity, JobOutput, JobReport, JobReportV2, JobRequestV2},
         Client,
     },
     paths::{atomic_write, private_dir},
@@ -27,6 +27,7 @@ pub struct Preview {
     pub template: Option<TemplateReport>,
     pub engine: Identity,
     pub report: Option<JobReport>,
+    pub analysis: Option<JobReportV2>,
 }
 
 pub fn preview(
@@ -47,7 +48,7 @@ pub fn preview(
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
     let has_template = template.is_some();
-    let (pages, report) = labelize_printer_core::document::preview_with_report(
+    let bundle = labelize_printer_core::document::preview_detailed(
         &engine,
         &PreviewRequest {
             input,
@@ -67,10 +68,11 @@ pub fn preview(
     };
     Ok(Preview {
         directory: Arc::new(directory),
-        pages,
+        pages: bundle.pages,
         template,
         engine: engine.identity.clone(),
-        report,
+        report: bundle.report,
+        analysis: bundle.analysis,
     })
 }
 
@@ -118,7 +120,7 @@ impl ExportInput {
 pub struct PreparedExport {
     input: tempfile::TempDir,
     request: labelize_printer_core::DocumentSubmission,
-    pub review: Option<Review>,
+    pub report: Option<JobReportV2>,
 }
 
 pub fn preflight(
@@ -139,26 +141,38 @@ pub fn preflight(
     );
     let id = uuid::Uuid::new_v4().to_string();
     let digest = labelize_printer_core::engine::hash(&input)?;
-    let review = if approval::use_job_api(&identity, kind, &settings)? {
+    let report = if kind != DocumentKind::Design {
+        anyhow::ensure!(
+            identity.supports_diagnostics_v2(),
+            "Update or restore an engine with version 2 diagnostics before exporting"
+        );
         settings
             .job_policy
             .clock_unix_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
-        let report = engine.render_job(&JobRequest {
-            input,
-            kind,
-            directory: directory.path().into(),
-            settings: settings.clone(),
-            policy: settings.job_policy,
-            output: JobOutput::Inspect,
-        })?;
-        Review::from_report(&id, &digest, &settings, &identity, &report)?
+        let result = engine.job_v2(
+            &JobRequestV2 {
+                input,
+                kind,
+                directory: directory.path().join("inspect"),
+                settings: settings.clone(),
+                output: JobOutput::Inspect,
+                expected_report_id: None,
+            },
+            None,
+        )?;
+        let report = result.report()?;
+        anyhow::ensure!(
+            report.input_sha256 == digest,
+            "Input changed during inspection"
+        );
+        Some(report.clone())
     } else {
         None
     };
     Ok(PreparedExport {
         input: directory,
-        review,
+        report,
         request: labelize_printer_core::DocumentSubmission {
             id,
             title,
@@ -173,14 +187,24 @@ pub fn preflight(
 }
 
 impl PreparedExport {
-    pub fn submit(mut self, paths: &AppPaths, approved: bool) -> Result<JobRecord> {
-        anyhow::ensure!(
-            approved || self.review.is_none(),
-            "Print warnings require confirmation"
-        );
+    pub fn submit(mut self, paths: &AppPaths, consent: Consent) -> Result<JobRecord> {
         let identity = self.request.engine.clone();
         let digest = self.request.input_sha256.clone();
-        self.request.approval = self.review.map(|r| r.key);
+        if let Some(report) = self.report {
+            self.request.confirmation = Some(Confirmation::for_report(
+                &self.request.id,
+                0,
+                &self.request.settings,
+                &report,
+                consent,
+            )?);
+        }
+        let active = Client::new(paths)?;
+        anyhow::ensure!(
+            active.identity == identity,
+            "Engine changed. Refresh the preview before exporting"
+        );
+        drop(active);
         self.request.stage(paths, |dest| {
             fs::copy(self.input.path().join("input"), dest)?;
             anyhow::ensure!(
@@ -232,5 +256,71 @@ mod tests {
             assert_eq!(&selected, expected);
             assert_eq!(fs::read(&input).unwrap(), bytes);
         }
+    }
+    #[test]
+    fn frozen_preflight_explains_all_warnings_in_both_languages_and_never_queues_on_cancel(
+    ) -> Result<()> {
+        use labelize_printer_core::{engine::protocol::PaperMode, OutputFormat, Store};
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        let mut settings = Settings {
+            format: OutputFormat::Png,
+            output_dir: tmp.path().join("files"),
+            width_mm: 60.,
+            height_mm: 40.,
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Fixed;
+        let source=b"N\nq640\nQ320,24\nLO4,4,20,4\nP1\nN\nQabc,24\nQ320,24\nB520,30,0,1,2,2,50,N,\"PRIVATE\"\nP1\n".to_vec();
+        let shown = preview(
+            &paths,
+            source.clone(),
+            DocumentKind::Epl,
+            settings.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let analysis = shown.analysis.as_ref().unwrap();
+        assert_eq!(analysis.pages[0].summary.info, 1);
+        settings.job_policy.clock_unix_ms = analysis.profile.policy.clock_unix_ms;
+        let export = preflight(
+            &paths,
+            ExportInput::Source {
+                bytes: source,
+                preview_engine: Some(shown.engine.clone()),
+            },
+            DocumentKind::Epl,
+            settings.clone(),
+            "Example".into(),
+        )?;
+        let report = export.report.as_ref().unwrap();
+        assert_eq!(analysis.report_id, report.report_id);
+        let consent = Consent::required(report.summary);
+        assert_eq!(consent, Consent::MissingBarcodes);
+        let (_, action) = crate::ui::review_labels(consent);
+        for lang in crate::i18n::Language::ALL.iter().copied() {
+            let msg = lang.job_report(report);
+            assert!(
+                msg.contains("Qabc,24") && !msg.contains("PRIVATE") && !msg.contains("%{"),
+                "{msg}"
+            );
+            assert!(msg.contains("60 × 40") && msg.contains("80 × 40"), "{msg}");
+            let action = lang.text(action);
+            if lang.locale() == "zh-CN" {
+                assert!(
+                    msg.contains("第 2 页") && msg.contains("条码完全超出"),
+                    "{msg}"
+                );
+                assert_eq!(action, "确认缺少条码并导出");
+            } else {
+                assert!(msg.contains("Page 2") && msg.contains("barcode"), "{msg}");
+                assert!(action.contains("missing barcodes"));
+            }
+        }
+        assert!(export.submit(&paths, Consent::Warnings).is_err());
+        assert!(store.jobs(5)?.is_empty());
+        assert!(!settings.output_dir.exists());
+        Ok(())
     }
 }

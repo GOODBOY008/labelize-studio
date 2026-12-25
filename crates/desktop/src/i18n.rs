@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::ErrorKind, path::Path};
 
 mod diagnostic_keys;
+mod job_report;
 mod message;
 pub use message::Message;
 

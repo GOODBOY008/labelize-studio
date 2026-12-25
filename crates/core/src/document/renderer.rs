@@ -156,7 +156,25 @@ pub fn preview_with_report(
     directory: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<PreviewPage>, Option<crate::engine::protocol::JobReport>)> {
-    use crate::engine::protocol::{JobOutput, JobRequest};
+    let result = preview_detailed(client, request, directory, cancel)?;
+    Ok((result.pages, result.report))
+}
+
+pub struct PreviewBundle {
+    pub pages: Vec<PreviewPage>,
+    pub report: Option<crate::engine::protocol::JobReport>,
+    pub analysis: Option<crate::engine::protocol::JobReportV2>,
+}
+
+pub fn preview_detailed(
+    client: &Client,
+    request: &PreviewRequest,
+    directory: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<PreviewBundle> {
+    use crate::engine::protocol::{
+        FindingSeverity, JobOutput, JobReplyV2, JobReport, JobRequest, JobRequestV2, JobWarning,
+    };
     fs::create_dir_all(directory)?;
     let kind = request
         .template
@@ -192,23 +210,85 @@ pub fn preview_with_report(
             artifact_path(directory, &page.file)?;
         }
         if !jobs || pages.is_empty() {
-            return Ok((pages, None));
+            return Ok(PreviewBundle {
+                pages,
+                report: None,
+                analysis: None,
+            });
         }
         // Preview and export both use the same filled bytes. Reuse the
         // binding result even if the source or sample data has since changed.
         input = artifact_path(directory, Path::new(super::FILLED_JOB))?;
     }
-    let report = client.render_job_cancel(
-        &JobRequest {
-            input,
+    let (report, analysis) = if client.identity.supports_diagnostics_v2() {
+        // The v2 adapter requires a fresh destination. Promote the checked
+        // preview files only after validating its entire reply.
+        let scratch = tempfile::tempdir_in(directory)?;
+        let reply = client.job_v2(
+            &JobRequestV2 {
+                input,
+                kind,
+                directory: scratch.path().into(),
+                settings: settings.clone(),
+                output: JobOutput::Preview,
+                expected_report_id: None,
+            },
+            cancel,
+        )?;
+        let (analysis, artifacts) = match reply {
+            JobReplyV2::Ready { report, artifacts } => (report, artifacts),
+            JobReplyV2::Rejected { failure } => return Err(failure.into()),
+            JobReplyV2::Analyzed { .. } => anyhow::bail!("Missing preview artifacts"),
+        };
+        for file in &artifacts {
+            atomic_write(&directory.join(file), &fs::read(scratch.path().join(file))?)?;
+        }
+        let pages = analysis
+            .pages
+            .iter()
+            .map(|p| {
+                let mut page = p.page(JobOutput::Preview);
+                page.warnings = p
+                    .findings
+                    .iter()
+                    .filter(|d| d.severity == FindingSeverity::Warning)
+                    .map(|d| JobWarning {
+                        code: d.code.clone(),
+                        page: d.page,
+                        bytes: d.bytes.clone(),
+                        declaration: d.declaration.clone(),
+                        message: d.message.clone(),
+                    })
+                    .collect();
+                page
+            })
+            .collect();
+        let report = JobReport {
+            version: 1,
             kind,
-            directory: directory.into(),
             policy: settings.job_policy,
-            settings,
             output: JobOutput::Preview,
-        },
-        cancel,
-    )?;
+            pages,
+        };
+        atomic_write(
+            &directory.join("analysis.json"),
+            &serde_json::to_vec(&analysis)?,
+        )?;
+        (report, Some(analysis))
+    } else {
+        let report = client.render_job_cancel(
+            &JobRequest {
+                input,
+                kind,
+                directory: directory.into(),
+                policy: settings.job_policy,
+                settings,
+                output: JobOutput::Preview,
+            },
+            cancel,
+        )?;
+        (report, None)
+    };
     let pages = report
         .pages
         .iter()
@@ -222,5 +302,9 @@ pub fn preview_with_report(
         .collect::<Vec<_>>();
     atomic_write(&directory.join("pages.json"), &serde_json::to_vec(&pages)?)?;
     atomic_write(&directory.join("job.json"), &serde_json::to_vec(&report)?)?;
-    Ok((pages, Some(report)))
+    Ok(PreviewBundle {
+        pages,
+        report: Some(report),
+        analysis,
+    })
 }

@@ -26,6 +26,12 @@ pub enum Work {
     Browse(JobFilter, usize),
     Acknowledge(u64),
     Decide(String, u64, Decision),
+    ConfirmReport(
+        String,
+        u64,
+        String,
+        labelize_printer_core::approval::Consent,
+    ),
     Remove,
 }
 
@@ -38,7 +44,7 @@ impl Work {
             Self::Test(_) => Activity::Test,
             Self::Retry(_) => Activity::Retry,
             Self::Browse(..) | Self::Acknowledge(_) => Activity::Browse,
-            Self::Decide(..) => Activity::Decide,
+            Self::Decide(..) | Self::ConfirmReport(..) => Activity::Decide,
             Self::Remove => Activity::Remove,
         }
     }
@@ -159,6 +165,18 @@ fn execute(
         }
         Work::Acknowledge(through) => control::dismiss(paths, through)?,
         Work::Browse(..) => {}
+        Work::ConfirmReport(id, revision, report_id, consent) => {
+            platform::request_work(
+                paths,
+                Request::DecideV2 {
+                    id,
+                    revision,
+                    report_id,
+                    consent,
+                },
+            )?
+            .decode::<serde_json::Value>()?;
+        }
         Work::Decide(id, revision, decision) => {
             platform::request_work(
                 paths,
