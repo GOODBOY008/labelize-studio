@@ -113,7 +113,7 @@ def package(args):
     if identity['protocol'] != 1 or not all(v in identity['design_versions'] for v in range(1, 5)):
         raise ValueError('Incompatible runtime metadata')
     required = {'detect', 'render', 'vector_pdf', 'preview', 'design_zpl', 'export_template',
-                'job_media_v1', 'job_diagnostics_v1'}
+                'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2'}
     if not required.issubset(identity['capabilities']):
         raise ValueError('Engine does not implement the job protocol')
     with (ROOT / 'crates/engine/Cargo.toml').open('rb') as stream:

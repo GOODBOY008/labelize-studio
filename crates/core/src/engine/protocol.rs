@@ -8,6 +8,9 @@ pub const PROTOCOL: u32 = 1;
 // Optional protocol-1 extension. Keep the original six operations sufficient
 // for documents that have not opted into the new media policy.
 pub const JOB_CAPABILITIES: &[&str] = &["job_media_v1", "job_diagnostics_v1"];
+pub const DIAGNOSTICS_V2: &str = "job_diagnostics_v2";
+pub mod job_v2;
+pub use job_v2::*;
 pub mod job;
 pub use job::*;
 pub const CAPABILITIES: &[&str] = &[
@@ -40,7 +43,14 @@ impl Identity {
             .iter()
             .all(|cap| self.capabilities.iter().any(|v| v == cap))
     }
+    pub fn supports_diagnostics_v2(&self) -> bool {
+        self.supports_jobs() && self.capabilities.iter().any(|c| c == DIAGNOSTICS_V2)
+    }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.capabilities.iter().any(|c| c == DIAGNOSTICS_V2) || self.supports_jobs(),
+            "Version 2 diagnostics require the job protocol"
+        );
         ensure!(
             self.supports_jobs()
                 || !self
@@ -100,6 +110,9 @@ pub struct Envelope {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
+    RenderJobV2 {
+        request: Box<JobRequestV2>,
+    },
     RenderJobV1 {
         request: Box<JobRequest>,
     },

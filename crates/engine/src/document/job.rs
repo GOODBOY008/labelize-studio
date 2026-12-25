@@ -25,18 +25,18 @@ fn source(s: Source) -> MediaSource {
     }
 }
 
-pub(super) fn prepare(
+pub(super) fn options(
     bytes: &[u8],
     kind: DocumentKind,
     settings: &Settings,
     policy: JobPolicy,
-    preview: bool,
-) -> Result<PreparedJob> {
+    framing: Framing,
+) -> Result<JobOptions> {
     settings.validate_for(Some(kind))?;
     check_input_format(bytes)?;
     let language = labelize::Language::from_name(kind.name())
         .ok_or_else(|| anyhow::anyhow!("Expected a printer-language job"))?;
-    let options = JobOptions {
+    Ok(JobOptions {
         language: Some(language),
         dpmm: settings.dpmm,
         width_mm: settings.width_mm,
@@ -46,11 +46,7 @@ pub(super) fn prepare(
             PaperMode::Follow => MediaPolicy::Follow,
             PaperMode::Fixed => MediaPolicy::Fixed,
         },
-        framing: match (policy.paper, preview) {
-            (PaperMode::Compatible, _) => Framing::Compatible,
-            (_, true) => Framing::Preview,
-            (_, false) => Framing::Complete,
-        },
+        framing,
         clock_unix_ms: policy.clock_unix_ms,
         limits: JobLimits {
             input_bytes: MAX_INPUT_BYTES as usize,
@@ -59,7 +55,22 @@ pub(super) fn prepare(
             output_pixels: MAX_PAGE_PIXELS,
         },
         ..Default::default()
+    })
+}
+
+pub(super) fn prepare(
+    bytes: &[u8],
+    kind: DocumentKind,
+    settings: &Settings,
+    policy: JobPolicy,
+    preview: bool,
+) -> Result<PreparedJob> {
+    let framing = match (policy.paper, preview) {
+        (PaperMode::Compatible, _) => Framing::Compatible,
+        (_, true) => Framing::Preview,
+        (_, false) => Framing::Complete,
     };
+    let options = options(bytes, kind, settings, policy, framing)?;
     let prepared = job::prepare(bytes, &options)?;
     for page in prepared.pages() {
         validate_media(page.geometry().width_mm, page.geometry().height_mm)?;

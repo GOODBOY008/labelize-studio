@@ -9,8 +9,10 @@ use std::{
 };
 
 mod job;
+mod job_v2;
 mod renderer;
 pub use job::render_job;
+pub use job_v2::render_job_v2;
 pub use renderer::{
     check_input_format, detect, parse, preview, render, vector_pdf, UnsupportedBarTender,
 };

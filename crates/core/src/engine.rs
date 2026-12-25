@@ -281,6 +281,20 @@ impl Client {
         )
     }
 
+    pub fn job_v2(
+        &self,
+        request: &protocol::JobRequestV2,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        run_job_v2(
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+        )
+    }
+
     pub fn render_job(&self, request: &protocol::JobRequest) -> Result<protocol::JobReport> {
         self.render_job_cancel(request, None)
     }
@@ -516,7 +530,13 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let limit = if matches!(&operation, Operation::RenderJobV1 { .. }) {
+    let limit = if matches!(&operation, Operation::RenderJobV2 { .. }) {
+        ensure!(
+            identity.supports_diagnostics_v2(),
+            "This job requires version 2 diagnostics. Update or restore a compatible engine."
+        );
+        4 * 1024 * 1024
+    } else if matches!(&operation, Operation::RenderJobV1 { .. }) {
         ensure!(identity.supports_jobs(),"This job requires a compatible Labelize engine. Update or restore the previous engine.");
         4 * 1024 * 1024
     } else {
@@ -577,9 +597,18 @@ fn run_job(
         protocol::JobReply::Rejected(failure) => return Err(failure.into()),
     };
     report.validate(request)?;
-    for page in &report.pages {
+    validate_artifacts(&request.directory, request.output, &report.pages)?;
+    Ok(report)
+}
+
+fn validate_artifacts(
+    directory: &Path,
+    output: protocol::JobOutput,
+    pages: &[protocol::JobPage],
+) -> Result<()> {
+    for page in pages {
         if let Some(file) = &page.file {
-            let path = request.directory.join(file);
+            let path = directory.join(file);
             ensure!(
                 fs::symlink_metadata(&path)?.is_file(),
                 "Invalid engine output"
@@ -594,8 +623,8 @@ fn run_job(
             );
         }
     }
-    if request.output == protocol::JobOutput::VectorPdf {
-        let output = request.directory.join("output.pdf");
+    if output == protocol::JobOutput::VectorPdf {
+        let output = directory.join("output.pdf");
         let meta = fs::symlink_metadata(&output)?;
         ensure!(
             meta.is_file() && meta.len() <= 512 * 1024 * 1024,
@@ -605,7 +634,59 @@ fn run_job(
         fs::File::open(output)?.read_exact(&mut header)?;
         ensure!(&header == b"%PDF-", "Invalid engine PDF");
     }
-    Ok(report)
+    Ok(())
+}
+
+fn run_job_v2(
+    binary: &Path,
+    identity: &Identity,
+    request: &protocol::JobRequestV2,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<protocol::JobReplyV2> {
+    use protocol::JobReplyV2;
+    request.validate()?;
+    let input = crate::document::read_input(&request.input)?;
+    let dir = &request.directory;
+    // Always use an isolated, empty destination. Never validate stale files
+    // left by another operation as the result of this one.
+    if dir.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir() && fs::read_dir(dir)?.next().is_none(),
+            "Expected an empty private artifact directory"
+        );
+    }
+    let reply: JobReplyV2 = serde_json::from_value(invoke(
+        binary,
+        identity,
+        Operation::RenderJobV2 {
+            request: Box::new(request.clone()),
+        },
+        cancel,
+        timeout,
+    )?)?;
+    reply.validate(request, identity, &input)?;
+    let count = if dir.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "Invalid artifact directory"
+        );
+        fs::read_dir(dir)?.take(crate::MAX_PAGES + 1).count()
+    } else {
+        0
+    };
+    if let JobReplyV2::Ready { report, artifacts } = &reply {
+        ensure!(count == artifacts.len(), "Unexpected engine output files");
+        let pages = report
+            .pages
+            .iter()
+            .map(|p| p.page(request.output))
+            .collect::<Vec<_>>();
+        validate_artifacts(dir, request.output, &pages)?;
+    } else {
+        ensure!(count == 0, "Engine returned unapproved files");
+    }
+    Ok(reply)
 }
 
 /// Validate executable compatibility and a real, bounded render before promotion.
@@ -674,6 +755,50 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
                     .warnings()
                     .any(|warning| warning.code == "media.approximate"),
             "Invalid job capabilities"
+        );
+    }
+    if identity.supports_diagnostics_v2() {
+        // A claimed capability must withhold a real missing symbol before
+        // encoding, and then render only the matching, reviewed snapshot.
+        use protocol::{JobOutput, JobPolicy, JobReplyV2, JobRequestV2, PaperMode};
+        let input = temp.path().join("diagnostics.epl");
+        atomic_write(
+            &input,
+            b"N\nq96\nQ64,24\nLO4,4,12,12\nB120,4,0,1,2,2,20,N,\"TEST\"\nP1\n",
+        )?;
+        let mut probe = JobRequestV2 {
+            input,
+            directory: temp.path().join("verified"),
+            kind: crate::document::DocumentKind::Epl,
+            output: JobOutput::Render,
+            expected_report_id: None,
+            settings: crate::Settings {
+                format: crate::OutputFormat::Png,
+                job_policy: JobPolicy {
+                    paper: PaperMode::Follow,
+                    clock_unix_ms: Some(0),
+                },
+                ..Default::default()
+            },
+        };
+        let run = |r: &JobRequestV2| {
+            run_job_v2(binary, &identity, r, Some(cancel), Duration::from_secs(30))
+        };
+        let JobReplyV2::Analyzed { report, .. } = run(&probe)? else {
+            bail!("Engine failed to withhold an unreviewed barcode")
+        };
+        ensure!(
+            report.pages.len() == 1
+                && report.summary.outside_barcodes == 1
+                && report.pages[0].width == 96
+                && report.pages[0].height == 64
+                && !probe.directory.try_exists()?,
+            "Engine did not identify the missing barcode"
+        );
+        probe.expected_report_id = Some(report.report_id);
+        ensure!(
+            matches!(run(&probe)?, JobReplyV2::Ready { .. }),
+            "Engine failed to render the verified job"
         );
     }
     Ok(identity)
