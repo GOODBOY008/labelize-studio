@@ -1,10 +1,7 @@
 //! Localize facts without inferring printer semantics from source text.
 use super::{Language, Text};
-use labelize_printer_core::{
-    approval::Notice,
-    engine::protocol::{
-        ElementKind, FindingSummary, JobPageV2, JobReportV2, JobWarning, Visibility,
-    },
+use labelize_printer_core::engine::protocol::{
+    ElementKind, FindingSummary, JobPageV2, JobReportV2, Visibility,
 };
 
 fn mm(v: f64) -> String {
@@ -40,71 +37,58 @@ impl Language {
     pub fn page_report(self, p: &JobPageV2) -> String {
         let g = &p.geometry;
         let size = format!("{} × {}", mm(g.width_mm), mm(g.height_mm));
-        let line = |message: &str| {
-            self.format(
-                Text::ReviewItem,
-                &[
-                    ("number", &p.number.to_string()),
-                    ("size", &size),
-                    ("detail", message),
-                ],
-            )
-        };
-        let mut items = Vec::new();
-        if p.summary.outside_barcodes != 0 {
-            items.push(line(
-                &self.counted(Text::MissingBarcodeCount, p.summary.outside_barcodes),
-            ));
+        let mut items = vec![self.format(
+            Text::ReportPage,
+            &[("number", &p.number.to_string()), ("size", &size)],
+        )];
+        let s = p.summary;
+        // Suppressed symbols must still be disclosed on their own page.
+        if s.outside_barcodes > 1 || (s.outside_barcodes > 0 && s.omitted > 0) {
+            items.push(self.counted(Text::MissingBarcodeCount, s.outside_barcodes));
         }
-        if p.summary.partial_barcodes != 0 {
-            items.push(line(
-                &self.counted(Text::PartialBarcodeCount, p.summary.partial_barcodes),
-            ));
+        if s.partial_barcodes > 1 || (s.partial_barcodes > 0 && s.omitted > 0) {
+            items.push(self.counted(Text::PartialBarcodeCount, s.partial_barcodes));
         }
-        if p.summary.info != 0 {
+        if s.info != 0 {
             let declared = format!(
                 "{} × {}",
                 g.declared_width_mm.map(mm).unwrap_or_else(|| "–".into()),
                 g.declared_height_mm.map(mm).unwrap_or_else(|| "–".into())
             );
-            items.push(line(
-                &self.format(Text::PageSizeDifference, &[("declared", &declared)]),
-            ));
+            items.push(self.format(Text::PageSizeDifference, &[("declared", &declared)]));
         }
-        for f in &p.findings {
+        let mut findings = p.findings.iter().collect::<Vec<_>>();
+        findings.sort_by_key(|f| {
+            (
+                f.kind != Some(ElementKind::Barcode),
+                f.visibility != Some(Visibility::Outside),
+            )
+        });
+        for f in findings {
             if let (Some(kind), Some(element), Some(visibility)) = (f.kind, f.element, f.visibility)
             {
-                let object = format!(
-                    "{} #{}",
-                    self.text(match kind {
-                        ElementKind::Barcode => Text::ReportBarcode,
-                        ElementKind::Caption => Text::ReportCaption,
-                        ElementKind::Graphic => Text::ReportGraphic,
-                        ElementKind::Text => Text::ObjectText,
-                        ElementKind::Bitmap => Text::ReportBitmap,
-                    }),
-                    element
+                let description = self.text(match kind {
+                    ElementKind::Barcode => Text::ReportBarcode,
+                    ElementKind::Caption => Text::ReportCaption,
+                    ElementKind::Graphic => Text::ReportGraphic,
+                    ElementKind::Text => Text::ObjectText,
+                    ElementKind::Bitmap => Text::ReportBitmap,
+                });
+                let object = self.format(
+                    Text::ReportObject,
+                    &[("kind", description), ("number", &element.to_string())],
                 );
                 let key = match visibility {
                     Visibility::Outside => Text::ClipOutside,
+                    Visibility::Partial if kind == ElementKind::Barcode => Text::ClipBarcode,
                     Visibility::Partial => Text::ClipPartial,
                     Visibility::Unknown => Text::ClipUncertain,
                 };
-                items.push(line(&self.format(key, &[("object", &object)])));
+                items.push(self.format(key, &[("object", &object)]));
             } else if f.code == "job.incomplete" {
-                items.push(line(self.text(Text::ReportIncomplete)));
+                items.push(self.text(Text::ReportIncomplete).to_owned());
             } else if f.code != "media.size_difference" {
-                let mut body = self.print_warning(&Notice {
-                    width_mm: g.width_mm,
-                    height_mm: g.height_mm,
-                    warning: JobWarning {
-                        code: f.code.clone(),
-                        page: p.number,
-                        bytes: f.bytes.clone(),
-                        declaration: f.declaration.clone(),
-                        message: f.message.clone(),
-                    },
-                });
+                let mut body = self.finding_detail(&f.code, &f.message, None);
                 if let Some(span) = f.bytes.as_ref() {
                     body.push_str(" · ");
                     body.push_str(&self.format(
@@ -115,11 +99,18 @@ impl Language {
                         ],
                     ));
                 }
+                if let Some(value) = &f.declaration {
+                    body.push('\n');
+                    body.push_str(&value.escape_default().to_string());
+                    if f.bytes.as_ref().is_some_and(|r| r.len() > 96) {
+                        body.push('…');
+                    }
+                }
                 items.push(body);
             }
         }
-        if p.summary.omitted > 0 {
-            items.push(line(&self.counted(Text::ReportOmitted, p.summary.omitted)));
+        if s.omitted > 0 {
+            items.push(self.counted(Text::ReportOmitted, s.omitted));
         }
         items.join("\n")
     }

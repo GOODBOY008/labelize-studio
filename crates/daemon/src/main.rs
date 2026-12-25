@@ -374,18 +374,7 @@ fn run() -> Result<()> {
                     false,
                 )
             } else {
-                anyhow::ensure!(
-                    !accept_missing_barcodes,
-                    "No current missing-barcode report for this job"
-                );
-                (
-                    Request::Decide {
-                        id,
-                        revision,
-                        decision: Decision::Approve,
-                    },
-                    false,
-                )
+                bail!("This older job needs a new review. Use resolve {id} --revision {revision} --decision retry-current");
             }
         }
         Action::Cancel { id, revision } => (

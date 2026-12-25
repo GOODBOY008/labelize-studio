@@ -463,3 +463,26 @@ fn an_unreadable_legacy_input_releases_the_front_of_the_queue() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_approved_work_cannot_bypass_the_new_report_on_restart() -> Result<()> {
+    use labelize_printer_core::Decision;
+    let (_tmp, store, mut job, guard) = claimed(OutputFormat::Png)?;
+    job.lifecycle.version = 2;
+    job.lifecycle.approval = Some("old-generic-approval".into());
+    store.put(&mut job)?;
+    assert!(output::prepare(&store, &guard, &mut job).is_err());
+    assert_eq!(job.state, JobState::Held);
+    assert_eq!(job.lifecycle.hold, Some(HoldReason::Dependency));
+    assert!(job.lifecycle.intent.is_none());
+    assert!(!job.destination()?.exists());
+    drop(guard);
+    assert!(store
+        .decide(&job.id, job.lifecycle.revision, Decision::ResumeOriginal)
+        .is_err());
+    let retried = store.decide(&job.id, job.lifecycle.revision, Decision::RetryCurrent)?;
+    assert!(retried.requires_diagnostics_v2() && retried.lifecycle.approval.is_none());
+    assert_eq!(retried.id, job.id);
+    assert_eq!(output::render_job(&store.paths, &retried)?.page_count, 3);
+    Ok(())
+}

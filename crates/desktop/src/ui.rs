@@ -7,11 +7,11 @@ use gpui::{prelude::*, *};
 #[cfg(windows)]
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonVariant, ButtonVariants},
     dialog::DialogButtonProps,
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    scroll::ScrollableElement,
+    scroll::{ScrollableElement, Scrollbar, ScrollbarShow},
     Disableable, Icon, IconName, Root, Selectable, Sizable, TitleBar, WindowExt as _,
 };
 use labelize_printer_core::{
@@ -135,17 +135,52 @@ pub(crate) fn review_labels(consent: Consent) -> (Text, Text) {
     }
 }
 
-fn review_body(detail: String, height: Pixels) -> impl IntoElement {
+fn review_body(detail: String, height: Pixels, scroll: &ScrollHandle) -> impl IntoElement {
+    let keyboard = scroll.clone();
     div()
-        .id("print-review-body")
-        .w_full()
+        .relative()
         .min_w_0()
-        .max_h(height * 0.44)
-        .overflow_y_scroll()
-        .whitespace_normal()
-        .text_sm()
-        .line_height(relative(1.5))
-        .child(detail)
+        .w_full()
+        .child(
+            div()
+                .id("print-review-body")
+                .focusable()
+                .tab_index(0)
+                .w_full()
+                .min_w_0()
+                .pr_3()
+                .max_h(height * 0.44)
+                .track_scroll(scroll)
+                .overflow_y_scroll()
+                .whitespace_normal()
+                .text_sm()
+                .line_height(relative(1.5))
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let mut offset = keyboard.offset();
+                    let step = keyboard.bounds().size.height * 0.85;
+                    let bottom = -keyboard.max_offset().height;
+                    offset.y = match event.keystroke.key.as_str() {
+                        "pagedown" => (offset.y - step).max(bottom),
+                        "pageup" => (offset.y + step).min(px(0.)),
+                        "home" => px(0.),
+                        "end" => bottom,
+                        _ => return,
+                    };
+                    keyboard.set_offset(offset);
+                    cx.stop_propagation();
+                    window.refresh();
+                })
+                .child(detail),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .child(Scrollbar::vertical(scroll).scrollbar_show(ScrollbarShow::Always)),
+        )
 }
 
 pub(crate) fn confirm_output(
@@ -157,6 +192,8 @@ pub(crate) fn confirm_output(
     detail: String,
 ) -> async_channel::Receiver<bool> {
     let (tx, rx) = async_channel::bounded(1);
+    let scroll = ScrollHandle::default();
+    let high_risk = matches!(accept, Text::ConfirmMissingBarcodes);
     window.open_dialog(cx, move |dialog, window, _| {
         let ok = tx.clone();
         let close = tx.clone();
@@ -169,14 +206,23 @@ pub(crate) fn confirm_output(
                 div()
                     .whitespace_normal()
                     .pr_2()
+                    .when(high_risk, |t| {
+                        t.text_color(rgb(0xa22a34))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
                     .child(language.text(heading)),
             )
             .button_props(
                 DialogButtonProps::default()
                     .cancel_text(language.text(Text::Cancel))
-                    .ok_text(language.text(accept)),
+                    .ok_text(language.text(accept))
+                    .ok_variant(if high_risk {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Primary
+                    }),
             )
-            .child(review_body(detail.clone(), size.height))
+            .child(review_body(detail.clone(), size.height, &scroll))
             .on_ok(move |_, _, _| {
                 let _ = ok.try_send(true);
                 true
@@ -1213,13 +1259,14 @@ impl PrinterApp {
                 );
                 if !confirm {
                     s.modal = false;
+                    let scroll = ScrollHandle::default();
                     w.open_dialog(cx, move |dialog, window, _| {
                         let size = window.viewport_size();
                         dialog
                             .width(px(540.).min(size.width - px(38.)))
                             .max_h(size.height * 0.74)
                             .title(language.text(Text::ReportDetails))
-                            .child(review_body(detail.clone(), size.height))
+                            .child(review_body(detail.clone(), size.height, &scroll))
                     });
                     cx.notify();
                     return None;
@@ -1702,6 +1749,9 @@ impl PrinterApp {
                             .on_click(cx.listener(move |s, _, _, cx| s.open_path(&parent, cx))),
                     );
                     for (index, (decision, label)) in actions.into_iter().enumerate() {
+                        if decision == Decision::ResumeOriginal && job.needs_fresh_review() {
+                            continue;
+                        }
                         let held = job.clone();
                         controls = controls.child(
                             Button::new(("resolve", index))
@@ -1723,13 +1773,20 @@ impl PrinterApp {
                             ),
                         );
                     }
-                    let label = job
-                        .lifecycle
-                        .report
-                        .as_ref()
-                        .map_or(Text::AcceptWarning, |r| {
-                            review_labels(Consent::required(r.summary)).1
-                        });
+                    let (label, action) = if job.needs_fresh_review() {
+                        row = row.child(div().text_xs().child(self.text(Text::LegacyReview)));
+                        (Text::UseCurrentEngine, Decision::RetryCurrent)
+                    } else {
+                        (
+                            job.lifecycle
+                                .report
+                                .as_ref()
+                                .map_or(Text::AcceptWarning, |r| {
+                                    review_labels(Consent::required(r.summary)).1
+                                }),
+                            Decision::Approve,
+                        )
+                    };
                     let preview = job.clone();
                     let approve = job.clone();
                     controls = controls
@@ -1747,7 +1804,7 @@ impl PrinterApp {
                                 .label(self.text(label))
                                 .disabled(self.busy())
                                 .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.confirm_job(&approve, Decision::Approve, w, cx)
+                                    s.confirm_job(&approve, action, w, cx)
                                 })),
                         );
                 }

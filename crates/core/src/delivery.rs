@@ -505,6 +505,10 @@ impl JobLock {
             "Invalid commit state"
         );
         job.verify_input(&store.paths)?;
+        ensure!(
+            !job.needs_fresh_review(),
+            "Review the older job with the current engine"
+        );
         if job.requires_diagnostics_v2() {
             let report = store.job_report(&job.id, job.lifecycle.revision)?;
             ensure!(
