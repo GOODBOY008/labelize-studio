@@ -19,7 +19,7 @@ for target in targets:
         assert manifest['source_commit'] == os.environ['GITHUB_SHA'], 'Adapter commit mismatch'
     assert manifest['lock_sha256'] == hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest(), 'Build lock mismatch'
     assert identity['target'] == target
-    assert {'job_media_v1', 'job_diagnostics_v1'} <= set(identity['capabilities'])
+    assert {'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2'} <= set(identity['capabilities'])
     assert f"engine-p{identity['protocol']}-v{identity['labelize_version']}-r{identity['revision']}" == tag
     binary = 'labelize-studio-engine' + ('.exe' if 'windows' in target else '')
     with tarfile.open(root / f'labelize-studio-engine-{target}.tar.gz') as archive:

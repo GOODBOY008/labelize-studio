@@ -17,6 +17,7 @@ pub fn identity() -> Identity {
         capabilities: CAPABILITIES
             .iter()
             .chain(JOB_CAPABILITIES)
+            .chain(std::iter::once(&engine::protocol::DIAGNOSTICS_V2))
             .map(|v| (*v).into())
             .collect(),
         design_versions: (1..=4).collect(),
@@ -25,6 +26,9 @@ pub fn identity() -> Identity {
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        Operation::RenderJobV2 { request } => {
+            Ok(serde_json::to_value(document::render_job_v2(&request)?)?)
+        }
         Operation::RenderJobV1 { request } => {
             Ok(serde_json::to_value(document::render_job(&request)?)?)
         }

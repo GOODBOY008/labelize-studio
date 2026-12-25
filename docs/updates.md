@@ -24,7 +24,23 @@ paper policy, reference clock, output type and document kind. The host checks
 the engine identity, page and copy order, dimensions and artifact paths
 before consuming the result.
 
-New update offers must include both capabilities. Installed legacy engines
+The additional `job_diagnostics_v2` capability enables `render_job_v2`.
+It keeps protocol 1 and the v1 schemas intact. The request carries one
+`settings.job_policy` with a frozen UTC clock. Inspection returns a report.
+A clean render returns a report and files. A render with warnings returns
+only the report until the caller supplies the matching `expected_report_id`.
+A changed report withholds output again, even if its warnings disappeared.
+Preview uses its own private directory and cannot authorize delivery.
+
+The report binds the input digest, engine, output format, paper settings,
+source and output sizes, page and copy order, and diagnostic evidence.
+Changing display language or reordering findings cannot invalidate it.
+The host separately checks the job, destination and user decision.
+It rejects unknown diagnostics, inconsistent totals, unexpected files and
+responses over 4 MiB. The activation probe tests a real missing barcode
+and verifies that the engine withholds artifacts until the report matches.
+
+New update offers must include v1 and v2 capabilities. Installed legacy engines
 remain available for compatible work and rollback. Old hosts continue to use the
 existing operations. A new host refuses an explicit media policy if the
 selected engine cannot honor it. Updater probes include an EPL render and
@@ -37,7 +53,8 @@ The [engine workflow](../.github/workflows/engine.yml) checks upstream stable La
 The bundled engine and release discovery share the minimum revision in
 [adapter-revisions.json](../crates/engine/adapter-revisions.json). For Labelize
 1.15.0 the job protocol starts at revision 2. Revision 1 is reserved for
-scheduled builds using the earlier adapter. Other SDK versions start at
+scheduled builds using the earlier adapter. Labelize 1.16.0 starts at
+revision 3 with v2 diagnostics. Other SDK versions start at
 revision 1 unless listed. An explicit rebuild can use a higher revision.
 
 Packages use `engine-p1-vX.Y.Z-rN` tags and contain the executable, `engine.json`, the build lockfile and dependency notices. Per-target manifests and `SHA256SUMS` accompany the archives. Every engine release is explicitly non-latest, keeping `/releases/latest` on the Studio installer channel. Studio's application updater ignores engine tags; engine discovery requires protocol 1, the running architecture, existing design versions and all required operations. An incompatible upstream change blocks engine publication until the adapter is fixed; it does not force an application release.
