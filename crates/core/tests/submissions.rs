@@ -31,6 +31,7 @@ fn setup() -> Result<(tempfile::TempDir, AppPaths, DocumentSubmission)> {
         engine: engine.clone(),
         input_sha256: String::new(),
         approval: None,
+        confirmation: None,
     };
     submission.stage(&paths, |dest| {
         atomic_write(dest, b"N\nq384\nQ256,24\nLO4,4,4,4\nP1\n")?;
@@ -122,10 +123,10 @@ fn v1_migration_includes_wal_and_is_blocked_by_an_old_owner() -> Result<()> {
     let saved: String = old_snapshot.query_row("SELECT body FROM jobs", [], |row| row.get(0))?;
     assert_eq!(saved, body.to_string());
     let version: u32 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     drop(store);
     assert_eq!(Store::open(paths.clone())?.job(&job.id)?, upgraded);
-    old.execute_batch("PRAGMA user_version=3")?;
+    old.execute_batch("PRAGMA user_version=4")?;
     assert!(Store::open(paths).is_err());
     Ok(())
 }
@@ -173,5 +174,50 @@ fn a_staged_or_rejected_request_is_not_a_queued_job() -> Result<()> {
     assert!(error.downcast_ref::<std::io::Error>().is_some());
     assert!(!path.parent().unwrap().exists());
     assert_eq!(store.jobs(10)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn v2_upgrade_preserves_accepted_rows_and_validates_the_wal_before_switching_writers() -> Result<()>
+{
+    let (_temp, paths, request) = setup()?;
+    let store = Store::open(paths.clone())?;
+    let job = store.accept_document(&request)?;
+    drop(store);
+    let db = Connection::open(paths.database())?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; DROP TABLE job_reports; PRAGMA user_version=2;")?;
+    let original: String = db.query_row("SELECT body FROM jobs", [], |r| r.get(0))?;
+    let version = || db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0));
+    let owner = DataOwner::acquire(&paths)?;
+    assert!(Store::open(paths.clone()).is_err());
+    drop(owner);
+    db.execute("UPDATE jobs SET revision=revision+1", [])?;
+    assert!(Store::open(paths.clone()).is_err());
+    assert_eq!(version()?, 2);
+    assert!(db.prepare("SELECT body FROM job_reports").is_err());
+    db.execute("UPDATE jobs SET revision=revision-1", [])?;
+    let upgraded = Store::open(paths.clone())?;
+    assert_eq!(version()?, 3);
+    assert_eq!(upgraded.job(&job.id)?, job);
+    assert_eq!(
+        db.query_row("SELECT body FROM jobs", [], |r| r.get::<_, String>(0))?,
+        original
+    );
+    let backups = fs::read_dir(&paths.root)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("printer-v2-"))
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 2);
+    for backup in backups {
+        let snapshot = Connection::open(backup.path())?;
+        assert_eq!(
+            snapshot.query_row("SELECT body FROM jobs", [], |r| r.get::<_, String>(0))?,
+            original
+        );
+        assert_eq!(
+            snapshot.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+            2
+        );
+    }
     Ok(())
 }

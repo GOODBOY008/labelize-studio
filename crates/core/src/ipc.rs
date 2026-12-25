@@ -17,7 +17,8 @@ const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 
 // Keep the profile lock shared across generations, but make it impossible
 // for an old daemon to deserialize a new request and silently drop fields.
-const CURRENT: &str = "labelize-v2";
+const CURRENT: &str = "labelize-v3";
+const PREVIOUS: &str = "labelize-v2";
 const LEGACY: &str = "labelize-printer";
 
 fn endpoint_id(paths: &AppPaths, namespace: &str) -> String {
@@ -181,8 +182,9 @@ pub fn stop_if_running(paths: &AppPaths) -> Result<Option<Response>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == 1 {
-        if let Some(previous) = connect(paths, LEGACY)? {
+    if matches!(version, 1 | 2) {
+        let namespace = if version == 1 { LEGACY } else { PREVIOUS };
+        if let Some(previous) = connect(paths, namespace)? {
             return exchange(paths, previous, Request::Shutdown).map(Some);
         }
     }

@@ -218,6 +218,25 @@ impl JobRecord {
     }
 
     fn snapshot_digest(&self) -> Result<String> {
+        if self.requires_diagnostics_v2() {
+            let reference = self
+                .lifecycle
+                .report
+                .as_ref()
+                .context("Missing export report")?;
+            return Ok(digest(&serde_json::to_vec(&(
+                "delivery-v3",
+                &self.id,
+                &self.created_at,
+                &self.input,
+                &self.lifecycle.input_sha256,
+                &self.settings,
+                &self.engine,
+                self.lifecycle.delivery_generation,
+                &self.lifecycle.confirmation,
+                reference,
+            ))?));
+        }
         Ok(digest(&serde_json::to_vec(&(
             &self.id,
             &self.created_at,
@@ -486,6 +505,13 @@ impl JobLock {
             "Invalid commit state"
         );
         job.verify_input(&store.paths)?;
+        if job.requires_diagnostics_v2() {
+            let report = store.job_report(&job.id, job.lifecycle.revision)?;
+            ensure!(
+                job.permits_report(&report)?,
+                "Review the current job before committing"
+            );
+        }
         let dir = job.staging()?;
         let (receipt, sha) = read_receipt(&job.evidence(&store.paths)?)?;
         receipt.validate_identity(job)?;

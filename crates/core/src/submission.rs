@@ -80,8 +80,14 @@ impl DocumentSubmission {
         let send = || {
             platform::request_work(
                 paths,
-                Request::SubmitDocumentV2 {
-                    submission: Box::new(self.clone()),
+                if self.confirmation.is_some() {
+                    Request::SubmitDocumentV3 {
+                        submission: Box::new(self.clone()),
+                    }
+                } else {
+                    Request::SubmitDocumentV2 {
+                        submission: Box::new(self.clone()),
+                    }
                 },
             )
         };

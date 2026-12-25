@@ -6,19 +6,27 @@ under one application name. The system print dialog still lists **Labelize Print
 
 ## Upgrading a Studio workspace and print history
 
-The job-aware build uses database schema 2. Before upgrading, finish active
+The job-aware build uses database schema 3. Before upgrading, finish active
 exports, quit all old Studio windows and stop the old background process.
 The local control socket is versioned so an old service cannot silently
 ignore new print settings. The explicit `stop` command can still ask a
 previous service to shut down when idle.
+
+Schema 3 stores per-page diagnostic details and binds decisions to a specific
+report and delivery generation. The control socket uses `labelize-v3`.
+The independent engine remains on protocol 1. Older applications cannot
+open an upgraded database. After new jobs have been accepted, keep the
+current profile and use a compatible application to recover it. Restoring
+a pre-upgrade database at that point would lose the new job evidence.
 
 Keep the original profile, including its job folders, draft blobs and engine
 packages. Allow room for a complete database backup. If an old worker,
 installation lock or insufficient free space prevents migration, resolve that
 condition and reopen Studio.
 
-On first use Studio takes an exclusive ownership lock, copies the v1 database
-including committed WAL data into a new `printer-v1-<uuid>.sqlite3` file and
+On first use Studio takes an exclusive ownership lock, copies the schema 1 or 2
+database including committed WAL data into a new `printer-v1-<uuid>.sqlite3`
+or `printer-v2-<uuid>.sqlite3` file and
 checks the copy before applying a transaction. The existing `workspace/`
 drafts remain in place. New saves use `workspace-v2/` with the preceding
 manifest retained for recovery. Keep both generations until the new session,
@@ -105,7 +113,7 @@ package instead of installing a second copy. The application launcher displays
 
 | Item | Retained behavior |
 | --- | --- |
-| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files. Schema 2 upgrades the database in place after backup. |
+| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files. Schema 3 upgrades the database in place after backup. |
 | Output | Existing output folder and saved PDF/PNG files remain in place. |
 | System printer | Same queue identifier `LabelizePrinter` and display name **Labelize Printer**. |
 | Templates | Existing `.labelize.json` files, printer-language files, and embedded assets remain readable. |
