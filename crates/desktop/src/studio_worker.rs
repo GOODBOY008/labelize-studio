@@ -328,4 +328,66 @@ mod tests {
         assert!(!settings.output_dir.exists());
         Ok(())
     }
+
+    #[test]
+    fn filled_design_and_epl_share_one_review_that_changes_with_the_record() -> Result<()> {
+        use labelize_printer_core::{
+            design::TemplateLanguage, engine::protocol::PaperMode, OutputFormat,
+        };
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let mut settings = Settings {
+            format: OutputFormat::Png,
+            output_dir: tmp.path().join("files"),
+            width_mm: 60.,
+            height_mm: 50.,
+            dpmm: 8,
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Fixed;
+        settings.job_policy.clock_unix_ms = Some(0);
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/print-templates");
+        let mut records = Vec::new();
+        for name in ["first.json", "second.json"] {
+            let template = TemplateRecord {
+                language: TemplateLanguage::Epl,
+                values: serde_json::from_slice(&fs::read(samples.join(name))?)?,
+            };
+            let mut pair = Vec::new();
+            for (kind, file) in [
+                (DocumentKind::Design, "shipping.labelize.json"),
+                (DocumentKind::Epl, "shipping.tpl.epl"),
+            ] {
+                let shown = preview(
+                    &paths,
+                    fs::read(samples.join(file))?,
+                    kind,
+                    settings.clone(),
+                    Some(template.clone()),
+                    Arc::new(AtomicBool::new(false)),
+                )?;
+                assert!(shown.template.as_ref().unwrap().problems.is_empty());
+                let report = shown.analysis.as_ref().unwrap();
+                let filled = fs::read(shown.directory.path().join(FILLED_JOB))?;
+                assert_eq!(report.input_sha256, JobReportV2::input_digest(&filled));
+                // The QR starts at dot 584, outside the 480-dot fixed sheet.
+                assert_eq!(report.summary.outside_barcodes, 1);
+                let checked = preflight(
+                    &paths,
+                    ExportInput::Filled(shown.directory, shown.engine),
+                    DocumentKind::Epl,
+                    settings.clone(),
+                    file.into(),
+                )?;
+                assert_eq!(checked.report.as_ref().unwrap().report_id, report.report_id);
+                assert!(checked.submit(&paths, Consent::Warnings).is_err());
+                pair.push(report.report_id.clone());
+            }
+            assert_eq!(pair[0], pair[1]);
+            records.push(pair.remove(0));
+        }
+        assert_ne!(records[0], records[1]);
+        assert!(!settings.output_dir.exists());
+        Ok(())
+    }
 }
