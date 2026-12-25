@@ -64,6 +64,7 @@ jobs:
           LABELIZE_CLI=labelize cargo test -p labelize-studio-engine --release --locked --test print_templates template_previews_match_native_jobs_and_scan
       - run: cargo test -p labelize-printer --lib --bins --release --locked
       - run: python3 scripts/test/update-smoke.py --profile release
+      - run: python3 scripts/test/diagnostics-contract.py --bin-dir target/release
       - run: python3 scripts/test/smoke.py --profile release
       - run: python3 scripts/test/macos-migration.py
       - run: python3 scripts/package/collect-licenses.py
@@ -103,6 +104,7 @@ jobs:
         shell: powershell
         run: ./scripts/test/windows-queue.ps1
       - run: python scripts/test/update-smoke.py --profile release
+      - run: python scripts/test/diagnostics-contract.py --bin-dir target/release
       - run: python scripts/test/smoke.py --profile release --skip-ipp
       - run: python scripts/package/collect-licenses.py
       - name: Build NSIS installer
@@ -146,6 +148,7 @@ jobs:
             cargo test -p labelize-printer-core --release --locked
             cargo test -p labelize-printer --lib --release --locked
             python3 scripts/test/update-smoke.py --profile release
+            python3 scripts/test/diagnostics-contract.py --bin-dir target/release
             python3 scripts/test/smoke.py --profile release
             python3 scripts/package/collect-licenses.py
             bash scripts/package/linux.sh

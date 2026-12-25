@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Run the actual host and engine, optionally comparing a Labelize server and a v1 pair.
+
+No installer, system printer, login service, external network or third-party
+Python module is used. All documents and profiles are disposable.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+EXE = ".exe" if os.name == "nt" else ""
+DAEMON = "labelize-printer-daemon" + EXE
+ENGINE = "labelize-studio-engine" + EXE
+CLEAN = b"N\nq384\nQ256,24\nLO10,10,80,24\nP1\n"
+LARGE = b"N\nq640\nQ320,24\nLO10,10,80,24\nP1\n"
+MISSING = b'N\nq480\nQ320,24\nLO10,10,80,24\nB520,30,0,1,2,2,50,N,"ABC"\nP1\n'
+PARTIAL = MISSING.replace(b"B520", b"B440")
+BAD = b"N\nq480\nQabc,24\nQdef,24\nQ320,24\nLO10,10,80,24\nP1\n"
+MIXED = CLEAN + b"N\nq640\nLO24,4,12,12\nP1\n"
+SAMPLES = {
+    "epl": MIXED,
+    "zpl": b"^XA^PW384^LL256^FO12,8^GB48,28,4^FS^PQ2^XZ",
+    "tspl": b"SIZE 60 mm,40 mm\nDIRECTION 1\nCLS\nBAR 4,4,12,12\nPRINT 1,1\n",
+    "cpcl": b"! 0 203 203 40 1\nPAGE-WIDTH 64\nLINE 4 4 19 4 3\nPRINT\n",
+    "dpl": b"\x02L\rD11\rm\r1X1100000400005L020005\rE\r",
+}
+
+
+def eventually(check, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(.1)
+    raise AssertionError("Timed out waiting for an isolated job")
+
+
+def size(data):
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    return struct.unpack(">II", data[16:24])
+
+
+class Host:
+    def __init__(self, base, binary):
+        self.base = base
+        self.directory = binary
+        self.state = base / "profile"
+        self.env = dict(os.environ, LABELIZE_PRINTER_HOME=str(self.state),
+                        HOME=str(base), CFFIXED_USER_HOME=str(base))
+        if os.name != "nt":
+            self.env["TMPDIR"] = "/tmp"
+        self.config = self.read("settings")
+        self.config.update(width_mm=60., height_mm=40., dpmm=8, format="png",
+                           output_dir=str(base / "delivery"), antialias=False,
+                           autostart=False, setup_complete=False, render_mode="raster", png_scale=1)
+        config = base / "config.json"
+        config.write_text(json.dumps(self.config), encoding="utf8")
+        self.read("settings", "--file", config)
+        # Saving settings probes the configured parent directory for writability.
+        assert not any(Path(self.config["output_dir"]).iterdir())
+        self.identity = self.read("history")["engine"]["identity"]
+        assert self.identity["protocol"] == 1
+        print("Engine", self.identity["target"], self.identity["labelize_version"],
+              "adapter", self.identity["revision"])
+
+    def run(self, *args):
+        return subprocess.run([self.directory / DAEMON, "--data-dir", self.state, *args],
+                              capture_output=True, env=self.env, timeout=90)
+
+    def read(self, *args):
+        result = self.run(*args)
+        assert result.returncode == 0, (args, result.stderr)
+        return json.loads(result.stdout)
+
+    def idle(self):
+        eventually(lambda: self.run("status").returncode != 0)
+        status = self.read("history")
+        assert not status["raw_listening"] and not status["platform"]["ipp_running"]
+
+    def deliver(self, name, data, expected, paper="fixed", language="epl"):
+        path = self.base / (name + "." + language)
+        path.write_bytes(data)
+        cmd = self.run("submit", path, "--format", "png", "--paper", paper, "--title", name, "--wait")
+        tasks = [j for j in self.read("history")["jobs"] if j["title"] == name]
+        assert len(tasks) == 1, (name, tasks, cmd.stderr)
+        job = tasks[0]
+        assert job["state"] == expected, (name, job, cmd.stderr)
+        assert bool(job["output_files"]) == (expected == "saved")
+        if expected == "saved":
+            assert cmd.returncode == 0 and all(Path(p).is_file() for p in job["output_files"])
+        else:
+            assert cmd.returncode != 0
+        return job
+
+    def analyze(self, data, language, output, paper="follow", scale=1, expected=None):
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        source = work / "input"
+        source.write_bytes(data)
+        settings = dict(self.config, job_policy=dict(paper=paper, clock_unix_ms=0))
+        if scale != 1:
+            settings.update(png_scale=scale, render_mode="vector")
+        request = dict(input=str(source), directory=str(work / "result"), kind=language,
+                       settings=settings, output=output, expected_report_id=expected)
+        req, out = work / "request.json", work / "response.json"
+        req.write_text(json.dumps(dict(protocol=1, operation=dict(
+            operation="render_job_v2", request=request))), encoding="utf8")
+        subprocess.run([self.directory / ENGINE, "run", "--request", req, "--response", out],
+                       check=True, env=self.env, timeout=60)
+        assert out.stat().st_size <= 4 * 1024 * 1024
+        message = json.loads(out.read_bytes())
+        assert message["engine"] == self.identity and message["error"] is None, message.get("error")
+        reply = message["result"]
+        if reply["status"] != "ready":
+            assert not (work / "result").exists()
+            return reply, []
+        files = reply["artifacts"]
+        assert files == [f"page-{n + 1}.png" for n in range(len(reply["report"]["pages"]))]
+        return reply, [(work / "result" / file).read_bytes() for file in files]
+
+
+def check_host(host):
+    assert "job_diagnostics_v2" in host.identity["capabilities"]
+    a = host.deliver("missing", MISSING, "held")
+    assert not any(Path(host.config["output_dir"]).iterdir())
+    assert a["lifecycle"]["hold"] == "approval"
+    rev = str(a["lifecycle"]["revision"])
+    report = host.read("job", a["id"], "--report")
+    assert report["summary"]["outside_barcodes"] == 1
+    assert a["lifecycle"]["report"]["report_id"] == report["report_id"]
+    assert host.run("approve", a["id"], "--revision", rev).returncode != 0
+    assert host.run("retry", a["id"]).returncode != 0
+    assert host.read("job", a["id"]) == a
+    clean = host.deliver("intact", LARGE, "saved")
+    assert clean["lifecycle"]["report"]["summary"]["info"] == 1
+    good = Path(clean["output_files"][0]).read_bytes()
+    assert size(good) == (480, 320)
+    host.idle()
+    approve = ["approve", a["id"], "--revision", rev, "--accept-missing-barcodes"]
+    host.read(*approve)
+    assert host.run(*approve).returncode != 0
+    eventually(lambda: host.read("job", a["id"])["state"] == "saved")
+    result = host.read("job", a["id"])
+    assert len(result["output_files"]) == 1 and len(result["lifecycle"]["decisions"]) == 1
+    assert Path(result["output_files"][0]).read_bytes() == good
+    assert result["lifecycle"]["confirmation"]["consent"] == "missing_barcodes"
+    assert len(list(Path(host.config["output_dir"]).iterdir())) == 2
+    print("PASS D05-D07, J02 equal pixels, distinct risks, explicit one-time decision")
+    partial = host.deliver("partial", PARTIAL, "held")
+    assert partial["lifecycle"]["report"]["summary"]["partial_barcodes"] == 1
+    bad = host.deliver("ignored", BAD, "held")
+    findings = host.read("job", bad["id"], "--report")["pages"][0]["findings"]
+    assert [d["declaration"] for d in findings] == ["Qabc,24", "Qdef,24"]
+    for item in findings:
+        span = item["bytes"]
+        assert BAD[span["start"]:span["end"]].decode() == item["declaration"]
+    for i, (data, code) in enumerate([(BAD, "media.invalid"), (CLEAN + b"N\nLO1,2,4,6\n", "job.incomplete"),
+                                     (MIXED + b"N\nGW0,0,4,6,abc", "data.truncated")]):
+        failure, _ = host.analyze(data, "epl", "inspect")
+        assert failure["status"] == "rejected" and failure["failure"]["code"] == code
+        host.deliver("bad-" + str(i), data, "failed", "follow")
+    print("PASS D02-D04 strict errors and exact declaration ranges")
+    pages = LARGE + MISSING + CLEAN * 18
+    held, _ = host.analyze(pages, "epl", "render", "fixed")
+    assert held["reason"] == "findings" and len(held["report"]["pages"]) == 20
+    assert held["report"]["pages"][1]["summary"]["outside_barcodes"] == 1
+    changed, _ = host.analyze(pages, "epl", "render", "fixed", expected="0"*64)
+    assert changed["reason"] == "changed"
+    granted, encoded = host.analyze(pages, "epl", "render", "fixed",
+                                    expected=held["report"]["report_id"])
+    assert len(encoded) == 20 and granted["report"] == held["report"]
+    scaled, files = host.analyze(MIXED, "epl", "render", scale=2)
+    assert [size(p) for p in files] == [(768, 512), (1280, 512)]
+    assert scaled["report"]["pages"][1]["geometry"]["height_source"] == "inherited"
+    host.idle()
+    print("PASS D09, D12, J06 withheld all files, checked drift and scaled geometry")
+
+def compare_capture(host, labelize):
+    # Keep both listener addresses on loopback, even on shared CI hosts.
+    with socket.socket() as a, socket.socket() as b:
+        for sock in (a, b):
+            sock.bind(("127.0.0.1", 0))
+        http, tcp = a.getsockname()[1], b.getsockname()[1]
+    base = f"http://127.0.0.1:{http}/printer/labels"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(path=""):
+        with opener.open(base + path, timeout=5) as response:
+            return response.read()
+
+    def online():
+        assert server.poll() is None
+        try:
+            return json.loads(request())
+        except OSError:
+            return None
+
+    version = subprocess.check_output([labelize, "--version"], text=True).strip().split()[-1]
+    assert version == host.identity["labelize_version"], "Capture and Studio SDK versions differ"
+    server = subprocess.Popen([labelize, "serve", "--host", "127.0.0.1",
+                               "--port", str(http), "--printer-port", str(tcp),
+                               "--printer-width", "60", "--printer-height", "40"],
+                              stdout=subprocess.DEVNULL)
+    try:
+        assert eventually(online)["labels"] == []
+        total = 0
+        for language, data in SAMPLES.items():
+            reply, files = host.analyze(data, language, "render")
+            assert reply["status"] == "ready", reply
+            pages = reply["report"]["pages"]
+            assert len(pages) == len(files) == (2 if language in ("epl", "zpl") else 1)
+            with socket.create_connection(("127.0.0.1", tcp), timeout=5) as stream:
+                stream.sendall(data)
+            total += len(files)
+
+            def complete():
+                entries = json.loads(request())["labels"]
+                return entries if len(entries) >= total else None
+
+            entries = list(reversed(eventually(complete)[:len(files)]))
+            for entry, page, png in zip(entries, pages, files):
+                assert entry["language"] == language and entry["analysis"] == dict(version=2, **page)
+                assert request(f"/{entry['id']}/image") == png
+                assert size(png) == (page["width"], page["height"])
+            if language == "epl":
+                assert [size(png) for png in files] == [(384, 256), (640, 256)]
+            if language == "zpl":
+                assert [p["copy"] for p in pages] == [1, 2]
+            print("PASS D01/D11", language, [size(png) for png in files])
+    finally:
+        server.terminate()
+        server.wait(timeout=15)
+
+
+def pairs(work, current, legacy):
+    # The old baseline must support both optional v1 job capabilities.
+    for modern_host in (False, True):
+        for modern_engine in (False, True):
+            directory = work / f"pair-{int(modern_host)}-{int(modern_engine)}"
+            directory.mkdir()
+            shutil.copy2((current if modern_host else legacy) / DAEMON, directory / DAEMON)
+            shutil.copy2((current if modern_engine else legacy) / ENGINE, directory / ENGINE)
+            host = Host(directory, directory)
+            assert "job_media_v1" in host.identity["capabilities"]
+            assert ("job_diagnostics_v2" in host.identity["capabilities"]) == modern_engine
+            preview, task = directory / "preview", directory / "task.json"
+            source = directory / "check.epl"
+            source.write_bytes(CLEAN)
+            settings = dict(host.config, job_policy=dict(paper="follow", clock_unix_ms=0))
+            task.write_text(json.dumps(dict(input=str(source), kind="epl", settings=settings)))
+            command = host.run("preview", "--request", task, "--output", preview)
+            assert command.returncode == 0, command.stderr
+            assert size((preview / "page-1.png").read_bytes()) == (384, 256)
+            assert (preview / "analysis.json").exists() == (modern_host and modern_engine)
+            if modern_host and not modern_engine:
+                job = host.deliver("needs-v2", CLEAN, "held", "follow")
+                assert job["lifecycle"]["hold"] == "dependency"
+                assert not any(Path(host.config["output_dir"]).iterdir())
+            else:
+                job = host.deliver("follow", CLEAN, "saved", "follow")
+                assert size(Path(job["output_files"][0]).read_bytes()) == (384, 256)
+            host.idle()
+            if modern_host:
+                downgrade = subprocess.run([legacy / DAEMON, "--data-dir", host.state, "history"],
+                                           env=host.env, capture_output=True, timeout=30)
+                assert downgrade.returncode != 0 and b"newer application version" in downgrade.stderr
+            print("PASS D13/J08", directory.name, job["state"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--labelize", type=Path, help="Matching CLI built with serve and vector")
+    parser.add_argument("--legacy-bin-dir", type=Path, help="Unmodified v1 host and v1 engine siblings")
+    args = parser.parse_args()
+    current = args.bin_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="studio-contract-") as temporary:
+        work = Path(temporary).resolve()
+        host = Host(work, current)
+        try:
+            check_host(host)
+            if args.labelize:
+                compare_capture(host, args.labelize.resolve())
+            if args.legacy_bin_dir:
+                pairs(work, current, args.legacy_bin_dir.resolve())
+        finally:
+            if host.run("status").returncode == 0:
+                host.run("stop")
+
+
+if __name__ == "__main__":
+    main()
