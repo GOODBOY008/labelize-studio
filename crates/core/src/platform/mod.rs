@@ -204,21 +204,26 @@ fn ensure_running(paths: &AppPaths) -> Result<()> {
     std::thread::spawn(move || {
         let _ = exited.send(child.wait());
     });
+    let mut exit = None;
     for _ in 0..150 {
         crate::maintenance::require_ready(paths)?;
         if ipc::request(paths, Request::Status).is_ok() {
             return Ok(());
         }
-        if let Ok(result) = status.recv_timeout(std::time::Duration::from_millis(100)) {
-            // A concurrent login service may already have taken ownership.
-            if ipc::request(paths, Request::Status).is_ok() {
-                return Ok(());
+        let interval = std::time::Duration::from_millis(100);
+        if let Some(result) = exit {
+            // A concurrent login service can own the data directory during
+            // recovery, well before its IPC listener is ready. Wait for that
+            // owner, but report an unopposed failure promptly.
+            if crate::DataOwner::try_acquire(paths)?.is_some() {
+                bail!(
+                    "Background service exited during startup ({result}); see {}",
+                    paths.root.join("daemon.log").display()
+                );
             }
-            bail!(
-                "Background service exited during startup ({}); see {}",
-                result?,
-                paths.root.join("daemon.log").display()
-            );
+            std::thread::sleep(interval);
+        } else if let Ok(result) = status.recv_timeout(interval) {
+            exit = Some(result?);
         }
     }
     bail!(

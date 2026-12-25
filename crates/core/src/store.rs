@@ -30,18 +30,24 @@ impl Drop for DataOwner {
 
 impl DataOwner {
     pub fn acquire(paths: &AppPaths) -> Result<Self> {
+        Self::try_acquire(paths)?.context("Another background instance owns the data directory")
+    }
+
+    pub(crate) fn try_acquire(paths: &AppPaths) -> Result<Option<Self>> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(paths.root.join("daemon.lock"))?;
-        lock.try_lock_exclusive()
-            .context("Another background instance owns the data directory")?;
-        Ok(Self {
-            lock,
-            root: paths.root.clone(),
-        })
+        match lock.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self {
+                lock,
+                root: paths.root.clone(),
+            })),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
