@@ -1,8 +1,57 @@
 # Acceptance record
 
-Updated 2026-12-24. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-26. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
+
+## Job diagnostics v2 (development checks, 2026-12-25)
+
+These checks used isolated development builds of Studio with the Labelize
+1.16.0 SDK candidate and adapter revision 3. The comparison pair was the
+[previous host](https://github.com/GOODBOY008/labelize-studio/commit/cf7921f194d2142e925162e53ba5c3c8e400fdbc)
+with Labelize 1.15.0 and adapter revision 2. The engine protocol remains 1.
+The installer version is unchanged. Use the [development guide](development.md)
+to repeat the [contract tests](../scripts/test/diagnostics-contract.py).
+
+| Input and expected behavior | Local evidence |
+| --- | --- |
+| D01–D04 · Preserve media history and reject incomplete jobs | EPL `q384`, `Q256,24` at 8 dots/mm produced 384 × 256 pixels and 1,920 black dots. Fixed paper preserved both invalid declarations with byte ranges, and required review. Follow mode rejected the same data. A missing final print and a short counted graphic each failed the entire job. [SDK regressions](https://github.com/GOODBOY008/labelize/pull/197) |
+| D05–D10 · Distinguish paper differences from missing ink | Two 480 × 320 PNGs were byte-identical. The intact rectangle saved directly. Adding a fully off-sheet barcode held the job until explicit consent. A partially visible barcode also required review. [The contract test](../scripts/test/diagnostics-contract.py) withheld all 20 artifacts when the second sheet needed review. [SDK tests](https://github.com/GOODBOY008/labelize/pull/198) exercised transforms, uncertain bounds and a missing barcode beyond the detail limit. |
+| D11–D13 · Preserve page order, copies and dimensions | On arm64, loopback capture and the Studio engine matched per-page reports and PNG bytes for EPL, ZPL, TSPL, CPCL and DPL. ZPL copies appeared once each. The final Studio EPL export added 203.2 dpi metadata and used different compression. It retained every pixel of the 384 × 256 preview. Two EPL pages at 2× measured 768 × 512 and 1,280 × 512. [PDF tests](../crates/engine/tests/job_v2.rs) found 48 × 32 and 80 × 32 mm for raster and vector output. New and recent-only EPL tabs opened at 384 × 256. Restored legacy tabs kept 800 × 480. Against 1.15.0, 24 native HTTP and 24 local Worker conversions of EPL matched byte for byte across valid, corrected and absent declarations, both rendering modes and all four width/height overrides. |
+| J01–J03 · Admit once and let other work proceed | [Submission tests](../crates/core/tests/submissions.rs) exercised request replay and conflicting input. [A held job](../crates/daemon/tests/engine_updates.rs) remained accessible after 105 newer entries and a restart. Its ordinary approval failed, and the explicit approval produced one batch. [X11](../scripts/test/x11-export-smoke.py) closed the last window after admission. The runner saved one 20-page PDF in one attempt and exited. |
+| J04–J07 · Recover or ask for verification | [Delivery tests](../crates/core/tests/delivery.rs) covered interrupted staging, intent, publication, accounting, changed input and replaced destinations. A 32-page interruption resumed with the original ID and settings. Intact output was reconciled once. Missing evidence paused the job. [Startup tests](../crates/daemon/tests/on_demand.rs) exercised long Unix endpoints, competing owners and child exits. |
+| J06/J08 · Reject stale consent and incompatible writers | All four host/engine pairings preserved the 384 × 256 preview. Only the new pair exposed a v2 report. A new host with the previous engine held a new export. The previous host refused schema 3. After upgrading a held schema 2 job, a generic decision failed. Reinspection kept its ID and required explicit consent for the missing barcode. On an 8 MiB Debian tmpfs, low space prevented the backup. Releasing the reservation allowed the migration. The backup and upgraded rows matched the original. |
+| J09/J10 · Keep system printing optional | [Transport tests](../scripts/test/smoke.py) covered fragmented RAW, EOF, reset, timeout, PWG and Apple Raster copies, and aborted delivery. A two-page RAW ZPL job was held for a completely missing symbol. The next job saved first and the original two pages saved together after explicit consent. The [Debian system test](../scripts/test/linux-system-smoke.sh) retained the configured ports through conflicts, refused a foreign queue and rolled back failed login registration. |
+
+### Published engine and installer checks
+
+The [1.16.0 crate](https://crates.io/crates/labelize/1.16.0) matched the
+candidate built from the release tag byte for byte. We downloaded the
+[four revision 3 engine packages](https://github.com/GOODBOY008/labelize-studio/releases/tag/engine-p1-v1.16.0-r3)
+and checked their manifests, binary hashes, source commit and common build
+lock. The public updater found, installed and activated the new engine in
+an isolated profile. It offered no duplicate update, restored the original
+engine and reactivated the new package. The latest application remained
+v0.6.1.
+
+The [application builds for PR #20](https://github.com/GOODBOY008/labelize-studio/actions/runs/51768178920)
+were tested separately. The installed Debian package passed profile upgrade,
+X11 confirmation and cancellation in both languages, nested Wayland preview,
+and CUPS printing and removal. The Windows MSVC installer contained four
+x64 executables. Its four PowerShell scripts matched the source with Windows
+line endings. We did not install it on a Windows machine.
+
+### Platform evidence for diagnostics v2
+
+- **macOS arm64 and translated x86_64** · [Upgrade tests](../scripts/test/profile-upgrade.py) used binaries extracted from the corresponding v0.6.1 packages. The old process retained ownership until stopped. Intact and damaged receipts produced different outcomes. A retry kept the old paper and a new follow job used the declaration. Both architectures ran RAW and PAPPL smoke tests. The desktop checks ran on Apple Silicon.
+- **Debian 12 amd64 container** · An installed debug DEB handled CUPS → PDF filter → PAPPL → two 101.6 × 152.4 mm pages. An enabled profile resumed after update and an ordinary profile stayed offline. Queue and package removal passed. A separate 24 MiB tmpfs produced a real out-of-space failure with no final output and a successful same-ID retry. The v0.6.1 upgrade and X11 and nested Wayland preview checks passed.
+- **X11 review** · English and Simplified Chinese were inspected at 960 × 690 and 1280 × 900 display sizes with a long invalid declaration. Keyboard scrolling revealed the other page. Escape left no task or final directory. Confirming a fresh review saved exactly two files. A size-only notice saved directly in each language.
+- **Windows x64** · The GNU cross-build and NSIS extraction check matched four executables and four PowerShell files byte for byte. [PowerShell tests](../scripts/test/windows-queue.ps1) used in-memory printer commands.
+
+Native Windows installation and ZDesigner printing, physical Intel hardware,
+macOS system queue and login changes, a persistent Linux login session,
+physical media removal and power loss remain unverified for this milestone.
+See [remaining acceptance work](#remaining-acceptance-work).
 
 ## Print lifecycle and optional printer (development checks, 2026-12-24)
 

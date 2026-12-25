@@ -111,6 +111,10 @@ profile. Use the same SDK version for the optional loopback comparison.
 For upgrade testing, provide the previous daemon and its diagnostics v1
 engine in a separate directory. The script copies the executables into four
 isolated pairs, then checks paper sizes, output gating and downgrade refusal.
+It also migrates a held job, verifies the backup and tests the old decision
+against the current host. To test low disk space in a disposable Linux
+container, mount an empty tmpfs with `--tmpfs /migration:rw,size=8m` and add
+`--migration-tmpfs /migration` to the command with `--legacy-bin-dir`.
 
 ```sh
 python3 scripts/test/diagnostics-contract.py --bin-dir target/debug

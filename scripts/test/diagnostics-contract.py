@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import tempfile
@@ -183,6 +184,7 @@ def check_host(host):
     host.idle()
     print("PASS D09, D12, J06 withheld all files, checked drift and scaled geometry")
 
+
 def compare_capture(host, labelize):
     # Keep both listener addresses on loopback, even on shared CI hosts.
     with socket.socket() as a, socket.socket() as b:
@@ -240,6 +242,88 @@ def compare_capture(host, labelize):
         server.wait(timeout=15)
 
 
+def snapshot(database, version):
+    # macOS SQLite can require writable access to create a WAL index after
+    # shutdown. Only open an existing fixture, and disallow application writes.
+    db = sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        assert db.execute("PRAGMA user_version").fetchone() == (version,)
+        assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        return (db.execute("SELECT id,state,revision,body FROM jobs ORDER BY id").fetchall(),
+                db.execute("SELECT * FROM settings ORDER BY id").fetchall())
+    finally:
+        db.close()
+
+
+def check_low_space(base, current, profile, rows):
+    # Never reserve space outside a dedicated, small and empty test mount.
+    if (not Path("/.dockerenv").exists() or not base.is_mount() or any(base.iterdir())
+            or subprocess.check_output(["stat", "-f", "-c", "%T", base]).strip() != b"tmpfs"
+            or not (2 << 20) <= shutil.disk_usage(base).total <= (32 << 20)):
+        raise ValueError("Expected an empty 2-32 MiB Docker tmpfs")
+    with tempfile.TemporaryDirectory(dir=base) as folder:
+        copy = Path(folder) / "profile"
+        shutil.copytree(profile, copy)
+        database = copy / "printer.sqlite3"
+        assert snapshot(database, 2) == rows
+        with tempfile.TemporaryFile(dir=folder) as reservation:
+            os.posix_fallocate(reservation.fileno(), 0, shutil.disk_usage(base).free - database.stat().st_size)
+            refused = subprocess.run([current / DAEMON, "--data-dir", copy, "history"],
+                                     capture_output=True, timeout=30)
+            assert refused.returncode != 0 and b"Insufficient disk space" in refused.stderr, refused.stderr
+        assert snapshot(database, 2) == rows and not list(copy.glob("printer-v2-*.sqlite3"))
+        subprocess.run([current / DAEMON, "--data-dir", copy, "history"],
+                       check=True, capture_output=True, timeout=30)
+        assert snapshot(database, 3) == rows
+        backup, = copy.glob("printer-v2-*.sqlite3")
+        assert snapshot(backup, 2) == rows
+        print("PASS J08 backup blocked by low space, original rows retained on retry")
+
+
+def check_prior_hold(work, current, legacy, migration_tmpfs):
+    directory = work / "prior-hold"
+    directory.mkdir()
+    host = Host(directory, legacy)
+    # The v1 engine only knows the declared sheet is too wide. Its generic
+    # decision must not authorize a label missing an entire barcode.
+    old = host.deliver("old-risk", MISSING.replace(b"q480", b"q640"), "held")
+    assert old["lifecycle"]["warnings"][0]["warning"]["code"] == "media.clip_risk"
+    host.idle()
+    database = host.state / "printer.sqlite3"
+    rows = snapshot(database, 2)
+    if migration_tmpfs:
+        check_low_space(migration_tmpfs.resolve(), current, host.state, rows)
+    shutil.copy2(current / DAEMON, directory / DAEMON)
+    shutil.copy2(legacy / ENGINE, directory / ENGINE)
+    host.directory = directory
+    task = old["id"]
+    before = host.read("job", task)
+    assert snapshot(database, 3) == rows
+    backup, = host.state.glob("printer-v2-*.sqlite3")
+    assert snapshot(backup, 2) == rows
+    rev = str(before["lifecycle"]["revision"])
+    assert host.run("approve", task, "--revision", rev).returncode != 0
+    host.idle()
+    assert host.read("job", task) == before
+    assert not any(Path(host.config["output_dir"]).iterdir())
+    host.directory = current
+    host.read("resolve", task, "--revision", rev, "--decision", "retry-current")
+    host.idle()
+    reviewed = host.read("job", task)
+    assert reviewed["state"] == "held" and reviewed["lifecycle"]["hold"] == "approval"
+    assert reviewed["lifecycle"]["report"]["summary"]["outside_barcodes"] == 1
+    assert reviewed["lifecycle"].get("confirmation") is None
+    new_rev = str(reviewed["lifecycle"]["revision"])
+    assert host.run("approve", task, "--revision", new_rev).returncode != 0
+    host.read("approve", task, "--revision", new_rev, "--accept-missing-barcodes")
+    host.idle()
+    saved = host.read("job", task)
+    assert saved["state"] == "saved" and len(saved["output_files"]) == 1
+    assert saved["lifecycle"]["confirmation"]["consent"] == "missing_barcodes"
+    print("PASS J06/J08 old approval refused, missing symbol reviewed on the same task")
+
+
 def pairs(work, current, legacy):
     # The old baseline must support both optional v1 job capabilities.
     for modern_host in (False, True):
@@ -280,7 +364,10 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--labelize", type=Path, help="Matching CLI built with serve and vector")
     parser.add_argument("--legacy-bin-dir", type=Path, help="Unmodified v1 host and v1 engine siblings")
+    parser.add_argument("--migration-tmpfs", type=Path, help="Empty 2-32 MiB Docker tmpfs for backup refusal")
     args = parser.parse_args()
+    if args.migration_tmpfs and not args.legacy_bin_dir:
+        parser.error("--migration-tmpfs requires --legacy-bin-dir")
     current = args.bin_dir.resolve()
     with tempfile.TemporaryDirectory(prefix="studio-contract-") as temporary:
         work = Path(temporary).resolve()
@@ -291,6 +378,7 @@ def main():
                 compare_capture(host, args.labelize.resolve())
             if args.legacy_bin_dir:
                 pairs(work, current, args.legacy_bin_dir.resolve())
+                check_prior_hold(work, current, args.legacy_bin_dir.resolve(), args.migration_tmpfs)
         finally:
             if host.run("status").returncode == 0:
                 host.run("stop")
