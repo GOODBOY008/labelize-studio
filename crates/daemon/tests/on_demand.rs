@@ -319,14 +319,32 @@ fn long_temporary_directory_supports_offline_local_delivery() -> Result<()> {
 }
 
 #[test]
-fn failed_start_reports_child_exit_without_waiting_for_the_full_timeout() -> Result<()> {
+fn early_exit_waits_for_a_concurrent_owner_but_not_the_full_timeout() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let paths = AppPaths::new(temp.path().join("data"))?;
     let store = Store::open(paths.clone())?;
-    let _owner = DataOwner::acquire(&paths)?;
+    let owner = DataOwner::acquire(&paths)?;
     let input = temp.path().join("print.epl");
     fs::write(&input, b"N\nLO1,1,20,20\nP1\n")?;
-    let result = command(&paths).arg("submit").arg(input).output()?;
+    let mut child = command(&paths)
+        .arg("submit")
+        .arg(input)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(paths.root.join("daemon.log"))
+        .unwrap_or_default()
+        .contains("Another background instance owns")
+    {
+        ensure!(Instant::now() < deadline, "Expected a competing owner");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // A losing startup child must not fail the waiting client while the
+    // owner could still be recovering its queue.
+    thread::sleep(Duration::from_millis(400));
+    assert!(child.try_wait()?.is_none());
+    drop(owner);
+    let result = child.wait_with_output()?;
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("exited during startup"), "{error}");
