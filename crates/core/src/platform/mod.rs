@@ -200,15 +200,26 @@ fn ensure_running(paths: &AppPaths) -> Result<()> {
         .spawn()
         .context("Cannot start the background service")?;
     // The desktop can remain open for many short exports. Reap every child.
+    let (exited, status) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let _ = exited.send(child.wait());
     });
     for _ in 0..150 {
         crate::maintenance::require_ready(paths)?;
         if ipc::request(paths, Request::Status).is_ok() {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(result) = status.recv_timeout(std::time::Duration::from_millis(100)) {
+            // A concurrent login service may already have taken ownership.
+            if ipc::request(paths, Request::Status).is_ok() {
+                return Ok(());
+            }
+            bail!(
+                "Background service exited during startup ({}); see {}",
+                result?,
+                paths.root.join("daemon.log").display()
+            );
+        }
     }
     bail!(
         "Background service did not start; see {}",

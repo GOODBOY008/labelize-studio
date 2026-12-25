@@ -281,3 +281,55 @@ fn local_watch_streams_a_final_result_then_allows_idle_exit() -> Result<()> {
     assert!(DataOwner::acquire(&paths).is_ok());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn long_temporary_directory_supports_offline_local_delivery() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let long = temp.path().join("long-directory-".repeat(9));
+    fs::create_dir(&long)?;
+    let paths = AppPaths::new(temp.path().join("data"))?;
+    let store = Store::open(paths.clone())?;
+    let settings = Settings {
+        output_dir: temp.path().join("out"),
+        ..Default::default()
+    };
+    store.save_settings(&settings)?;
+    let source = temp.path().join("order.epl");
+    fs::write(&source, b"N\nq384\nQ256,24\nLO10,10,80,24\nP1\n")?;
+    let result = command(&paths)
+        .env("TMPDIR", &long)
+        .arg("submit")
+        .arg(&source)
+        .args(["--paper", "follow", "--wait"])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    drain(&paths)?;
+    let jobs = store.jobs(2)?;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, JobState::Saved);
+    assert_eq!(jobs[0].attempts, 1);
+    assert_eq!(jobs[0].output_files.len(), 1);
+    assert!(jobs[0].output_files[0].is_file());
+    Ok(())
+}
+
+#[test]
+fn failed_start_reports_child_exit_without_waiting_for_the_full_timeout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = AppPaths::new(temp.path().join("data"))?;
+    let store = Store::open(paths.clone())?;
+    let _owner = DataOwner::acquire(&paths)?;
+    let input = temp.path().join("print.epl");
+    fs::write(&input, b"N\nLO1,1,20,20\nP1\n")?;
+    let result = command(&paths).arg("submit").arg(input).output()?;
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("exited during startup"), "{error}");
+    assert!(!store.has_active_jobs()?);
+    Ok(())
+}
