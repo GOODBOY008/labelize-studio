@@ -478,5 +478,8 @@ fn scaled_canvas_limit_fails_before_any_output_commit() {
         .import_document(&input, "Too large", DocumentKind::Zpl, settings.clone())
         .unwrap();
     assert!(output::render_job(&paths, &job).is_err());
-    assert_eq!(fs::read_dir(settings.output_dir).unwrap().count(), 0);
+    assert!(
+        !settings.output_dir.exists(),
+        "The oversized last page must block all output before staging"
+    );
 }

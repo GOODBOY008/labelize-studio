@@ -170,7 +170,11 @@ fn limits_and_invalid_inputs_do_not_commit_output() {
     ] {
         let job = zpl(&store, bytes);
         assert!(output::render_job(&paths, &job).is_err());
-        assert_eq!(fs::read_dir(&job.settings.output_dir).unwrap().count(), 0);
+        assert_eq!(store.job(&job.id).unwrap().state, JobState::Failed);
+        assert!(
+            !job.settings.output_dir.exists(),
+            "Rejected jobs must not create a destination"
+        );
     }
     let dir = paths.root.join("incoming/escape");
     fs::create_dir(&dir).unwrap();

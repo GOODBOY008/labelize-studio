@@ -251,7 +251,9 @@ fn warnings_release_the_worker_and_survive_restart_and_pagination() -> Result<()
     let held = finished(&paths, &a.id)?;
     assert_eq!(held.lifecycle.hold, Some(HoldReason::Approval), "{held:?}");
     assert_eq!(
-        held.lifecycle.warnings[0].warning.declaration.as_deref(),
+        store.job_report(&held.id, held.lifecycle.revision)?.pages[0].findings[0]
+            .declaration
+            .as_deref(),
         Some("Qbad,24")
     );
     assert!(held.output_files.is_empty());
@@ -295,10 +297,11 @@ fn warnings_release_the_worker_and_survive_restart_and_pagination() -> Result<()
     let approve = || {
         ipc::request(
             &paths,
-            Request::Decide {
+            Request::DecideV2 {
                 id: a.id.clone(),
                 revision: held.lifecycle.revision,
-                decision: Decision::Approve,
+                report_id: held.lifecycle.report.as_ref().unwrap().report_id.clone(),
+                consent: labelize_printer_core::approval::Consent::Warnings,
             },
         )?
         .decode::<JobRecord>()
@@ -322,7 +325,7 @@ fn warnings_release_the_worker_and_survive_restart_and_pagination() -> Result<()
 fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> {
     use interprocess::local_socket::{prelude::*, Stream};
     use labelize_printer_core::{
-        document::DocumentKind, engine::protocol::PaperMode, AuthenticatedRequest, Decision,
+        document::DocumentKind, engine::protocol::PaperMode, AuthenticatedRequest,
         DocumentSubmission, HoldReason,
     };
     let tmp = tempfile::tempdir()?;
@@ -380,10 +383,11 @@ fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> 
     assert!(!submission.input_path(&paths)?.exists());
     let _: JobRecord = ipc::request(
         &paths,
-        Request::Decide {
+        Request::DecideV2 {
             id: held.id.clone(),
             revision: held.lifecycle.revision,
-            decision: Decision::Approve,
+            report_id: held.lifecycle.report.as_ref().unwrap().report_id.clone(),
+            consent: labelize_printer_core::approval::Consent::Warnings,
         },
     )?
     .decode()?;
@@ -526,10 +530,8 @@ fn missing_barcode_holds_the_whole_job_and_requires_a_specific_current_decision(
     let submit = |title: &str, data: &[u8]| -> Result<JobRecord> {
         let file = temp.path().join(title);
         fs::write(&file, data)?;
-        let mut job = store.import_document(&file, title, DocumentKind::Epl, settings.clone())?;
-        // Explicit opt-in before enabling the default admission path.
-        job.lifecycle.version = 3;
-        store.put(&mut job)?;
+        let job = store.import_document(&file, title, DocumentKind::Epl, settings.clone())?;
+        assert!(job.requires_diagnostics_v2());
         Ok(job)
     };
     let first = "N\nq640\nQ320,24\nLO10,10,80,24\nP1\n";

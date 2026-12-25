@@ -17,6 +17,7 @@ use labelize_printer::{
     session::{self, Draft},
 };
 use labelize_printer_core::{
+    approval::Consent,
     design::{
         Alignment, Background, DesignDocument, DesignObject, HorizontalAlign, ImageFit, LayerOrder,
         LineDirection, MatrixShape, ObjectKind, QrEcc, TemplateEncoding, TemplateLanguage,
@@ -756,6 +757,20 @@ impl Studio {
         };
         let paths = self.paths.clone();
         let mut settings = self.options.clone();
+        let current_report = self
+            .fresh_preview()
+            .and_then(|p| p.analysis.as_ref())
+            .map(|r| r.report_id.clone());
+        let previous_view = self.preview.is_some();
+        if kind != DocumentKind::Design
+            && self
+                .fresh_preview()
+                .is_some_and(|p| !p.engine.supports_diagnostics_v2())
+        {
+            self.notice = Some(Err(Text::ReportLegacy.into()));
+            cx.notify();
+            return;
+        }
         if let Some(report) = self.fresh_preview().and_then(|p| p.report.as_ref()) {
             settings.job_policy.clock_unix_ms = report.policy.clock_unix_ms;
         }
@@ -777,8 +792,26 @@ impl Studio {
                     return;
                 }
             };
-            let mut approved = false;
-            if let Some(review) = &prepared.review {
+            if let Some(report) = &prepared.report {
+                if previous_view && current_report.as_ref() != Some(&report.report_id) {
+                    let _ = this.update_in(cx, |s, w, cx| {
+                        s.submitting = false;
+                        s.notice = Some(Err(Text::PreviewOutdated.into()));
+                        if s.revision == revision {
+                            s.invalidate_preview(cx);
+                            s.render_preview(w, cx);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let consent = prepared
+                .report
+                .as_ref()
+                .map_or(Consent::NoWarnings, |r| Consent::required(r.summary));
+            let mut approved = consent == Consent::NoWarnings;
+            if let Some(report) = prepared.report.as_ref().filter(|_| !approved) {
                 let Ok(Some(choice)) = this.update_in(cx, |s, w, cx| {
                     if s.revision != revision {
                         s.submitting = false;
@@ -786,13 +819,19 @@ impl Studio {
                         cx.notify();
                         return None;
                     }
+                    let (heading, accept) = crate::ui::review_labels(consent);
                     Some(crate::ui::confirm_output(
                         w,
                         cx,
                         s.language,
-                        Text::ReviewPrint,
-                        Text::AcceptWarning,
-                        s.language.print_warnings(&review.notices),
+                        heading,
+                        accept,
+                        format!(
+                            "{}\n{}\n\n{}",
+                            s.title(),
+                            s.options.output_dir.display(),
+                            s.language.job_report(report)
+                        ),
                     ))
                 }) else {
                     return;
@@ -800,7 +839,7 @@ impl Studio {
                 approved = choice.recv().await == Ok(true);
             }
             let Ok(Some(paths)) = this.update(cx, |s, cx| {
-                if s.revision != revision || (!approved && prepared.review.is_some()) {
+                if s.revision != revision || !approved {
                     s.submitting = false;
                     if s.revision != revision {
                         s.notice = Some(Err(Text::JobReviewChanged.into()));
@@ -814,7 +853,7 @@ impl Studio {
             };
             let result = cx
                 .background_executor()
-                .spawn(async move { prepared.submit(&paths, approved) })
+                .spawn(async move { prepared.submit(&paths, consent) })
                 .await;
             let accepted = this.update_in(cx, |this, _, cx| {
                 this.submitting = false;
@@ -2446,25 +2485,36 @@ impl Render for Studio {
             })
         });
         let page_count = self.preview.as_ref().map_or(0, |p| p.pages.len());
-        let print_warnings = self
+        let page_facts = self
             .fresh_preview()
-            .and_then(|p| p.report.as_ref())
-            .and_then(|r| r.pages.get(self.page))
-            .filter(|p| !p.warnings.is_empty())
-            .map(|page| {
-                page.warnings
-                    .iter()
-                    .map(|warning| {
+            .and_then(|p| p.analysis.as_ref())
+            .and_then(|r| r.pages.get(self.page));
+        let missing = page_facts.is_some_and(|p| p.summary.outside_barcodes > 0);
+        let info_only = page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
+        let print_warnings = if let Some(page) = page_facts {
+            (page.summary.affected_pages > 0).then(|| self.language.page_report(page))
+        } else {
+            self.fresh_preview().and_then(|preview| {
+                if self.kind == DocumentKind::Design && !self.parameter_mode {
+                    return None;
+                }
+                let mut messages = vec![self.t(Text::ReportLegacy).to_string()];
+                if let Some(page) = preview.report.as_ref().and_then(|r| r.pages.get(self.page)) {
+                    messages.extend(page.warnings.iter().map(|warning| {
                         self.language
                             .print_warning(&labelize_printer_core::approval::Notice {
                                 warning: warning.clone(),
                                 width_mm: page.width_mm,
                                 height_mm: page.height_mm,
                             })
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+                    }));
+                }
+                Some(messages.join(
+                    "
+",
+                ))
+            })
+        };
         let mut toolbar = div()
             .flex()
             .items_center()
@@ -2687,15 +2737,19 @@ impl Render for Studio {
                                 .px_3()
                                 .py_1()
                                 .text_xs()
-                                .text_color(rgb(if self.preview_error.is_some() {
+                                .text_color(rgb(if self.preview_error.is_some() || missing {
                                     0xa22a34
+                                } else if info_only {
+                                    ACCENT
                                 } else if print_warnings.is_some() {
                                     0x734103
                                 } else {
                                     MUTED
                                 }))
-                                .bg(rgb(if self.preview_error.is_some() {
+                                .bg(rgb(if self.preview_error.is_some() || missing {
                                     0xfff0f0
+                                } else if info_only {
+                                    TINT
                                 } else if print_warnings.is_some() {
                                     0xfff3d6
                                 } else {

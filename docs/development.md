@@ -83,14 +83,26 @@ target/debug/labelize-printer-daemon retry TASK_UUID --wait
 
 Use `history`, `held`, `job` and `settings` offline. For a profile without a printer, opening **Settings → System printer** or running `refresh` explicitly detects system queues and drivers. The `status` command checks for a running service. The profile-aware `run` command handles pending jobs and exits when idle unless its system queue is enabled. Use `--paper follow` or `--paper fixed` to opt into the new media policy from the CLI. Omitting it preserves CLI compatibility.
 
+Use `job TASK_UUID --report` to read per-page findings, including the
+number of missing barcodes on each page. A smaller fixed sheet with all
+content intact needs no confirmation. An unavailable diagnostics engine
+pauses accepted jobs until a compatible engine is available.
+
 Review the latest job details and use its current `lifecycle.revision` for one decision. Commands reject a stale revision.
 
 ```sh
+labelize-printer-daemon job TASK_UUID --report
 labelize-printer-daemon approve TASK_UUID --revision REVISION
 labelize-printer-daemon cancel TASK_UUID --revision REVISION
 labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision resume-original
 labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision retry-current
 ```
+
+If a whole barcode is outside the printable area, ordinary approval
+returns the report and leaves the job paused. After reviewing the affected
+pages, add `--accept-missing-barcodes` to the approval command only if those
+symbols may be absent from this output. This choice applies once and only
+to the current revision. It does not override malformed input.
 
 An uncertain delivery requires manual checks. Only after confirming the outcome, use `resolve` with `--decision delivered` or `--decision reissue --allow-duplicate`. Reissuing may deliver an extra copy.
 

@@ -15,8 +15,8 @@ use gpui_component::{
     Disableable, Icon, IconName, Root, Selectable, Sizable, TitleBar, WindowExt as _,
 };
 use labelize_printer_core::{
-    document::DocumentKind, AppPaths, Decision, HoldReason, JobFilter, JobRecord, JobState,
-    OutputFormat, PrintJobInput, RenderMode, Settings, Snapshot,
+    approval::Consent, document::DocumentKind, AppPaths, Decision, HoldReason, JobFilter,
+    JobRecord, JobState, OutputFormat, PrintJobInput, RenderMode, Settings, Snapshot,
 };
 use std::{
     path::{Path, PathBuf},
@@ -127,6 +127,27 @@ pub struct PrinterApp {
 
 /// A shared scrollable confirmation keeps all affected pages and the
 /// destination visible, including on platforms with a fixed-width prompt.
+pub(crate) fn review_labels(consent: Consent) -> (Text, Text) {
+    if consent == Consent::MissingBarcodes {
+        (Text::MissingBarcodeTitle, Text::ConfirmMissingBarcodes)
+    } else {
+        (Text::ReviewPrint, Text::AcceptWarning)
+    }
+}
+
+fn review_body(detail: String, height: Pixels) -> impl IntoElement {
+    div()
+        .id("print-review-body")
+        .w_full()
+        .min_w_0()
+        .max_h(height * 0.44)
+        .overflow_y_scroll()
+        .whitespace_normal()
+        .text_sm()
+        .line_height(relative(1.5))
+        .child(detail)
+}
+
 pub(crate) fn confirm_output(
     window: &mut Window,
     cx: &mut App,
@@ -155,15 +176,7 @@ pub(crate) fn confirm_output(
                     .cancel_text(language.text(Text::Cancel))
                     .ok_text(language.text(accept)),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_sm()
-                    .line_height(relative(1.5))
-                    .child(detail.clone()),
-            )
+            .child(review_body(detail.clone(), size.height))
             .on_ok(move |_, _, _| {
                 let _ = ok.try_send(true);
                 true
@@ -1147,6 +1160,96 @@ impl PrinterApp {
             })
     }
 
+    fn open_job_report(
+        &mut self,
+        job: &JobRecord,
+        confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(reference) = job.lifecycle.report.clone() else {
+            self.notice = Some(Err(Text::ReportUnavailable.into()));
+            cx.notify();
+            return;
+        };
+        let (id, revision) = (job.id.clone(), job.lifecycle.revision);
+        let title = job.title.clone();
+        let destination = job
+            .destination()
+            .unwrap_or_else(|_| job.settings.output_dir.clone());
+        let paths = self.paths.clone();
+        let query = id.clone();
+        self.modal = true;
+        let task = cx.background_executor().spawn(async move {
+            labelize_printer_core::Store::open(paths)?.job_report(&query, revision)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let Ok(Some(prompt)) = this.update_in(cx, |s, w, cx| {
+                let Ok(report) = result else {
+                    s.modal = false;
+                    s.notice = Some(Err(Text::ReportUnavailable.into()));
+                    cx.notify();
+                    return None;
+                };
+                if reference.report_id != report.report_id || reference.summary != report.summary {
+                    s.modal = false;
+                    s.notice = Some(Err(Text::JobReviewChanged.into()));
+                    cx.notify();
+                    return None;
+                }
+                let language = s.preferences.language;
+                let detail = format!(
+                    "{}
+{}
+
+{}",
+                    title,
+                    destination.display(),
+                    language.job_report(&report)
+                );
+                if !confirm {
+                    s.modal = false;
+                    w.open_dialog(cx, move |dialog, window, _| {
+                        let size = window.viewport_size();
+                        dialog
+                            .width(px(540.).min(size.width - px(38.)))
+                            .max_h(size.height * 0.74)
+                            .title(language.text(Text::ReportDetails))
+                            .child(review_body(detail.clone(), size.height))
+                    });
+                    cx.notify();
+                    return None;
+                }
+                let (heading, accept) = review_labels(Consent::required(report.summary));
+                Some(confirm_output(w, cx, language, heading, accept, detail))
+            }) else {
+                return;
+            };
+            let accepted = prompt.recv().await == Ok(true);
+            let _ = this.update(cx, |s, cx| {
+                s.modal = false;
+                if accepted {
+                    s.send(
+                        Work::ConfirmReport(
+                            id,
+                            revision,
+                            reference.report_id,
+                            Consent::required(reference.summary),
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn confirm_job(
         &mut self,
         job: &JobRecord,
@@ -1155,6 +1258,10 @@ impl PrinterApp {
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
+            return;
+        }
+        if decision == Decision::Approve && job.requires_diagnostics_v2() {
+            self.open_job_report(job, true, window, cx);
             return;
         }
         let (id, revision) = (job.id.clone(), job.lifecycle.revision);
@@ -1458,7 +1565,10 @@ impl PrinterApp {
                 }
                 for record in &job.lifecycle.decisions {
                     let action = match record.decision {
-                        Decision::Approve => Text::AcceptWarning,
+                        Decision::Approve => record
+                            .confirmation
+                            .as_ref()
+                            .map_or(Text::AcceptWarning, |c| review_labels(c.consent).1),
                         Decision::Cancel => Text::CancelJob,
                         Decision::RetryCurrent => Text::UseCurrentEngine,
                         Decision::ResumeOriginal => Text::ResumeOriginal,
@@ -1503,6 +1613,36 @@ impl PrinterApp {
                         cx.notify();
                     })),
             );
+            if let Some(reference) = job
+                .lifecycle
+                .report
+                .as_ref()
+                .filter(|r| r.summary.affected_pages > 0)
+            {
+                let counts = reference.summary;
+                let color = if counts.outside_barcodes > 0 {
+                    0xa22a34
+                } else if counts.warnings > 0 {
+                    0x734103
+                } else {
+                    ACCENT
+                };
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(self.preferences.language.report_summary(counts)),
+                );
+                let selected = job.clone();
+                controls = controls.child(
+                    Button::new("report-details")
+                        .label(self.text(Text::ReportDetails))
+                        .disabled(self.busy())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_job_report(&selected, false, w, cx)
+                        })),
+                );
+            }
             if let Some(file) = job.output_files.first() {
                 let file = file.clone();
                 if let Some(folder) = file.parent().map(Path::to_path_buf) {
@@ -1574,13 +1714,22 @@ impl PrinterApp {
                     }
                 }
                 if key == Some(HoldReason::Approval) {
-                    row = row.child(
-                        div().text_xs().text_color(rgb(0x734103)).child(
-                            self.preferences
-                                .language
-                                .print_warnings(&job.lifecycle.warnings),
-                        ),
-                    );
+                    if !job.lifecycle.warnings.is_empty() {
+                        row = row.child(
+                            div().text_xs().text_color(rgb(0x734103)).child(
+                                self.preferences
+                                    .language
+                                    .print_warnings(&job.lifecycle.warnings),
+                            ),
+                        );
+                    }
+                    let label = job
+                        .lifecycle
+                        .report
+                        .as_ref()
+                        .map_or(Text::AcceptWarning, |r| {
+                            review_labels(Consent::required(r.summary)).1
+                        });
                     let preview = job.clone();
                     let approve = job.clone();
                     controls = controls
@@ -1595,7 +1744,7 @@ impl PrinterApp {
                         .child(
                             Button::new("accept-approximation")
                                 .primary()
-                                .label(self.text(Text::AcceptWarning))
+                                .label(self.text(label))
                                 .disabled(self.busy())
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.confirm_job(&approve, Decision::Approve, w, cx)

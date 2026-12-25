@@ -457,7 +457,7 @@ impl Store {
         settings.validate_for(None)?;
         let job = JobRecord {
             lifecycle: Lifecycle {
-                version: 2,
+                version: 3,
                 ..Lifecycle::default()
             },
             engine: if matches!(input, PrintJobInput::RasterPages { .. }) {
@@ -503,6 +503,7 @@ impl Store {
             return Ok(job);
         }
         if job.state == JobState::Failed && state == JobState::Queued {
+            job.lifecycle.version = 3;
             job.lifecycle.approval = None;
             job.lifecycle.confirmation = None;
             job.lifecycle.report = None;
@@ -641,6 +642,10 @@ impl Store {
             return Ok(job);
         }
         submission.engine.validate()?;
+        ensure!(
+            submission.approval.is_none(),
+            "Legacy approval cannot authorize a new export. Review this job again"
+        );
         if reviewed {
             ensure!(
                 submission.engine.supports_diagnostics_v2()

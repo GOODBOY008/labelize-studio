@@ -109,6 +109,9 @@ enum Action {
     },
     Job {
         id: String,
+        /// Read the complete report for this job, including omitted counts.
+        #[arg(long)]
+        report: bool,
     },
     /// List jobs needing attention independently from the latest 100.
     Held {
@@ -130,6 +133,9 @@ enum Action {
         id: String,
         #[arg(long)]
         revision: u64,
+        /// Explicitly accept missing barcode symbols on this specific job.
+        #[arg(long)]
+        accept_missing_barcodes: bool,
     },
     Cancel {
         id: String,
@@ -334,14 +340,54 @@ fn run() -> Result<()> {
             },
             false,
         ),
-        Action::Approve { id, revision } => (
-            Request::Decide {
-                id,
-                revision,
-                decision: Decision::Approve,
-            },
-            false,
-        ),
+        Action::Approve {
+            id,
+            revision,
+            accept_missing_barcodes,
+        } => {
+            use labelize_printer_core::approval::Consent;
+            let store = Store::open(paths.clone())?;
+            let current = store.job(&id)?;
+            anyhow::ensure!(
+                current.lifecycle.revision == revision,
+                "This job changed. Refresh its details"
+            );
+            if current.requires_diagnostics_v2() {
+                let report = store.job_report(&id, revision)?;
+                let required = Consent::required(report.summary);
+                if required == Consent::MissingBarcodes && !accept_missing_barcodes {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    bail!("Missing barcode symbols. Review these pages and explicitly approve with --accept-missing-barcodes");
+                }
+                let consent = if accept_missing_barcodes {
+                    Consent::MissingBarcodes
+                } else {
+                    Consent::Warnings
+                };
+                (
+                    Request::DecideV2 {
+                        id,
+                        revision,
+                        report_id: report.report_id,
+                        consent,
+                    },
+                    false,
+                )
+            } else {
+                anyhow::ensure!(
+                    !accept_missing_barcodes,
+                    "No current missing-barcode report for this job"
+                );
+                (
+                    Request::Decide {
+                        id,
+                        revision,
+                        decision: Decision::Approve,
+                    },
+                    false,
+                )
+            }
+        }
         Action::Cancel { id, revision } => (
             Request::Decide {
                 id,
@@ -350,7 +396,16 @@ fn run() -> Result<()> {
             },
             false,
         ),
-        Action::Job { id } => (Request::Job { id }, false),
+        Action::Job { id, report: false } => (Request::Job { id }, false),
+        Action::Job { id, report: true } => {
+            let store = Store::open(paths.clone())?;
+            let job = store.job(&id)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.job_report(&id, job.lifecycle.revision)?)?
+            );
+            return Ok(());
+        }
         Action::Retry { id, wait } => (Request::Retry { id }, wait),
         Action::TestPrint { wait } => (Request::TestPrint, wait),
         Action::Install => (Request::Install, false),
@@ -396,6 +451,7 @@ fn run() -> Result<()> {
             | Request::SubmitZpl { .. }
             | Request::Retry { .. }
             | Request::Decide { .. }
+            | Request::DecideV2 { .. }
             | Request::TestPrint
     );
     if matches!(request, Request::Shutdown) {

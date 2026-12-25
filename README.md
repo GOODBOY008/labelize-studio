@@ -138,6 +138,8 @@ Under **Page settings**, choose **Follow job** to use each page's declared width
 
 Choose **Fixed paper** for one size throughout the file. Content stays at its original coordinates. Review any clipping or media warnings before exporting. Existing drafts keep their saved paper behavior. A recent path without a draft opens as a new document. These choices never rewrite printer commands.
 
+If the fixed sheet is smaller but the content fits, Studio shows both sizes and exports directly. A clipped or uncertain object needs review. If an entire barcode falls outside the printable area, check the affected pages and counts before choosing **Export with missing barcodes**. The decision covers this export only. The report checks clipping and cannot guarantee that a printed barcode will scan.
+
 **Jobs → Needs attention** lists paused jobs independently of recent activity. Check the affected pages and dimensions, preview again, then accept the warning for that output or cancel the job. A missing engine requires an update or restoration. A truncated binary field cannot be approved.
 
 | Shortcut | Action |
