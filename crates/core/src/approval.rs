@@ -1,5 +1,6 @@
 //! A decision authorizes one immutable output. It never changes the parser's
 //! verdict on malformed input, unsupported jobs or resource limits.
+mod v2;
 use crate::{
     document::DocumentKind,
     engine::{
@@ -12,6 +13,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt, path::PathBuf};
+pub use v2::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notice {
@@ -144,6 +146,35 @@ impl JobRecord {
             self.lifecycle.input_sha256.as_ref() == Some(&digest),
             "Input changed after acceptance"
         );
+        if self.requires_diagnostics_v2() {
+            use engine::protocol::{JobReplyV2, JobRequestV2};
+            let req = JobRequestV2 {
+                input,
+                directory,
+                kind,
+                settings: self.settings.clone(),
+                output: JobOutput::Preview,
+                expected_report_id: None,
+            };
+            let result = client.job_v2(&req, None)?;
+            let report = result.report()?;
+            ensure!(
+                matches!(result, JobReplyV2::Ready { .. })
+                    && self.lifecycle.report.as_ref() == Some(&ReportRef::from(report)),
+                "Print warnings changed. Refresh the job before exporting"
+            );
+            return Ok(JobReport {
+                version: 1,
+                kind,
+                policy: self.settings.job_policy,
+                output: JobOutput::Preview,
+                pages: report
+                    .pages
+                    .iter()
+                    .map(|p| p.page(JobOutput::Preview))
+                    .collect(),
+            });
+        }
         let report = client.render_job(&JobRequest {
             input,
             directory,

@@ -793,6 +793,7 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         Request::Status
             | Request::RefreshPlatform
             | Request::Job { .. }
+            | Request::JobReport { .. }
             | Request::Jobs { .. }
             | Request::Watch
             | Request::PrepareUpdate { .. }
@@ -834,6 +835,9 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         }
         Request::SubmitZpl { path, title } => {
             serde_json::to_value(store.import_zpl(&path, &title, "local-zpl")?)?
+        }
+        Request::SubmitDocumentV3 { submission } => {
+            serde_json::to_value(store.accept_v3(&submission)?)?
         }
         Request::SubmitDocumentV2 { submission } => {
             serde_json::to_value(store.accept_document(&submission)?)?
@@ -877,6 +881,15 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
             }
         }
         Request::Job { id } => serde_json::to_value(store.job(&id)?)?,
+        Request::JobReport { id, revision } => {
+            serde_json::to_value(store.job_report(&id, revision)?)?
+        }
+        Request::DecideV2 {
+            id,
+            revision,
+            report_id,
+            consent,
+        } => serde_json::to_value(store.confirm_report(&id, revision, &report_id, consent)?)?,
         Request::Jobs { filter, offset } => serde_json::to_value(store.list_jobs(filter, offset)?)?,
         Request::Decide {
             id,

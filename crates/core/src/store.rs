@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs, path::Path, time::Duration};
 
 mod recovery;
+mod reports;
+const SCHEMA: u32 = 3;
 
 pub struct Store {
     selected_engine: Option<crate::engine::protocol::Identity>,
@@ -54,7 +56,7 @@ impl DataOwner {
 fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Result<()> {
     let mut workers = Vec::new();
     let _maintenance;
-    if version == 1 {
+    if matches!(version, 1 | 2) {
         _maintenance = engine::installation_lock(paths)?;
         maintenance::require_ready(paths)?;
         let pages: u64 = connection.pragma_query_value(None, "page_count", |r| r.get(0))?;
@@ -63,9 +65,10 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
             fs2::available_space(&paths.root)? >= pages.saturating_mul(size).saturating_mul(2),
             "Insufficient disk space for the database backup and upgrade"
         );
-        // A worker can outlive a crashed v1 scheduler. Hold its lock until
+        // A worker can outlive a crashed scheduler. Hold its lock until
         // the new user_version is visible to any late-starting child.
-        let mut active = connection.prepare("SELECT id FROM jobs WHERE state='\"processing\"'")?;
+        let mut active = connection
+            .prepare("SELECT id FROM jobs WHERE state IN ('\"processing\"','\"committing\"')")?;
         for row in active.query_map([], |row| row.get::<_, String>(0))? {
             let dir = paths.job_dir(&row?)?;
             if dir.try_exists()? {
@@ -83,9 +86,10 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
         drop(active);
         // VACUUM INTO includes committed WAL frames. Never replace an earlier
         // backup after a failed upgrade or copy a live database file by itself.
-        let backup = paths
-            .root
-            .join(format!("printer-v1-{}.sqlite3", uuid::Uuid::new_v4()));
+        let backup = paths.root.join(format!(
+            "printer-v{version}-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
         connection.execute(
             "VACUUM INTO ?1",
             [backup.to_str().context("Invalid backup path")?],
@@ -103,7 +107,7 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
     }
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let actual: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if actual == 2 {
+    if actual == SCHEMA {
         return Ok(());
     }
     ensure!(
@@ -115,7 +119,7 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
         tx.execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
             CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, created TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE INDEX jobs_state ON jobs(state,created);")?;
-    } else {
+    } else if version == 1 {
         tx.execute_batch("ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;")?;
         let mut query = tx.prepare("SELECT id,state,body FROM jobs")?;
         let rows = query.query_map([], |r| {
@@ -168,7 +172,34 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
             serde_json::from_str::<Settings>(&body).context("Cannot migrate settings")?;
         }
     }
-    tx.execute_batch("PRAGMA user_version=2;")?;
+    // v2 already has revisions and delivery evidence. Validate it without
+    // rewriting any settings, decisions, job bodies or receipt bindings.
+    if version == 2 {
+        let mut q = tx.prepare("SELECT id,state,revision,body FROM jobs")?;
+        let mut rows = q.query([])?;
+        while let Some(row) = rows.next()? {
+            let job: JobRecord = serde_json::from_str(&row.get::<_, String>(3)?)
+                .context("Cannot migrate job record")?;
+            uuid::Uuid::parse_str(&job.id)?;
+            job.input.validate_paths()?;
+            ensure!(
+                job.id == row.get::<_, String>(0)?
+                    && serde_json::to_string(&job.state)? == row.get::<_, String>(1)?
+                    && job.lifecycle.revision == row.get::<_, u64>(2)?,
+                "Inconsistent job during upgrade"
+            );
+        }
+        if let Some(body) = tx
+            .query_row("SELECT body FROM settings WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            serde_json::from_str::<Settings>(&body).context("Cannot migrate settings")?;
+        }
+    }
+    tx.execute_batch(reports::SCHEMA_SQL)?;
+    tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())
 }
@@ -186,16 +217,16 @@ impl Store {
         connection.busy_timeout(Duration::from_secs(10))?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            version <= 2,
+            version <= SCHEMA,
             "Database was created by a newer application version"
         );
-        let _ownership = if version == 1 && owner.is_none() {
+        let _ownership = if matches!(version, 1 | 2) && owner.is_none() {
             Some(DataOwner::acquire(&paths)?)
         } else {
             None
         };
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        if version != 2 {
+        if version != SCHEMA {
             migrate(&mut connection, &paths, version)?;
         }
         connection.execute_batch(recovery::NOTICES)?;
@@ -234,6 +265,14 @@ impl Store {
         self.put_notice(job, None)
     }
     pub(crate) fn put_notice(&self, job: &mut JobRecord, notice: Option<&str>) -> Result<()> {
+        self.write_job(job, notice, None)
+    }
+    fn write_job(
+        &self,
+        job: &mut JobRecord,
+        notice: Option<&str>,
+        report: Option<&engine::protocol::JobReportV2>,
+    ) -> Result<()> {
         if job.state == JobState::Queued && job.transport_complete {
             job.lifecycle
                 .target
@@ -276,6 +315,9 @@ impl Store {
                     params![state, body, job.id, expected],
                 )?;
                 ensure!(changed == 1, "Job changed while handling this request");
+            }
+            if let Some(report) = report {
+                reports::insert(&tx, job, report)?;
             }
             recovery::notify(&tx, job, notice)?;
             tx.commit()?;
@@ -462,6 +504,8 @@ impl Store {
         }
         if job.state == JobState::Failed && state == JobState::Queued {
             job.lifecycle.approval = None;
+            job.lifecycle.confirmation = None;
+            job.lifecycle.report = None;
             job.lifecycle.warning_key = None;
             job.lifecycle.warnings.clear();
             // A user retry selects the current engine; crash recovery retains its pin.
@@ -566,6 +610,20 @@ impl Store {
         Ok(job)
     }
     pub fn accept_document(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
+        self.accept_submission(submission, false)
+    }
+    pub fn accept_v3(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
+        self.accept_submission(submission, true)
+    }
+    fn accept_submission(
+        &self,
+        submission: &DocumentSubmission,
+        reviewed: bool,
+    ) -> Result<JobRecord> {
+        ensure!(
+            reviewed == submission.confirmation.is_some(),
+            "Wrong submission protocol"
+        );
         let id = &submission.id;
         let input = submission.input_path(&self.paths)?;
         let fingerprint = submission.fingerprint()?;
@@ -583,6 +641,15 @@ impl Store {
             return Ok(job);
         }
         submission.engine.validate()?;
+        if reviewed {
+            ensure!(
+                submission.engine.supports_diagnostics_v2()
+                    && submission.settings.job_policy.clock_unix_ms.is_some()
+                    && submission.approval.is_none()
+                    && submission.language != document::DocumentKind::Design,
+                "This export requires a compatible diagnostics engine"
+            );
+        }
         submission
             .settings
             .validate_for(Some(submission.language))?;
@@ -604,6 +671,23 @@ impl Store {
         job.engine = Some(submission.engine.clone());
         job.lifecycle.request_fingerprint = Some(fingerprint.clone());
         job.lifecycle.approval = submission.approval.clone();
+        if let Some(proof) = &submission.confirmation {
+            job.lifecycle.version = 3;
+            job.lifecycle.input_sha256 = Some(submission.input_sha256.clone());
+            proof.verify(&job)?;
+            job.lifecycle.confirmation = Some(proof.clone());
+            if proof.consent != approval::Consent::NoWarnings {
+                job.lifecycle.decisions.push(DecisionRecord {
+                    at: job.created_at.clone(),
+                    decision: Decision::Approve,
+                    attempt: None,
+                    engine: job.engine.clone(),
+                    previous_intent: None,
+                    detail: None,
+                    confirmation: Some(proof.clone()),
+                });
+            }
+        }
         if let Err(error) = self.put(&mut job) {
             if let Some(known) = existing()? {
                 return Ok(known);

@@ -1,5 +1,5 @@
 use crate::{
-    engine::protocol::{JobOutput, JobRequest},
+    engine::protocol::{JobOutput, JobPage, JobReplyV2, JobRequest, JobRequestV2},
     paths::atomic_write,
     *,
 };
@@ -57,7 +57,7 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
         return Err(e);
     }
     if matches!(job.input, PrintJobInput::RasterPages { .. }) {
-        return render_job_inner(&store.paths, job);
+        return render_job_inner(&store.paths, job, None);
     }
     let client = match engine::Client::pinned(&store.paths, job.engine.as_ref()) {
         Ok(c) => c,
@@ -87,7 +87,12 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
     }
     store.put(job)?;
-    let result = client.scope(|| render_job_inner(&store.paths, job));
+    let verified = if job.requires_diagnostics_v2() {
+        Some(verify_export(store, job, &client)?)
+    } else {
+        None
+    };
+    let result = client.scope(|| render_job_inner(&store.paths, job, verified));
     if let Err(error) = &result {
         if let Some(review) = error.downcast_ref::<approval::Review>() {
             store.hold_review(job, review)?;
@@ -96,7 +101,86 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
     result
 }
 
-fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<()> {
+struct VerifiedExport {
+    scratch: tempfile::TempDir,
+    pages: Vec<JobPage>,
+}
+
+/// Analyze and, only when authorized, render into a private workspace.
+/// Nothing in the user's destination exists on behalf of a pending review.
+fn verify_export(
+    store: &Store,
+    job: &mut JobRecord,
+    client: &engine::Client,
+) -> Result<VerifiedExport> {
+    let (input, kind) = job
+        .label_input(&store.paths)?
+        .context("Missing printer-language input")?;
+    let scratch = tempfile::tempdir()?;
+    let output = if job.settings.format == OutputFormat::Pdf
+        && job.settings.render_mode == RenderMode::Vector
+    {
+        JobOutput::VectorPdf
+    } else {
+        JobOutput::Render
+    };
+    let result = (|| -> Result<JobReplyV2> {
+        let proof = job.lifecycle.confirmation.as_ref();
+        if let Some(proof) = proof {
+            proof.verify(job)?;
+        }
+        let request = JobRequestV2 {
+            input,
+            kind,
+            settings: job.settings.clone(),
+            output,
+            directory: scratch.path().to_owned(),
+            expected_report_id: proof.map(|p| p.report_id.clone()),
+        };
+        let reply = client.job_v2(&request, None)?;
+        job.verify_input(&store.paths)?;
+        Ok(reply)
+    })();
+    let report = match result {
+        Err(error) => {
+            store.pause_dependency(job, &error)?;
+            return Err(error);
+        }
+        Ok(JobReplyV2::Rejected { failure }) => return Err(failure.into()),
+        Ok(JobReplyV2::Analyzed { report, .. }) if report.summary.warnings == 0 => {
+            // A previously checked snapshot changed. Even a clean new report
+            // cannot be substituted for that export without a fresh review.
+            job.lifecycle.confirmation = None;
+            let error = anyhow::anyhow!(
+                "Export details changed. Check the job and retry with the current engine"
+            );
+            store.pause_dependency(job, &error)?;
+            return Err(error);
+        }
+        Ok(JobReplyV2::Analyzed { report, .. }) => {
+            store.record_report(job, &report, true)?;
+            anyhow::bail!("Review the print job before exporting");
+        }
+        Ok(JobReplyV2::Ready { report, .. }) => report,
+    };
+    // The adapter cannot authorize a job. An incorrect approval category
+    // must never allow even a matching report to reach the final sink.
+    if !job.permits_report(&report)? {
+        store.record_report(job, &report, true)?;
+        anyhow::bail!("Review the missing barcodes before exporting");
+    }
+    store.record_report(job, &report, false)?;
+    Ok(VerifiedExport {
+        scratch,
+        pages: report.pages.iter().map(|p| p.page(output)).collect(),
+    })
+}
+
+fn render_job_inner(
+    paths: &AppPaths,
+    job: &JobRecord,
+    verified: Option<VerifiedExport>,
+) -> Result<()> {
     job.settings.validate_for(match &job.input {
         PrintJobInput::LabelFile { language, .. } => Some(*language),
         _ => None,
@@ -123,7 +207,10 @@ fn render_job_inner(paths: &AppPaths, job: &JobRecord) -> Result<()> {
             PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. } => {
                 let (file, kind) = job.label_input(paths)?.context("Expected printer input")?;
                 let client = engine::Client::discover()?;
-                if approval::use_job_api(&client.identity, kind, &job.settings)? {
+                if job.requires_diagnostics_v2() {
+                    let output = verified.context("Missing verified engine output")?;
+                    sink.artifacts(&job.settings, output.scratch.path(), output.pages)?;
+                } else if approval::use_job_api(&client.identity, kind, &job.settings)? {
                     sink.print_job(job, &client, file, kind)?;
                 } else {
                     sink.document(&crate::document::read_input(&file)?, kind, &job.settings)?;
@@ -245,20 +332,29 @@ impl PageSink {
                 return Err(review.into());
             }
         }
+        self.artifacts(settings, scratch.path(), report.pages)
+    }
+
+    fn artifacts(
+        &mut self,
+        settings: &Settings,
+        scratch: &Path,
+        pages: Vec<JobPage>,
+    ) -> Result<()> {
+        let vector_pdf =
+            self.format == OutputFormat::Pdf && settings.render_mode == RenderMode::Vector;
         if vector_pdf {
             let name = format!("{}.pdf", self.base);
             atomic_write(
                 &self.temp_dir.join(&name),
-                &fs::read(scratch.path().join("output.pdf"))?,
+                &fs::read(scratch.join("output.pdf"))?,
             )?;
             self.files.push(self.final_dir.join(name));
-            self.count = report.pages.len();
+            self.count = pages.len();
         } else {
             let dpi = 25.4 * f64::from(settings.dpmm) * f64::from(settings.output_scale());
-            for page in report.pages {
-                let file = scratch
-                    .path()
-                    .join(page.file.context("Missing engine output")?);
+            for page in pages {
+                let file = scratch.join(page.file.context("Missing engine output")?);
                 let pixels = image::open(file)?.to_luma8();
                 anyhow::ensure!(
                     pixels.dimensions() == (page.width, page.height),

@@ -167,6 +167,7 @@ pub fn preflight(
             engine: identity,
             input_sha256: digest,
             approval: None,
+            confirmation: None,
         },
     })
 }

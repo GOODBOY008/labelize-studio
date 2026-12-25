@@ -238,6 +238,11 @@ pub struct Lifecycle {
     pub intent: Option<CommitIntent>,
     pub warning_key: Option<String>,
     pub approval: Option<String>,
+    /// Only a bounded reference is carried by history snapshots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::approval::ReportRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::approval::Confirmation>,
 }
 
 /// The desktop allocates the UUID before sending. It also serves as the job
@@ -252,6 +257,9 @@ pub struct DocumentSubmission {
     pub input_sha256: String,
     #[serde(default)]
     pub approval: Option<String>,
+    // Omit on legacy requests to keep their submission fingerprints stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::approval::Confirmation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -374,6 +382,8 @@ pub struct DecisionRecord {
     pub engine: Option<crate::engine::protocol::Identity>,
     pub previous_intent: Option<CommitIntent>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::approval::Confirmation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -418,6 +428,9 @@ pub enum Request {
         path: PathBuf,
         title: String,
     },
+    SubmitDocumentV3 {
+        submission: Box<DocumentSubmission>,
+    },
     SubmitDocumentV2 {
         submission: Box<DocumentSubmission>,
     },
@@ -446,6 +459,16 @@ pub enum Request {
     Jobs {
         filter: JobFilter,
         offset: usize,
+    },
+    JobReport {
+        id: String,
+        revision: u64,
+    },
+    DecideV2 {
+        id: String,
+        revision: u64,
+        report_id: String,
+        consent: crate::approval::Consent,
     },
     Decide {
         id: String,

@@ -350,6 +350,7 @@ fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> 
         engine: engine.clone(),
         input_sha256: String::new(),
         approval: None,
+        confirmation: None,
     };
     submission.stage(&paths, |input| {
         fs::write(input, b"N\nQbad,24\nLO4,4,4,4\nP1\n")?;
@@ -492,5 +493,215 @@ fn engine_commands_cross_an_idle_shutdown_without_replaying_activation() -> Resu
         control::engine_request(&paths, &Request::EngineStatus)?.generation,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn missing_barcode_holds_the_whole_job_and_requires_a_specific_current_decision() -> Result<()> {
+    use labelize_printer_core::{
+        approval::Consent,
+        document::DocumentKind,
+        engine::protocol::{JobReportV2, PaperMode},
+        Decision, HoldReason, JobFilter, JobList, OutputFormat, PrintJobInput,
+    };
+    let temp = tempfile::tempdir()?;
+    let paths = AppPaths::new(temp.path().join("profile"))?;
+    let mut settings = Settings {
+        output_dir: temp.path().join("printed"),
+        format: OutputFormat::Png,
+        raw_port: port(),
+        ipp_port: port(),
+        autostart: false,
+        width_mm: 60.,
+        height_mm: 40.,
+        ..Default::default()
+    };
+    while settings.ipp_port == settings.raw_port {
+        settings.ipp_port = port();
+    }
+    settings.job_policy.paper = PaperMode::Fixed;
+    let engine = Client::new(&paths)?.identity;
+    let store = Store::open(paths.clone())?.with_engine(Some(engine));
+    store.save_settings(&settings)?;
+    let submit = |title: &str, data: &[u8]| -> Result<JobRecord> {
+        let file = temp.path().join(title);
+        fs::write(&file, data)?;
+        let mut job = store.import_document(&file, title, DocumentKind::Epl, settings.clone())?;
+        // Explicit opt-in before enabling the default admission path.
+        job.lifecycle.version = 3;
+        store.put(&mut job)?;
+        Ok(job)
+    };
+    let first = "N\nq640\nQ320,24\nLO10,10,80,24\nP1\n";
+    let missing = "N\nQbad,24\nQ320,24\nLO10,10,80,24\nB520,30,0,1,2,2,50,N,\"A123\"\nP1\n";
+    let a = submit(
+        "a.epl",
+        format!("{first}{missing}{}", first.repeat(18)).as_bytes(),
+    )?;
+    let b = submit("b.epl", first.as_bytes())?;
+    let service = start_service(&paths)?;
+    let held = finished(&paths, &a.id)?;
+    assert_eq!(held.lifecycle.hold, Some(HoldReason::Approval), "{held:?}");
+    assert!(held.lifecycle.warnings.is_empty() && held.lifecycle.approval.is_none());
+    assert!(
+        held.output_files.is_empty() && !held.destination()?.exists() && !held.staging()?.exists()
+    );
+    let reference = held.lifecycle.report.as_ref().unwrap();
+    assert_eq!(reference.pages, 20);
+    assert_eq!(
+        (reference.summary.info, reference.summary.outside_barcodes),
+        (19, 1)
+    );
+    let detail: JobReportV2 = ipc::request(
+        &paths,
+        Request::JobReport {
+            id: held.id.clone(),
+            revision: held.lifecycle.revision,
+        },
+    )?
+    .decode()?;
+    assert_eq!(
+        detail.pages[1].findings[0].declaration.as_deref(),
+        Some("Qbad,24")
+    );
+    assert_eq!(detail.pages[1].summary.outside_barcodes, 1);
+    assert_eq!(detail.report_id, reference.report_id);
+    let saved = finished(&paths, &b.id)?;
+    assert_eq!(saved.state, JobState::Saved, "{saved:?}");
+    assert_eq!(saved.lifecycle.report.unwrap().summary.info, 1);
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 1);
+    drop(service);
+    for _ in 0..105 {
+        store.create(
+            "Recent",
+            "test",
+            PrintJobInput::Zpl {
+                file: "unused".into(),
+            },
+            JobState::Cancelled,
+        )?;
+    }
+    let _service = start_service(&paths)?;
+    let list: JobList = ipc::request(
+        &paths,
+        Request::Jobs {
+            filter: JobFilter::Held,
+            offset: 0,
+        },
+    )?
+    .decode()?;
+    assert_eq!(list.jobs, vec![held.clone()]);
+    assert!(!serde_json::to_string(&list)?.contains("Qbad,24"));
+    let preview = held.review_preview(&paths, temp.path().join("review-preview"))?;
+    assert_eq!(preview.pages.len(), 20);
+    assert!(store.retry(&held.id).is_err());
+    let rev = held.lifecycle.revision;
+    assert!(store.decide(&held.id, rev, Decision::Approve).is_err());
+    let approve = |id: &str, revision, consent| -> Result<JobRecord> {
+        ipc::request(
+            &paths,
+            Request::DecideV2 {
+                id: held.id.clone(),
+                revision,
+                report_id: id.into(),
+                consent,
+            },
+        )?
+        .decode()
+    };
+    assert!(approve(&detail.report_id, rev, Consent::Warnings).is_err());
+    assert!(approve(&"a".repeat(64), rev, Consent::MissingBarcodes).is_err());
+    assert!(approve(&detail.report_id, rev - 1, Consent::MissingBarcodes).is_err());
+    assert_eq!(store.job(&held.id)?, held);
+    approve(&detail.report_id, rev, Consent::MissingBarcodes)?;
+    assert!(approve(&detail.report_id, rev, Consent::MissingBarcodes).is_err());
+    let delivered = finished(&paths, &a.id)?;
+    assert_eq!(delivered.state, JobState::Saved, "{delivered:?}");
+    assert_eq!(delivered.output_files.len(), 20);
+    assert_eq!(delivered.lifecycle.decisions.len(), 1);
+    assert_eq!(
+        delivered.lifecycle.decisions[0]
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .consent,
+        Consent::MissingBarcodes
+    );
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Result<()> {
+    use labelize_printer_core::{
+        approval::{Confirmation, Consent},
+        document::DocumentKind,
+        engine::protocol::{JobOutput, JobRequestV2, PaperMode},
+        DocumentSubmission, OutputFormat,
+    };
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("state"))?;
+    let store = Store::open(paths.clone())?;
+    let client = Client::new(&paths)?;
+    let mut settings = Settings {
+        output_dir: tmp.path().join("result"),
+        format: OutputFormat::Png,
+        width_mm: 60.,
+        height_mm: 40.,
+        ..Default::default()
+    };
+    settings.job_policy.paper = PaperMode::Fixed;
+    settings.job_policy.clock_unix_ms = Some(1700000000123);
+    let data = b"N\nq480\nQ320,24\nB520,30,0,1,2,2,50,N,\"A123\"\nP1\n";
+    let input = tmp.path().join("job.epl");
+    fs::write(&input, data)?;
+    let inspect = client.job_v2(
+        &JobRequestV2 {
+            input,
+            kind: DocumentKind::Epl,
+            directory: tmp.path().join("scratch"),
+            output: JobOutput::Inspect,
+            expected_report_id: None,
+            settings: settings.clone(),
+        },
+        None,
+    )?;
+    let report = inspect.report()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    assert!(Confirmation::for_report(&id, 0, &settings, report, Consent::Warnings).is_err());
+    let proof = Confirmation::for_report(&id, 0, &settings, report, Consent::MissingBarcodes)?;
+    assert_ne!(
+        proof.key,
+        Confirmation::for_report(&id, 1, &settings, report, Consent::MissingBarcodes)?.key
+    );
+    let mut req = DocumentSubmission {
+        id: id.clone(),
+        title: "Export".into(),
+        language: DocumentKind::Epl,
+        settings: settings.clone(),
+        engine: client.identity.clone(),
+        input_sha256: report.input_sha256.clone(),
+        approval: None,
+        confirmation: Some(proof),
+    };
+    req.stage(&paths, |dest| {
+        fs::write(dest, data)?;
+        Ok(client.identity.clone())
+    })?;
+    let mut wrong = req.clone();
+    wrong.settings.output_dir = tmp.path().join("other");
+    assert!(store.accept_v3(&wrong).is_err());
+    assert!(store.accept_document(&req).is_err());
+    let accepted = store.accept_v3(&req)?;
+    assert!(accepted.requires_diagnostics_v2());
+    assert_eq!(store.accept_v3(&req)?, accepted);
+    assert!(store.accept_v3(&wrong).is_err());
+    let receipt = labelize_printer_core::output::render_job(&paths, &accepted)?;
+    assert_eq!(receipt.files.len(), 1);
+    let acknowledged = store.accept_v3(&req)?;
+    assert_eq!(acknowledged.state, JobState::Saved);
+    assert_eq!(acknowledged.lifecycle.decisions.len(), 1);
+    assert_eq!(store.jobs(10)?.len(), 1);
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 1);
     Ok(())
 }

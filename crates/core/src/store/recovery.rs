@@ -79,6 +79,8 @@ impl Store {
             self.selected_engine.clone()
         };
         job.lifecycle.approval = None;
+        job.lifecycle.report = None;
+        job.lifecycle.confirmation = None;
         job.lifecycle.warning_key = None;
         job.lifecycle.warnings.clear();
         job.lifecycle.automatic_retries = 0;
@@ -102,9 +104,14 @@ impl Store {
             engine: job.engine.clone(),
             previous_intent: job.lifecycle.intent.clone(),
             detail: job.error.clone(),
+            confirmation: None,
         };
         match (job.lifecycle.hold, decision) {
             (Some(HoldReason::Approval), Decision::Approve) => {
+                ensure!(
+                    !job.requires_diagnostics_v2(),
+                    "Use the current report to confirm this job"
+                );
                 let key = job
                     .lifecycle
                     .warning_key
@@ -131,7 +138,7 @@ impl Store {
                 job.lifecycle.automatic_retries = 0;
                 job.state = JobState::Queued;
             }
-            (Some(HoldReason::Dependency), Decision::RetryCurrent) => {
+            (Some(HoldReason::Dependency | HoldReason::Approval), Decision::RetryCurrent) => {
                 job.verify_input(&self.paths)?;
                 job.check_target()?;
                 self.reset_retry(&mut job);

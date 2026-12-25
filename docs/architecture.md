@@ -103,6 +103,15 @@ A child process with a 300-second deadline renders one attempt under an exclusiv
 
 Startup, timeout and unexpected worker termination use the same evidence. Interrupted reception fails. The scheduler waits for a live job lock. A complete, unchanged pre-commit snapshot can resume once automatically. Another interruption pauses it. A matching published receipt only needs accounting. A missing directory after intent, damaged receipt or changed output requires verification. A saved job stays saved even if the files move. Studio cannot prove that another system consumed the output only once.
 
+For diagnostics v2 jobs, the host checks the report before creating any
+destination files. A missing barcode requires a specific decision. Generic
+approval and retry cannot authorize it. Each report is stored separately
+in `job_reports` alongside a compact reference on the job. SQLite commits
+the reference, details and notice together. The host checks the current
+revision and report ID before accepting a decision and verifies the binding
+again before committing the delivery. Legacy records keep their original
+receipt identity and engine.
+
 A warning binds one decision to a task, input digest, settings, clock, engine, policy, affected pages, diagnostic codes and substitute geometry. Display translations do not enter this comparison. An unapproved warning releases the worker slot. A manual retry clears previous approval. Operator decisions preserve the previous attempt and intent. An explicit reissue creates a separate destination. The UI groups recovery notices and acknowledges only the events it displayed.
 
 PAPPL's end-job callback waits for actual output success. It returns success only after the output files are committed; failures report an aborted IPP job. When PAPPL exits unexpectedly, the daemon marks all incomplete IPP receptions as failed and sends a recovery notice before starting a replacement. A live RAW transfer can continue through an interrupted system call without extending its idle deadline. A parent-process check terminates the adapter when its daemon exits.
