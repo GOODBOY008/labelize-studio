@@ -106,6 +106,18 @@ to the current revision. It does not override malformed input.
 
 An uncertain delivery requires manual checks. Only after confirming the outcome, use `resolve` with `--decision delivered` or `--decision reissue --allow-duplicate`. Reissuing may deliver an extra copy.
 
+The diagnostics contract runs the real host and engine under a temporary
+profile. Use the same SDK version for the optional loopback comparison.
+For upgrade testing, provide the previous daemon and its diagnostics v1
+engine in a separate directory. The script copies the executables into four
+isolated pairs, then checks paper sizes, output gating and downgrade refusal.
+
+```sh
+python3 scripts/test/diagnostics-contract.py --bin-dir target/debug
+python3 scripts/test/diagnostics-contract.py --bin-dir target/debug \
+  --labelize /path/to/labelize --legacy-bin-dir /path/to/v1/binaries
+```
+
 The desktop and `--wait` clients wait up to 330 seconds for a result. If
 the scheduler exits or the queue is slow, reaching this limit leaves the
 accepted job intact. Check `job TASK_UUID` using the ID in the CLI error

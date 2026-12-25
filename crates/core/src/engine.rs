@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -613,10 +613,20 @@ fn validate_artifacts(
                 fs::symlink_metadata(&path)?.is_file(),
                 "Invalid engine output"
             );
+            let mut image = fs::File::open(&path)?;
+            ensure!(
+                (45..=128 * 1024 * 1024).contains(&image.metadata()?.len()),
+                "Invalid engine PNG length"
+            );
             let mut header = [0; 24];
-            fs::File::open(&path)?.read_exact(&mut header)?;
+            image.read_exact(&mut header)?;
+            let mut end = [0; 12];
+            image.seek(SeekFrom::End(-12))?;
+            image.read_exact(&mut end)?;
             ensure!(
                 header[..8] == *b"\x89PNG\r\n\x1a\n"
+                    && header[8..16] == *b"\0\0\0\rIHDR"
+                    && end == *b"\0\0\0\0IEND\xae\x42\x60\x82"
                     && header[16..20] == page.width.to_be_bytes()
                     && header[20..24] == page.height.to_be_bytes(),
                 "Invalid engine page dimensions"
@@ -860,5 +870,58 @@ fn run(
         }
         ensure!(Instant::now() < deadline, "Labelize engine timed out");
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+    use protocol::{JobOutput, JobPage, MediaSource};
+
+    #[test]
+    fn truncated_but_dimensionally_correct_files_are_not_artifacts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let page = JobPage {
+            number: 1,
+            format: 1,
+            copy: 1,
+            copies: 1,
+            file: Some("page-1.png".into()),
+            width: 384,
+            height: 256,
+            width_mm: 48.,
+            height_mm: 32.,
+            width_source: MediaSource::Declared,
+            height_source: MediaSource::Declared,
+            declared_width_mm: Some(48.),
+            declared_height_mm: Some(32.),
+            warnings: Vec::new(),
+        };
+        let mut partial = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        partial.extend(384u32.to_be_bytes());
+        partial.extend(256u32.to_be_bytes());
+        for n in [24, 128] {
+            partial.resize(n, 0);
+            fs::write(dir.path().join("page-1.png"), &partial)?;
+            assert!(
+                validate_artifacts(dir.path(), JobOutput::Render, std::slice::from_ref(&page))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_responses_fail_before_deserialization() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let limit = 4 * 1024 * 1024;
+        temp.as_file().set_len(limit + 1)?;
+        assert!(read_bounded_metadata(temp.path(), limit).is_err());
+        temp.as_file().set_len(limit)?;
+        assert_eq!(
+            read_bounded_metadata(temp.path(), limit)?.len(),
+            limit as usize
+        );
+        Ok(())
     }
 }

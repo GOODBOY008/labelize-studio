@@ -325,3 +325,48 @@ fn a_late_missing_symbol_and_all_ignored_declarations_survive_serialization() ->
     assert!(!req.directory.exists());
     Ok(())
 }
+
+#[test]
+fn host_and_adapter_preserve_both_physical_pdf_page_sizes() -> Result<()> {
+    use labelize_printer_core::{output, Store};
+    let root = tempfile::tempdir()?;
+    let paths = AppPaths::new(root.path().join("profile"))?;
+    let store = Store::open(paths.clone())?;
+    let source = root.path().join("mixed.epl");
+    fs::write(
+        &source,
+        b"N\nq384\nQ256,24\nLO10,10,80,24\nP1\nN\nq640\nLO24,4,12,12\nP1\n",
+    )?;
+    for mode in [RenderMode::Raster, RenderMode::Vector] {
+        let mut settings = Settings {
+            output_dir: root.path().join("out"),
+            format: OutputFormat::Pdf,
+            dpmm: 8,
+            render_mode: mode,
+            png_scale: 2,
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Follow;
+        let job = store.import_document(&source, "two sizes", DocumentKind::Epl, settings)?;
+        let receipt = output::render_job(&paths, &job)?;
+        assert_eq!((receipt.files.len(), receipt.page_count), (1, 2));
+        let saved = store.job(&job.id)?;
+        let report = store.job_report(&saved.id, saved.lifecycle.revision)?;
+        let doc = lopdf::Document::load(&receipt.files[0])?;
+        assert_eq!(doc.get_pages().len(), 2);
+        for (n, id) in doc.get_pages() {
+            let page = &report.pages[n as usize - 1];
+            let mm = if n == 1 { 48. } else { 80. };
+            assert_eq!((page.width, page.height), ((mm * 8.) as u32, 256));
+            let media = doc.get_dictionary(id)?.get(b"MediaBox")?.as_array()?;
+            for (axis, expected) in [(2, mm), (3, 32.)] {
+                let actual = f64::from(media[axis].as_float()?) * 25.4 / 72.;
+                assert!(
+                    (actual - expected).abs() < 0.001,
+                    "{mode:?} page {n} {actual}mm"
+                );
+            }
+        }
+    }
+    Ok(())
+}
