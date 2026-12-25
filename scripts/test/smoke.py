@@ -108,6 +108,57 @@ def restart_ipp_with_long_history(cli, state, daemon, settings, failed):
     eventually(lambda: cli('job', raw['id'])['state'] == 'saved')
     print('PASS PAPPL restart fails old incomplete IPP work and preserves live RAW')
 
+def review_raw(settings, work, config, cli):
+    # Use the same loopback ZPL input as the Windows spooler. The second
+    # page loses its entire barcode, while the rectangle on both pages fits.
+    output = work / 'review-raw'
+    fixed = dict(settings, output_dir=str(output), width_mm=60., height_mm=40., dpmm=8,
+                 job_policy=dict(paper='fixed', clock_unix_ms=None))
+    config.write_text(json.dumps(fixed))
+    cli('settings', '--file', str(config))
+
+    def submit(data):
+        previous = {j['id'] for j in cli('status')['jobs']}
+        with socket.create_connection(('127.0.0.1', settings['raw_port']), timeout=10) as stream:
+            stream.sendall(data)
+
+        def result():
+            return next((j for j in cli('status')['jobs']
+                         if j['source'] == 'raw-tcp' and j['id'] not in previous
+                         and j['state'] in ('held', 'failed', 'saved')), None)
+        return eventually(result)
+
+    rect = b'^XA^PW640^LL320^FO10,10^GB80,24,24^FS'
+    clean = rect + b'^XZ'
+    missing = rect + b'^FO520,30^BY2^BCN,50,N,N,N^FDABC^FS^XZ'
+    try:
+        held = submit(clean + missing)
+        assert held['state'] == 'held' and held['lifecycle']['hold'] == 'approval', held
+        assert not held['output_files'] and not any(output.iterdir())
+        report = cli('job', held['id'], '--report')
+        assert report['pages'][0]['summary']['info'] == 1
+        assert report['pages'][1]['summary']['outside_barcodes'] == 1
+        saved = submit(clean)
+        assert saved['state'] == 'saved' and len(saved['output_files']) == 1, saved
+        assert cli('job', held['id']) == held
+        cli('approve', held['id'], '--revision', str(held['lifecycle']['revision']),
+            '--accept-missing-barcodes')
+
+        def finished():
+            task = cli('job', held['id'])
+            return task if task['state'] in ('saved', 'failed', 'held') else None
+        result = eventually(finished)
+        assert result['state'] == 'saved' and len(result['output_files']) == 2, result
+        assert result['lifecycle']['confirmation']['consent'] == 'missing_barcodes'
+        ref = pathlib.Path(saved['output_files'][0]).read_bytes()
+        assert struct.unpack('>II', ref[16:24]) == (480, 320)
+        assert all(pathlib.Path(path).read_bytes() == ref for path in result['output_files'])
+        print('PASS RAW ZPL missing barcode waits, next job saves, explicit consent releases both pages')
+    finally:
+        config.write_text(json.dumps(settings))
+        cli('settings', '--file', str(config))
+
+
 with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
     work = pathlib.Path(temporary).resolve()
     state = work / 'state'
@@ -191,6 +242,8 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
         complete = eventually(lambda: next((j for j in cli('status')['jobs'] if j['id'] == raw_id and j['state'] == 'saved'), None))
         assert complete['page_count'] == 3 and len(complete['output_files']) == 3
         print('PASS RAW fragmentation, EOF job boundary, mixed media, ^PQ once')
+
+        review_raw(settings, work, config, cli)
 
         # A syntactically complete label does not prove a complete transport.
         for interrupt in ('reset', 'timeout'):
