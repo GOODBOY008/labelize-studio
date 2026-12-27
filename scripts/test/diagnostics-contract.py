@@ -184,6 +184,23 @@ def check_host(host):
     host.idle()
     print("PASS D09, D12, J06 withheld all files, checked drift and scaled geometry")
 
+    # The configured symbol cannot hold its data. Both requested copies
+    # would vanish before layout, leaving two apparently valid pages.
+    visible = b"^XA^PW480^LL320^FO10,10^GB30,20,20^FS^XZ"
+    field = b"^B7N,5,2,3,3,Y^FD344566700123456789012345678901234567890123456789^FS"
+    batch = visible + b"^XA^FO30,30" + field + b"^PQ2^XZ" + visible
+    previous = set(Path(host.config["output_dir"]).iterdir())
+    failed = host.deliver("omitted-copies", batch, "failed", language="zpl")
+    assert "PDF417" in failed["error"]
+    assert not failed["lifecycle"]["hold"]
+    assert host.run("approve", failed["id"], "--revision", str(failed["lifecycle"]["revision"]),
+                    "--accept-missing-barcodes").returncode != 0
+    assert set(Path(host.config["output_dir"]).iterdir()) == previous
+    fixed = host.deliver("four-pages", batch.replace(b",3,3,Y", b",,,Y"), "saved", language="zpl")
+    assert len(fixed["output_files"]) == 4
+    host.idle()
+    print("PASS PDF417 capacity failure is not approvable, corrected job saves all four pages")
+
 
 def compare_capture(host, labelize):
     # Keep both listener addresses on loopback, even on shared CI hosts.

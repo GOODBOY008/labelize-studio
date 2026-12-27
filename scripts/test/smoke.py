@@ -132,6 +132,12 @@ def review_raw(settings, work, config, cli):
     clean = rect + b'^XZ'
     missing = rect + b'^FO520,30^BY2^BCN,50,N,N,N^FDABC^FS^XZ'
     try:
+        oversized = b'^XA^FO30,30^B7N,5,2,3,3,Y^FD123456789012345^FS^PQ2^XZ'
+        rejected = submit(clean + oversized + clean)
+        assert rejected['state'] == 'failed' and 'PDF417' in rejected['error'], rejected
+        assert rejected['transport_complete'] and not rejected['output_files']
+        assert not any(output.iterdir())
+        print('PASS complete RAW job with a missing PDF417 batch fails without output')
         held = submit(clean + missing)
         assert held['state'] == 'held' and held['lifecycle']['hold'] == 'approval', held
         assert not held['output_files'] and not any(output.iterdir())

@@ -1,7 +1,7 @@
 //! Keep artifacts private and skip encoding entirely until the report matches.
 use super::{job, read_input};
 use crate::{
-    engine::protocol::{JobFailure, JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
+    engine::protocol::{JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
     paths::atomic_write,
     OutputFormat, RenderMode,
 };
@@ -42,12 +42,7 @@ pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
         Ok(checked) => checked.into_parts(),
         Err(e) => {
             return Ok(JobReplyV2::Rejected {
-                failure: JobFailure {
-                    code: e.code.into(),
-                    page: e.page,
-                    bytes: e.bytes.clone(),
-                    message: e.to_string().chars().take(1024).collect(),
-                },
+                failure: job::failure(e),
             })
         }
     };

@@ -58,6 +58,18 @@ pub(super) fn options(
     })
 }
 
+// Map the SDK failure once for both job protocols and for pre-job hosts.
+// Formatting JobError's entire source chain repeats its display message.
+pub(super) fn failure(error: job::JobError) -> JobFailure {
+    let message = error.to_string();
+    JobFailure {
+        code: error.code.into(),
+        page: error.page,
+        bytes: error.bytes,
+        message: message.chars().take(1024).collect(),
+    }
+}
+
 pub(super) fn prepare(
     bytes: &[u8],
     kind: DocumentKind,
@@ -71,10 +83,11 @@ pub(super) fn prepare(
         (_, false) => Framing::Complete,
     };
     let options = options(bytes, kind, settings, policy, framing)?;
-    let prepared = job::prepare(bytes, &options)?;
+    let prepared = job::prepare(bytes, &options).map_err(failure)?;
     for page in prepared.pages() {
         validate_media(page.geometry().width_mm, page.geometry().height_mm)?;
-        page.output_size(f64::from(settings.output_scale()))?;
+        page.output_size(f64::from(settings.output_scale()))
+            .map_err(failure)?;
     }
     Ok(prepared)
 }
@@ -123,18 +136,7 @@ pub fn render_job(request: &JobRequest) -> Result<JobReply> {
         request.output == JobOutput::Preview,
     ) {
         Ok(job) => job,
-        Err(error) => {
-            if let Some(job) = error.downcast_ref::<job::JobError>() {
-                let message = job.to_string();
-                return Ok(JobReply::Rejected(JobFailure {
-                    code: job.code.into(),
-                    page: job.page,
-                    bytes: job.bytes.clone(),
-                    message: message.chars().take(1024).collect(),
-                }));
-            }
-            return Err(error);
-        }
+        Err(error) => return error.downcast::<JobFailure>().map(JobReply::Rejected),
     };
     let mut pages = Vec::with_capacity(job.pages().len());
     for p in job.pages() {
