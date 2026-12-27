@@ -432,6 +432,56 @@ fn check_print_order(lang: TemplateLanguage) {
 }
 
 #[test]
+fn previously_exported_tspl_templates_keep_the_explicit_mask() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/print-templates");
+    let source = fs::read(fixtures.join("shipping-s7.tpl.tspl")).unwrap();
+    let template = load_template(TemplateLanguage::Tspl, &source);
+    for record in ["first", "second"] {
+        let values =
+            serde_json::from_slice(&fs::read(examples().join(format!("{record}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(
+            template.fill(&values).unwrap(),
+            fs::read(fixtures.join(format!("{record}-s7.tspl"))).unwrap()
+        );
+    }
+}
+
+#[test]
+fn dpl_fixed_and_variable_code128_fields_preserve_literal_values() {
+    let lang = TemplateLanguage::Dpl;
+    for value in ["A>8^~_", "B&G", "C12345"] {
+        let mut d = symbol(ObjectKind::Code128, value);
+        d.height_mm = 100.;
+        let mut fixed = d.objects[0].clone();
+        fixed.variable = false;
+        fixed.text = value.into();
+        d.objects[0].y = 54.;
+        d.objects.insert(0, fixed);
+        for dpmm in [8, 12] {
+            let bytes = d.to_print_template(lang, dpmm).unwrap();
+            let template = load_template(lang, &bytes);
+            assert_eq!(template.fields().len(), 1);
+            assert_eq!(template.fields()[0].name, "value");
+            let job = template.fill(&d.samples).unwrap();
+            assert!(!job.windows(4).any(|w| w == b"\x02IDb"));
+            let page = printed(&job, lang, dpmm, d.width_mm, d.height_mm);
+            for object in &d.objects {
+                let img = object_crop(&page, object, dpmm);
+                let decoded = rxing::helpers::detect_in_luma(
+                    img.to_vec(),
+                    img.width(),
+                    img.height(),
+                    Some(rxing::BarcodeFormat::CODE_128),
+                )
+                .unwrap();
+                assert_eq!(decoded.getText(), value, "{dpmm} dots/mm");
+            }
+        }
+    }
+}
+
+#[test]
 fn all_supported_barcodes_decode_at_both_resolutions() {
     use rxing::BarcodeFormat::*;
     let formats = [

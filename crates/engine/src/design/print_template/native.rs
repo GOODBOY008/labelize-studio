@@ -221,7 +221,15 @@ impl Field<'_> {
         if self.o.variable {
             job.field(self.index, kind, &codec, &self.o.text, settings)?;
         } else {
-            job.body.extend(fixed_dpl_data(kind, &codec, sample)?);
+            let key = format!("fixed_{}", job.fixed.len());
+            job.field(
+                self.index,
+                kind,
+                &codec,
+                &format!("{{{{{key}}}}}"),
+                settings,
+            )?;
+            job.fixed.insert(key, sample.to_owned());
         }
         job.raw(tail);
         Ok(())
@@ -362,8 +370,10 @@ fn tspl(o: &DesignObject, p: Rect, m: u32, h: u32) -> Result<Command> {
         (p.w, p.h)
     };
     let (head, codec, tail) = match o.kind {
+        // The designer uses automatic mask selection. Keep Model 2 without
+        // forcing mask 7 on engines that honor explicit TSPL masks.
         Qr => (
-            format!("QRCODE {x},{y},{:?},{m},A,{r},M2,S7,\"", o.style.qr_ecc),
+            format!("QRCODE {x},{y},{:?},{m},A,{r},M2,\"", o.style.qr_ecc),
             "tspl",
             "\"\r\n",
         ),
@@ -534,25 +544,4 @@ fn check_data(codec: &str, value: &str) -> Result<()> {
         _ => (),
     }
     Ok(())
-}
-
-fn fixed_dpl_data(kind: &str, codec: &str, value: &str) -> Result<Vec<u8>> {
-    let mut value = value.to_owned();
-    if let Some(len) = match kind {
-        "ean13" => Some(12),
-        "ean8" => Some(7),
-        "upca" => Some(11),
-        _ => None,
-    } {
-        value.truncate(len);
-    }
-    if codec == "dpl-aztec" {
-        value.insert_str(0, "0000"); // ECI disabled, automatic error correction.
-    }
-    if let Some(options) = codec.strip_prefix("count4:") {
-        let count = options.len() + value.len();
-        ensure!(count <= 9999, "DPL field exceeds four-digit count");
-        value = format!("{count:04}{options}{value}");
-    }
-    Ok(value.into_bytes())
 }
