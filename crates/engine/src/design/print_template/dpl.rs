@@ -46,7 +46,17 @@ pub(super) fn native_background(
         .ok()?;
         earlier.push((bounds, o));
     }
-    Some(job.body)
+    if job.slots.is_empty() {
+        return Some(job.body);
+    }
+    // Use the same literal encoding for fixed and variable fields. A failed
+    // native background falls back to the usual composited bitmap.
+    let values = std::mem::take(&mut job.fixed);
+    let bytes = job.finish(TemplateLanguage::Dpl, profile.encoding, Vec::new(), b"");
+    labelize::PrintTemplate::load(labelize::Language::Dpl, &bytes)
+        .ok()?
+        .fill(&values)
+        .ok()
 }
 
 pub(super) fn frame(image: &GrayImage, dpmm: i32) -> Result<(Vec<u8>, Vec<u8>)> {

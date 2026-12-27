@@ -248,6 +248,8 @@ struct Slot {
 struct NativeJob {
     body: Vec<u8>,
     slots: Vec<Slot>,
+    // Fixed native DPL fields are filled before the variable template is assembled.
+    fixed: labelize::TemplateValues,
 }
 impl NativeJob {
     fn raw(&mut self, text: &str) {
