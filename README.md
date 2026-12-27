@@ -140,6 +140,8 @@ Choose **Fixed paper** for one size throughout the file. Content stays at its or
 
 If the fixed sheet is smaller but the content fits, Studio shows both sizes and exports directly. A clipped or uncertain object needs review. If an entire barcode falls outside the printable area, check the affected pages and counts before choosing **Export with missing barcodes**. The decision covers this export only. The report checks clipping and cannot guarantee that a printed barcode will scan.
 
+With Labelize engine 1.16.2, a ZPL PDF417 field that cannot fit its requested rows and columns stops the entire job. This can happen even when the text still fits. Check the affected pages and adjust the data or dimensions. For example, change `^B7N,5,2,3,3,Y` to `^B7N,5,2,,,Y` for automatic sizing. Confirm the page count and scan a sample before sending the corrected job.
+
 **Jobs → Needs attention** lists paused jobs independently of recent activity. Check the affected pages and dimensions, preview again, then accept the warning for that output or cancel the job. A missing engine requires an update or restoration. A truncated binary field cannot be approved.
 
 | Shortcut | Action |
