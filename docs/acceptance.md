@@ -1,8 +1,39 @@
 # Acceptance record
 
-Updated 2026-12-26. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-28. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
+
+## Job integrity v3 (development checks, 2026-12-28)
+
+These checks used disposable profiles on macOS. The baseline combined the
+[previous host](https://github.com/GOODBOY008/labelize-studio/pull/24)
+and the [1.16.2 r1 engine](https://github.com/GOODBOY008/labelize-studio/releases/tag/engine-p1-v1.16.2-r1).
+The candidate used the new host and the 1.16.3 SDK with adapter revision 1.
+These results describe the tested builds. Installing an engine alone
+cannot add a new confirmation screen to an older Studio application.
+
+| Check | Observed result |
+| --- | --- |
+| Page order and decoded data | Across 12 ZPL inputs and four outputs per engine, the candidate saved 16 jobs, held 12 for confirmation and rejected 20. The earlier pair saved 16, held 4 and rejected 28. All successful controls had matching dimensions, pixels and PDF417 values. |
+| Missing copies | The 273-byte input requested four pages. The failure indicated pages 2 and 3 and bytes 72..140. Both PNG and PDF delivery produced no files. Automatic row and column selection restored four pages. With visible text, one source field affected two copies and required one explicit decision. |
+| Framing and evidence | Both paper modes rejected truncated second formats at the expected byte offsets in all five languages. The 65th finding retained its missing barcode evidence. A page requiring 65 mandatory details failed. Retained images, stored formats, copy serialization and replacement images were checked separately. |
+| Template compatibility | The new host previewed an EPL template and its design with an earlier v3 adapter that has no binding operation. With a binding-capable engine the host checked the filled bytes before delivery. |
+| Only symbol outside the sheet | In all five languages the report kept one output page, recorded one outside barcode and no capacity loss. Ordinary approval failed. Explicit acceptance delivered one 480 × 320 PNG. |
+| Confirmation and queue | Ordinary approval, repeated confirmation and stale revisions failed. Following work could finish before the decision. RAW, preview, filled ZPL and preflight used the same loss classification. Changing the record, input page, engine or copy count invalidated the original decision. |
+| Updates and recovery | Migrating an actual schema 3 database kept historical reports readable and verified old receipts. A damaged output stayed on hold. A small isolated volume refused migration with insufficient space, retained the original rows and allowed an upgrade after space was freed. A previous writer could not open schema 4. |
+| Desktop and listeners | The desktop showed a new or recent EPL file at 384 × 256 and a legacy draft at 800 × 480. Loopback RAW and IPP checks covered reset, truncated raster input, page order, restart and recovery. No system queue, physical printer or login service was installed. |
+
+The [matrix runner](../scripts/test/job-integrity.py) needs Pillow,
+pypdfium2 and zxing-cpp. Each directory supplies a daemon and its matching
+engine. The previous pair must implement v2 and the current pair must
+implement v3. It records only case identities, page hashes and symbol counts.
+
+```sh
+python3 scripts/test/job-integrity.py --previous-bin-dir /path/to/previous \
+  --bin-dir target/debug --results /tmp/studio-integrity.json
+python3 scripts/test/diagnostics-contract.py --bin-dir target/debug
+```
 
 ## Job diagnostics v2 (development checks, 2026-12-25)
 

@@ -90,7 +90,8 @@ class Host:
     def deliver(self, name, data, expected, paper="fixed", language="epl"):
         path = self.base / (name + "." + language)
         path.write_bytes(data)
-        cmd = self.run("submit", path, "--format", "png", "--paper", paper, "--title", name, "--wait")
+        cmd = self.run("submit", path, "--format", self.config["format"], "--paper", paper,
+                       "--title", name, "--wait")
         tasks = [j for j in self.read("history")["jobs"] if j["title"] == name]
         assert len(tasks) == 1, (name, tasks, cmd.stderr)
         job = tasks[0]
@@ -151,7 +152,14 @@ def check_integrity(host):
         context = failure["integrity"]
         assert context["expected_pages"] == 4 and context["missing_pages"] == [2, 3]
         assert context["affected_copies"] == [1, 2] and context["reason"] == "barcode.capacity"
-    host.deliver("no-prefix", lost, "failed", language="zpl")
+    rejected = host.deliver("no-prefix", lost, "failed", language="zpl")
+    saved_failure = host.read("job", rejected["id"], "--report")
+    assert saved_failure["status"] == "rejected"
+    assert saved_failure["failure"]["integrity"]["missing_pages"] == [2, 3]
+    assert saved_failure["position"] == {"line": 1, "column": 73}
+    assert saved_failure["failure"] == rejected["lifecycle"]["problem"]["failure"]
+    assert host.run("approve", rejected["id"], "--revision", str(rejected["lifecycle"]["revision"]),
+                    "--accept-missing-barcodes").returncode != 0
     preview, images = host.analyze(visible, "zpl", "preview", "fixed", version=3)
     inspect, _ = host.analyze(visible, "zpl", "inspect", "fixed", version=3)
     held, _ = host.analyze(visible, "zpl", "render", "fixed", version=3)
@@ -192,8 +200,38 @@ def check_integrity(host):
     print("PASS v3 evidence, stale decisions, one-time approval and idle exit")
 
 
+def check_off_sheet_only(host):
+    """An intact page can be blank when the only barcode lies beyond the paper."""
+    cases = {
+        "zpl": b"^XA^FO600,34^BCN,60,N,N,N^FDABC^FS^XZ",
+        "epl": b'N\nq480\nQ320,24\nB520,30,0,1,2,2,50,N,"ABC"\nP1\n',
+        "tspl": b'SIZE 60 mm,40 mm\nCLS\nBARCODE 600,30,"128",60,0,0,2,2,"ABC"\nPRINT 1,1\n',
+        "cpcl": b"! 0 203 203 320 1\r\nPAGE-WIDTH 480\r\nBARCODE 128 2 1 60 600 30 8412345678\r\nPRINT\r\n",
+        "dpl": b"\x02L\rD11\rm\r1e1106000300800ABC\rE\r",
+    }
+    output = Path(host.config["output_dir"])
+    for lang, data in cases.items():
+        before = set(output.iterdir())
+        job = host.deliver("outside-only-" + lang, data, "held", language=lang)
+        report = host.read("job", job["id"], "--report")
+        facts = report["integrity"]
+        assert facts["expected_pages"] == facts["actual_pages"] == 1
+        assert facts["outside_barcodes"] == facts["missing_barcodes"] == 1
+        assert facts["capacity_barcodes"] == 0
+        approve = ["approve", job["id"], "--revision", str(job["lifecycle"]["revision"])]
+        assert host.run(*approve).returncode != 0 and set(output.iterdir()) == before
+        host.read(*approve, "--accept-missing-barcodes")
+        eventually(lambda: host.read("job", job["id"])["state"] == "saved")
+        saved = host.read("job", job["id"])
+        assert saved["lifecycle"]["confirmation"]["consent"] == "missing_barcodes"
+        page, = saved["output_files"]
+        assert size(Path(page).read_bytes()) == (480, 320)
+    host.idle()
+    print("PASS all five languages require explicit consent for the only barcode outside the paper")
+
+
 def check_host(host):
-    assert {"job_diagnostics_v2", "job_diagnostics_v3"} <= set(host.identity["capabilities"])
+    assert {"job_diagnostics_v2", "job_diagnostics_v3", "bind_template_v3"} <= set(host.identity["capabilities"])
     a = host.deliver("missing", MISSING, "held")
     assert not any(Path(host.config["output_dir"]).iterdir())
     assert a["lifecycle"]["hold"] == "approval"
@@ -456,6 +494,7 @@ def main():
         try:
             check_host(host)
             check_integrity(host)
+            check_off_sheet_only(host)
             if args.labelize:
                 compare_capture(host, args.labelize.resolve())
             if args.legacy_bin_dir:
