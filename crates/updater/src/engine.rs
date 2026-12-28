@@ -103,6 +103,10 @@ fn validate_offer(identity: &Identity) -> Result<()> {
         identity.supports_diagnostics_v3(),
         "This engine update is missing version 3 job diagnostics"
     );
+    ensure!(
+        identity.supports_template_binding(),
+        "This engine update is missing template binding"
+    );
     Ok(())
 }
 
@@ -364,6 +368,11 @@ mod tests {
         identity
             .capabilities
             .push(runtime::protocol::DIAGNOSTICS_V3.into());
+        identity.validate().unwrap();
+        assert!(validate_offer(&identity).is_err());
+        identity
+            .capabilities
+            .push(runtime::protocol::BIND_TEMPLATE_V3.into());
         validate_offer(&identity).unwrap();
         identity.protocol += 1;
         assert!(validate_offer(&identity).is_err());

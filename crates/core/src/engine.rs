@@ -546,7 +546,13 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let limit = if matches!(&operation, Operation::RenderJobV3 { .. }) {
+    let limit = if matches!(&operation, Operation::BindTemplateV3 { .. }) {
+        ensure!(
+            identity.supports_template_binding(),
+            "This engine cannot bind templates without rendering"
+        );
+        1024 * 1024
+    } else if matches!(&operation, Operation::RenderJobV3 { .. }) {
         ensure!(
             identity.supports_diagnostics_v3(),
             "This export requires version 3 diagnostics. Update or restore a compatible engine."

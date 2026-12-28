@@ -135,6 +135,61 @@ pub(crate) fn review_labels(consent: Consent) -> (Text, Text) {
     }
 }
 
+/// Read the immutable submitted bytes on demand. Never use the current
+/// template, edited tab or original path as a substitute for these bytes.
+pub(crate) fn show_input_snapshot<T: 'static>(
+    load: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
+    digest: String,
+    offset: usize,
+    language: Language,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let task = cx.background_executor().spawn(async move {
+        let data = load().ok()?;
+        input_excerpt(&data, &digest, offset)
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let body = task
+            .await
+            .unwrap_or_else(|| language.text(Text::JobSnapshotUnavailable).into());
+        let title = language.format(Text::JobSnapshotTitle, &[("offset", &offset.to_string())]);
+        let _ = this.update_in(cx, |_, w, cx| {
+            let scroll = ScrollHandle::default();
+            w.open_dialog(cx, move |dialog, window, _| {
+                let size = window.viewport_size();
+                dialog
+                    .width(px(560.).min(size.width - px(38.)))
+                    .max_h(size.height * 0.74)
+                    .title(title.clone())
+                    .child(review_body(body.clone(), size.height, &scroll))
+            });
+        });
+    })
+    .detach();
+}
+
+fn input_excerpt(data: &[u8], digest: &str, offset: usize) -> Option<String> {
+    use labelize_printer_core::{document::SourcePosition, engine::protocol::JobReportV2};
+    if offset > data.len() || JobReportV2::input_digest(data) != digest {
+        return None;
+    }
+    if SourcePosition::at(data, offset).is_some() {
+        let s = std::str::from_utf8(data).ok()?;
+        let start = s.ceil_char_boundary(offset.saturating_sub(320));
+        let end = s.floor_char_boundary((offset + 320).min(s.len()));
+        return Some(format!("{}▏{}", &s[start..offset], &s[offset..end]));
+    }
+    let start = offset.saturating_sub(64);
+    let end = (offset + 64).min(data.len());
+    let mut bytes = data[start..end]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>();
+    bytes.insert(offset - start, "▏".into());
+    Some(bytes.join(" "))
+}
+
 fn review_body(detail: String, height: Pixels, scroll: &ScrollHandle) -> impl IntoElement {
     let keyboard = scroll.clone();
     div()
@@ -1637,7 +1692,15 @@ impl PrinterApp {
                     );
                 }
             }
-            if let Some(error) = &job.error {
+            if let Some(problem) = &job.lifecycle.problem {
+                let language = self.preferences.language;
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(color))
+                        .child(language.job_problem(problem, false)),
+                );
+            } else if let Some(error) = &job.error {
                 row = row.child(
                     div()
                         .text_sm()
@@ -1660,6 +1723,35 @@ impl PrinterApp {
                         cx.notify();
                     })),
             );
+            if let Some(problem) = &job.lifecycle.problem {
+                let language = self.preferences.language;
+                if let Some(range) = &problem.failure.bytes {
+                    let offset = range.start;
+                    let original = job.clone();
+                    let digest = problem.input_sha256.clone();
+                    controls = controls.child(
+                        Button::new("inspect-job-snapshot")
+                            .label(self.text(Text::JobSourceSnapshot))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let paths = app.paths.clone();
+                                let original = original.clone();
+                                show_input_snapshot(
+                                    move || {
+                                        let (path, _) = original
+                                            .label_input(&paths)?
+                                            .ok_or_else(|| anyhow::anyhow!("Missing job input"))?;
+                                        labelize_printer_core::document::read_input(&path)
+                                    },
+                                    digest.clone(),
+                                    offset,
+                                    language,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+            }
             if let Some(reference) = job.lifecycle.report.as_ref().filter(|r| {
                 r.summary.affected_pages > 0 || r.required_consent() == Consent::MissingBarcodes
             }) {
@@ -2514,5 +2606,31 @@ mod language_picker_tests {
             cx.run_until_parked();
             assert_eq!(selected.get(), lang);
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::input_excerpt;
+    use labelize_printer_core::engine::protocol::JobReportV2;
+
+    #[test]
+    fn snapshots_only_read_the_verified_original_bytes() {
+        let text = "一😀two\r\n";
+        let digest = JobReportV2::input_digest(text.as_bytes());
+        assert_eq!(
+            input_excerpt(text.as_bytes(), &digest, 7).unwrap(),
+            "一😀▏two\r\n"
+        );
+        assert!(input_excerpt(text.as_bytes(), &digest, text.len())
+            .unwrap()
+            .ends_with('▏'));
+        assert!(input_excerpt(b"other label", &digest, 1).is_none());
+        assert!(input_excerpt(text.as_bytes(), &digest, text.len() + 1).is_none());
+        let binary = b"\x02L\rBUG\xff";
+        assert_eq!(
+            input_excerpt(binary, &JobReportV2::input_digest(binary), 6).unwrap(),
+            "02 4C 0D 42 55 47 ▏ FF"
+        );
     }
 }

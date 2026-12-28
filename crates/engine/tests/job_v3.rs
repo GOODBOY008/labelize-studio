@@ -43,6 +43,62 @@ fn fixture(root: &Path, data: &[u8]) -> Result<(Client, JobRequestV2)> {
 }
 
 #[test]
+fn template_binding_requires_its_own_capability_and_returns_no_rendered_pages() -> Result<()> {
+    use labelize_printer_core::{
+        design::TemplateLanguage,
+        document::{PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB, TEMPLATE_REPORT},
+    };
+    let root = tempfile::tempdir()?;
+    let template =
+        b"^XA\n^CI28\n^FXLabelize field text^FS\n^FO5,5^A0N,30,30^FH^FD{{order}}^FS\n^XZ";
+    let (mut client, mut job) = fixture(root.path(), template)?;
+    let request = root.path().join("fill.json");
+    let directory = root.path().join("binding");
+    let operation = || Operation::BindTemplateV3 {
+        request: request.clone(),
+        directory: directory.clone(),
+    };
+    fs::write(
+        &request,
+        serde_json::to_vec(&PreviewRequest {
+            input: job.input.clone(),
+            kind: job.kind,
+            settings: job.settings.clone(),
+            template: Some(TemplateRecord {
+                language: TemplateLanguage::Zpl,
+                values: [("order".into(), "ORDER".into())].into(),
+            }),
+        })?,
+    )?;
+
+    let full = client.identity.clone();
+    client
+        .identity
+        .capabilities
+        .retain(|v| v != BIND_TEMPLATE_V3);
+    assert!(client.identity.supports_diagnostics_v3());
+    assert!(client.call(operation(), None).is_err());
+    assert!(!directory.exists());
+
+    client.identity = full;
+    assert_eq!(client.call(operation(), None)?, true);
+    let report: TemplateReport =
+        serde_json::from_slice(&fs::read(directory.join(TEMPLATE_REPORT))?)?;
+    assert_eq!(report.fields, ["order"]);
+    assert!(report.problems.is_empty());
+    job.input = directory.join(FILLED_JOB);
+    let filled = fs::read(&job.input)?;
+    assert_ne!(filled, template);
+    assert_eq!(fs::read_dir(directory)?.count(), 2);
+    let inspected = client.job_v3(&job, None)?;
+    assert_eq!(
+        inspected.report()?.input_sha256,
+        JobReportV2::input_digest(&filled)
+    );
+    Ok(())
+}
+
+#[test]
 fn strict_transport_withholds_affected_copies_and_preserves_v2_rejection() -> Result<()> {
     let root = tempfile::tempdir()?;
     let bytes = batch(TEXT);

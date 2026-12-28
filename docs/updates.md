@@ -47,9 +47,16 @@ Inspection, preview and delivery use the same strict preparation and frozen
 clock. The activation check exercises two copies of a missing symbol as
 well as the previous off-sheet and EPL probes.
 
-New update offers must include all three job capabilities and their
-prerequisites. A previously installed engine can still be selected for
-rollback. If it lacks v3, the host can show supported previews. It pauses
+Template binding has a separate protocol 1 capability, `bind_template_v3`.
+Only engines that advertise it receive that operation. An earlier v3
+engine can preview a supported template through the original preview
+operation. Studio then checks the filled bytes with v3 diagnostics.
+The earlier preview may reject capacity loss before a review is possible.
+A failed binding operation never falls back to a different renderer.
+
+New update offers must include all three job capabilities, template
+binding and their prerequisites. A previously installed engine can
+still be selected for rollback. If it lacks v3, the host can show supported previews. It pauses
 printer-language exports, including documents with legacy paper settings.
 After restoring a compatible engine, explicitly retry with that engine to
 inspect the original input again. Direct designs and raster IPP pages do

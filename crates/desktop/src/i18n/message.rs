@@ -7,6 +7,7 @@ pub enum Message {
     Label(Text),
     Formatted(Text, Vec<(&'static str, String)>),
     Diagnostic(String),
+    PrintJob(Box<labelize_printer_core::document::JobProblem>, bool),
     WithDetail(Text, String),
 }
 
@@ -37,6 +38,7 @@ impl Message {
                 language.format(*text, &args)
             }
             Self::Diagnostic(raw) => language.diagnostic(raw),
+            Self::PrintJob(problem, filled) => language.job_problem(problem, *filled),
             Self::WithDetail(text, detail) => language.format(
                 Text::ContextDetail,
                 &[

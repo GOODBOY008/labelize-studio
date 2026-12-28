@@ -14,7 +14,8 @@ mod renderer;
 pub use job::render_job;
 pub use job_v2::{render_job_v2, render_job_v3};
 pub use renderer::{
-    check_input_format, detect, parse, preview, render, vector_pdf, UnsupportedBarTender,
+    bind_template, check_input_format, detect, parse, preview, render, vector_pdf,
+    UnsupportedBarTender,
 };
 mod template;
 pub use template::{TemplateRecord, TemplateReport, FILLED_JOB, TEMPLATE_REPORT};

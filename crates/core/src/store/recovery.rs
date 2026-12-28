@@ -82,6 +82,7 @@ impl Store {
         job.lifecycle.version = 4;
         job.lifecycle.approval = None;
         job.lifecycle.report = None;
+        job.lifecycle.problem = None;
         job.lifecycle.confirmation = None;
         job.lifecycle.warning_key = None;
         job.lifecycle.warnings.clear();

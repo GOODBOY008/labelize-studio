@@ -1,6 +1,8 @@
 //! Shared document types and input handling for jobs and previews.
 use crate::{Settings, MAX_INPUT_BYTES};
+mod problem;
 use anyhow::{ensure, Context, Result};
+pub use problem::{JobProblem, SourcePosition};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

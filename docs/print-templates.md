@@ -15,6 +15,20 @@ labelize template render shipping.tpl.tspl --data first.json --dpmm 8 --width 10
 labelize template render shipping-logo.tpl.dpl --data second.json --dpmm 8 --width 100 --height 50 -o order.pdf
 ```
 
+### Checking filled jobs in Studio
+
+Engines with `bind_template_v3` fill the template in a private directory
+before rendering. The preview and print checks read those same filled bytes.
+The host binds a decision to the source, the record and the resulting job.
+Changing a value requires a new check. Locations in these bytes refer to
+the job snapshot. Studio does not assume an offset still points to the
+same variable in an edited template.
+
+A complete input can still lose a barcode. Review all affected pages before
+choosing **Export with missing barcodes**. If a PDF417 omission leaves any
+affected page blank, correct the code or its data before exporting.
+The [job controls](development.md) also show the original byte range.
+
 ## Target capabilities
 
 The designer has ten barcode types. The linear types are Code 128, Code 39, EAN-13, EAN-8, UPC-A and ITF. The matrix types are QR, Data Matrix, PDF417 and Aztec. Coverage below applies to variable fields. The exporter reports incompatible visible objects by layer number and name.

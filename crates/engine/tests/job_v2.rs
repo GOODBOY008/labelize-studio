@@ -241,9 +241,18 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     )?;
     assert!(identity.supports_diagnostics_v2());
     assert!(identity.supports_diagnostics_v3());
+    assert!(identity.supports_template_binding());
     let mut broken = identity.clone();
     broken.capabilities.retain(|v| v != DIAGNOSTICS_V2);
     assert!(broken.validate().is_err());
+    let mut broken = identity.clone();
+    broken.capabilities.retain(|v| v != DIAGNOSTICS_V3);
+    assert!(broken.validate().is_err());
+    // A diagnostics-only v3 engine must still be usable without the new operation.
+    identity.capabilities.retain(|v| v != BIND_TEMPLATE_V3);
+    identity.validate()?;
+    assert!(identity.supports_diagnostics_v3());
+    assert!(!identity.supports_template_binding());
     identity.capabilities.retain(|v| v != DIAGNOSTICS_V3);
     identity.validate()?;
     assert!(!identity.supports_diagnostics_v3());
