@@ -507,6 +507,7 @@ impl Store {
             job.lifecycle.approval = None;
             job.lifecycle.confirmation = None;
             job.lifecycle.report = None;
+            job.lifecycle.problem = None;
             job.lifecycle.warning_key = None;
             job.lifecycle.warnings.clear();
             // A user retry selects the current engine; crash recovery retains its pin.
@@ -679,6 +680,7 @@ impl Store {
         if let Some(proof) = &submission.confirmation {
             job.lifecycle.version = 4;
             job.lifecycle.input_sha256 = Some(submission.input_sha256.clone());
+            job.lifecycle.template = proof.template.clone();
             proof.verify(&job)?;
             job.lifecycle.confirmation = Some(proof.clone());
             if proof.consent != approval::Consent::NoWarnings {

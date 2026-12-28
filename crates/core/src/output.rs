@@ -140,7 +140,24 @@ fn verify_export(
             store.pause_dependency(job, &error)?;
             return Err(error);
         }
-        Ok(JobReplyV2::Rejected { failure }) => return Err(failure.into()),
+        Ok(JobReplyV2::Rejected { failure }) => {
+            let (path, _) = job
+                .label_input(&store.paths)?
+                .context("Missing failed job input")?;
+            let problem = document::JobProblem::new(failure, &document::read_input(&path)?);
+            anyhow::ensure!(
+                job.lifecycle.input_sha256.as_ref() == Some(&problem.input_sha256),
+                "The job input changed during inspection"
+            );
+            // Persist the structured rejection in the same transaction as
+            // the failed state. A scheduler restart cannot replay a hard error.
+            job.state = JobState::Failed;
+            job.error = Some(problem.to_string());
+            job.lifecycle.problem = Some(Box::new(problem.clone()));
+            job.updated_at = chrono::Utc::now().to_rfc3339();
+            store.put(job)?;
+            return Err(problem.into());
+        }
         Ok(JobReplyV2::Analyzed { report, .. })
             if report.required_consent() == approval::Consent::NoWarnings =>
         {

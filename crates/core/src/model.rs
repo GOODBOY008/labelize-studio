@@ -236,6 +236,11 @@ pub struct Lifecycle {
     pub target: Option<crate::delivery::Target>,
     pub decisions: Vec<DecisionRecord>,
     pub intent: Option<CommitIntent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Box<crate::document::JobProblem>>,
+    /// Digests of the original template and typed record. Keep the values private.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<crate::approval::TemplateBinding>,
     pub warning_key: Option<String>,
     pub approval: Option<String>,
     /// Only a bounded reference is carried by history snapshots.

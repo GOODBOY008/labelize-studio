@@ -172,24 +172,47 @@ pub fn vector_pdf(
     Ok((super::job::pdf(&job, settings)?, job.pages().len()))
 }
 
+fn fill(request: &PreviewRequest, directory: &Path, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let record = request
+        .template
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Expected a template record"))?;
+    let (report, job) = record.prepare(bytes, request.kind, request.settings.dpmm)?;
+    crate::paths::atomic_write(
+        &directory.join(super::TEMPLATE_REPORT),
+        &serde_json::to_vec(&report)?,
+    )?;
+    if let Some(data) = &job {
+        crate::paths::atomic_write(&directory.join(super::FILLED_JOB), data)?;
+    }
+    Ok(job)
+}
+
+/// Return the exact input for subsequent v3 diagnostics. Legacy hosts still
+/// use preview(), which refuses losses that their UI cannot describe.
+pub fn bind_template(request: &PreviewRequest, directory: &Path) -> Result<bool> {
+    fs::create_dir_all(directory)?;
+    ensure!(
+        fs::symlink_metadata(directory)?.is_dir() && fs::read_dir(directory)?.next().is_none(),
+        "Expected an empty private binding directory"
+    );
+    request.settings.validate_for(Some(request.kind))?;
+    let bytes = read_input(&request.input)?;
+    Ok(fill(request, directory, &bytes)?.is_some())
+}
+
 /// Invoked only in the standalone renderer process; the GUI never parses input.
 pub fn preview(request: &PreviewRequest, directory: &Path) -> Result<Vec<PreviewPage>> {
     fs::create_dir_all(directory)?;
     let mut bytes = read_input(&request.input)?;
     let mut kind = request.kind;
     if let Some(record) = &request.template {
-        let (report, job) = record.prepare(&bytes, kind, request.settings.dpmm)?;
-        crate::paths::atomic_write(
-            &directory.join(super::TEMPLATE_REPORT),
-            &serde_json::to_vec(&report)?,
-        )?;
-        let Some(job) = job else {
+        let Some(job) = fill(request, directory, &bytes)? else {
             crate::paths::atomic_write(&directory.join("pages.json"), b"[]")?;
             return Ok(Vec::new());
         };
         bytes = job;
         kind = record.language.document_kind();
-        crate::paths::atomic_write(&directory.join(super::FILLED_JOB), &bytes)?;
     }
     let mut pages = Vec::new();
     let mut total_pixels = 0u64;

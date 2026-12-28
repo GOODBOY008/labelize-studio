@@ -11,6 +11,75 @@ fn mm(v: f64) -> String {
 }
 
 impl Language {
+    pub fn job_problem(
+        self,
+        problem: &labelize_printer_core::document::JobProblem,
+        filled: bool,
+    ) -> String {
+        let failure = &problem.failure;
+        let context = failure.integrity.as_deref();
+        let first = match (failure.code.as_str(), context) {
+            ("job.page_loss", Some(c)) if c.expected_pages.is_some() => {
+                let pages = c
+                    .missing_pages
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.format(
+                    Text::JobLostPages,
+                    &[
+                        ("pages", &pages),
+                        ("count", &c.expected_pages.unwrap_or_default().to_string()),
+                    ],
+                )
+            }
+            ("job.incomplete", Some(c))
+                if c.expected_terminator.is_some() && failure.page.is_some() =>
+            {
+                self.format(
+                    Text::JobIncomplete,
+                    &[
+                        ("page", &failure.page.unwrap_or_default().to_string()),
+                        ("end", c.expected_terminator.as_deref().unwrap_or_default()),
+                    ],
+                )
+            }
+            ("limit.exceeded", _) => self.text(Text::JobLimitExceeded).into(),
+            ("data.truncated", _) => self.text(Text::JobDataTruncated).into(),
+            _ => self.diagnostic(&failure.to_string()),
+        };
+        let mut details = vec![first];
+        if filled {
+            details.push(self.text(Text::JobCaptureLocation).to_string());
+        }
+        if let Some(position) = problem.position {
+            details.push(self.format(
+                Text::JobLineColumn,
+                &[
+                    ("line", &position.line.to_string()),
+                    ("column", &position.column.to_string()),
+                ],
+            ));
+        }
+        if let Some(r) = &failure.bytes {
+            details.push(self.format(
+                Text::JobByteRange,
+                &[("start", &r.start.to_string()), ("end", &r.end.to_string())],
+            ));
+        }
+        if let Some((number, start)) = context.and_then(|c| c.source_format.zip(c.format_start)) {
+            details.push(self.format(
+                Text::JobFormatStart,
+                &[
+                    ("number", &number.to_string()),
+                    ("start", &start.to_string()),
+                ],
+            ));
+        }
+        details.join(" · ")
+    }
+
     fn counted(self, text: Text, n: usize) -> String {
         self.format(text, &[("count", &n.to_string())])
     }

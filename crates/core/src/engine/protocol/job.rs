@@ -92,7 +92,7 @@ pub struct JobReport {
     pub pages: Vec<JobPage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]

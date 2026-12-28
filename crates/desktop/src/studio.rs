@@ -7,7 +7,7 @@ use anyhow::{ensure, Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, RopeExt},
     scroll::{ScrollableElement, ScrollbarAxis},
     ActiveTheme, Disableable, IconName, Selectable, Sizable,
 };
@@ -276,7 +276,8 @@ impl Studio {
             .filter(|preview| !self.stale && !preview.pages.is_empty())
     }
     pub fn can_export(&self) -> bool {
-        !self.submitting
+        (self.stale || self.preview.as_ref().is_none_or(|p| p.problem.is_none()))
+            && !self.submitting
             && !self.loading
             && !self.unsupported_bartender
             && (!self.parameter_mode || self.fresh_preview().is_some())
@@ -624,9 +625,20 @@ impl Studio {
                         let invalid = preview.pages.is_empty();
                         this.page = this.page.min(preview.pages.len().saturating_sub(1));
                         this.forget_preview();
+                        this.preview_error = if let Some(problem) = preview.problem.clone() {
+                            Some(Message::PrintJob(problem, preview.template.is_some()))
+                        } else {
+                            invalid.then_some(Text::CheckFields.into())
+                        };
                         this.preview = Some(preview);
                         this.stale = false;
-                        this.preview_error = invalid.then_some(Text::CheckFields.into());
+                        if invalid {
+                            // A completed image decode for an earlier revision
+                            // may already be queued, even after cancellation.
+                            this.image_request += 1;
+                            this.image_loading = false;
+                            this.release_images(cx);
+                        }
                         if this.active && !invalid {
                             this.show_page(cx);
                         }
@@ -640,6 +652,48 @@ impl Studio {
         .detach();
         cx.notify();
     }
+    fn inspect_source(
+        &mut self,
+        offset: usize,
+        digest: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let filled = preview.template.is_some();
+        if !self.stale && !filled && self.editable {
+            let source = self.editor.read(cx).value();
+            if can_navigate(&source, digest, offset) {
+                self.source_mode = true;
+                self.editor.update(cx, |editor, cx| {
+                    let position = editor.text().offset_to_position(offset);
+                    editor.set_cursor_position(position, window, cx);
+                });
+                self.persist_version += 1;
+                cx.notify();
+                return;
+            }
+        }
+        let snapshot = preview.directory.clone();
+        crate::ui::show_input_snapshot(
+            move || {
+                let name = if filled {
+                    document::FILLED_JOB
+                } else {
+                    "input"
+                };
+                document::read_input(&snapshot.path().join(name))
+            },
+            digest.to_owned(),
+            offset,
+            self.language,
+            window,
+            cx,
+        );
+    }
+
     fn release_images(&mut self, cx: &mut App) {
         self.image_cancel.store(true, Ordering::Release);
         let Some(display) = self.display.take() else {
@@ -732,11 +786,20 @@ impl Studio {
             return;
         }
         let (input, kind) = if self.parameter_mode {
-            let Some(preview) = &self.preview else { return };
+            let Some(preview) = self.fresh_preview() else {
+                return;
+            };
+            let Some(binding) = preview.binding.clone() else {
+                self.notice = Some(Err(Text::PreviewOutdated.into()));
+                self.invalidate_preview(cx);
+                self.render_preview(window, cx);
+                return;
+            };
             (
                 studio_worker::ExportInput::Filled(
                     preview.directory.clone(),
                     preview.engine.clone(),
+                    binding,
                 ),
                 self.template_language.document_kind(),
             )
@@ -787,7 +850,19 @@ impl Studio {
                 Err(error) => {
                     let _ = this.update(cx, |s, cx| {
                         s.submitting = false;
-                        s.fail(error, cx);
+                        if let Some(problem) = error.downcast_ref::<document::JobProblem>() {
+                            if s.revision == revision {
+                                s.preview_error = Some(Message::PrintJob(
+                                    Box::new(problem.clone()),
+                                    s.parameter_mode,
+                                ));
+                            } else {
+                                s.notice = Some(Err(Text::PreviewOutdated.into()));
+                            }
+                            cx.notify();
+                        } else {
+                            s.fail(error, cx);
+                        }
                     });
                     return;
                 }
@@ -1555,6 +1630,12 @@ fn row() -> Div {
 fn field_row() -> Div {
     div().grid().grid_cols(2).gap_2().w_full().min_w_0()
 }
+fn can_navigate(source: &str, digest: &str, offset: usize) -> bool {
+    source.is_char_boundary(offset)
+        && labelize_printer_core::engine::protocol::JobReportV2::input_digest(source.as_bytes())
+            == digest
+}
+
 fn editable_source(bytes: &[u8]) -> bool {
     bytes.len() <= 1024 * 1024
         && std::str::from_utf8(bytes).is_ok_and(|s| {
@@ -2693,6 +2774,25 @@ impl Render for Studio {
         } else {
             self.preview_canvas(current_zoom, padding, cx)
         };
+        let source_link = self.preview.as_ref().and_then(|preview| {
+            if let Some(problem) = &preview.problem {
+                return problem
+                    .failure
+                    .bytes
+                    .as_ref()
+                    .map(|r| (r.start, problem.input_sha256.clone()));
+            }
+            let report = preview.analysis.as_ref()?;
+            let page = report.pages.get(self.page)?;
+            let range = report
+                .integrity
+                .as_ref()
+                .and_then(|r| r.pages.get(self.page))
+                .and_then(|p| p.omissions.first())
+                .map(|m| &m.bytes)
+                .or_else(|| page.findings.iter().find_map(|f| f.bytes.as_ref()))?;
+            Some((range.start, report.input_sha256.clone()))
+        });
         let mut center = div()
             .flex()
             .flex_col()
@@ -2749,6 +2849,21 @@ impl Render for Studio {
                                 warnings
                             } else {
                                 self.t(Text::UpdatingPreview).into()
+                            })
+                            .when_some(source_link, |area, (offset, digest)| {
+                                let jump = self.editable && !self.stale && !self.parameter_mode;
+                                area.child(
+                                    Button::new("job-source-location")
+                                        .label(self.t(if jump {
+                                            Text::JobSourceJump
+                                        } else {
+                                            Text::JobSourceSnapshot
+                                        }))
+                                        .small()
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.inspect_source(offset, &digest, w, cx)
+                                        })),
+                                )
                             }),
                     )
                 },
@@ -3043,5 +3158,20 @@ mod viewport_tests {
             assert!((0.1..=4.).contains(&zoom_step(low, 0.1).unwrap()));
             assert!((0.1..=4.).contains(&zoom_step(high, -0.1).unwrap()));
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::can_navigate;
+    #[test]
+    fn source_navigation_requires_matching_bytes_and_a_character_boundary() {
+        let input = "一🙂\r\n^XA";
+        let id =
+            labelize_printer_core::engine::protocol::JobReportV2::input_digest(input.as_bytes());
+        assert!(can_navigate(input, &id, input.len()));
+        assert!(!can_navigate(input, &id, 1));
+        assert!(!can_navigate("changed", &id, 0));
+        assert!(!can_navigate(input, &id, input.len() + 1));
     }
 }

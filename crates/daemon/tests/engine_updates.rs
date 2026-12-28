@@ -671,10 +671,43 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
     let report = inspect.report()?;
     let id = uuid::Uuid::new_v4().to_string();
     assert!(Confirmation::for_report(&id, 0, &settings, report, Consent::Warnings).is_err());
-    let proof = Confirmation::for_report(&id, 0, &settings, report, Consent::MissingBarcodes)?;
+    use labelize_printer_core::approval::TemplateBinding;
+    let binding = TemplateBinding::new(b"template", b"record");
+    let bound = |evidence| {
+        Confirmation::for_input(
+            &id,
+            0,
+            &settings,
+            report,
+            Consent::MissingBarcodes,
+            Some(evidence),
+        )
+    };
+    let proof = bound(binding.clone())?;
+    // Equal filled bytes are not authority to reuse a different input's review.
     assert_ne!(
         proof.key,
-        Confirmation::for_report(&id, 1, &settings, report, Consent::MissingBarcodes)?.key
+        bound(TemplateBinding::new(b"different", b"record"))?.key
+    );
+    assert_ne!(
+        proof.key,
+        bound(TemplateBinding::new(b"template", b"different"))?.key
+    );
+    assert_ne!(
+        proof.key,
+        Confirmation::for_report(&id, 0, &settings, report, Consent::MissingBarcodes)?.key
+    );
+    assert_ne!(
+        proof.key,
+        Confirmation::for_input(
+            &id,
+            1,
+            &settings,
+            report,
+            Consent::MissingBarcodes,
+            Some(binding.clone())
+        )?
+        .key
     );
     let mut req = DocumentSubmission {
         id: id.clone(),
@@ -690,11 +723,16 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
         fs::write(dest, data)?;
         Ok(client.identity.clone())
     })?;
+    let mut stale = req.clone();
+    stale.confirmation.as_mut().unwrap().template =
+        Some(TemplateBinding::new(b"template", b"different"));
+    assert!(store.accept_v3(&stale).is_err());
     let mut wrong = req.clone();
     wrong.settings.output_dir = tmp.path().join("other");
     assert!(store.accept_v3(&wrong).is_err());
     assert!(store.accept_document(&req).is_err());
     let accepted = store.accept_v3(&req)?;
+    assert_eq!(accepted.lifecycle.template.as_ref(), Some(&binding));
     assert!(accepted.requires_diagnostics_v3());
     assert_eq!(store.accept_v3(&req)?, accepted);
     assert!(store.accept_v3(&wrong).is_err());

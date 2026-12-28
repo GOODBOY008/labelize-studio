@@ -22,6 +22,7 @@ pub fn identity() -> Identity {
             .chain([
                 &engine::protocol::DIAGNOSTICS_V2,
                 &engine::protocol::DIAGNOSTICS_V3,
+                &engine::protocol::BIND_TEMPLATE_V3,
             ])
             .map(|v| (*v).into())
             .collect(),
@@ -76,6 +77,11 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
                 document::vector_pdf(&document::read_input(&input)?, kind, &settings)?;
             paths::atomic_write(&output, &bytes)?;
             Ok(json!(count))
+        }
+        Operation::BindTemplateV3 { request, directory } => {
+            let request: document::PreviewRequest =
+                serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
+            Ok(json!(document::bind_template(&request, &directory)?))
         }
         Operation::Preview { request, directory } => {
             let request: document::PreviewRequest =

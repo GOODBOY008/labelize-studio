@@ -84,9 +84,19 @@ target/debug/labelize-printer-daemon retry TASK_UUID --wait
 Use `history`, `held`, `job` and `settings` offline. For a profile without a printer, opening **Settings → System printer** or running `refresh` explicitly detects system queues and drivers. The `status` command checks for a running service. The profile-aware `run` command handles pending jobs and exits when idle unless its system queue is enabled. Use `--paper follow` or `--paper fixed` to opt into the new media policy from the CLI. Omitting it preserves CLI compatibility.
 
 Use `job TASK_UUID --report` to read per-page findings, including the
-number of missing barcodes on each page. A smaller fixed sheet with all
-content intact needs no confirmation. An unavailable diagnostics engine
-pauses accepted jobs until a compatible engine is available.
+number of missing barcodes on each page. The v3 report distinguishes
+`integrity.capacity_barcodes` from `integrity.outside_barcodes`. A smaller
+fixed sheet with all content intact needs no confirmation. A missing v3
+engine pauses that export. After restoring a compatible engine, use
+`retry-current` to inspect the original job again.
+
+For a rejected job, the same command returns `status: "rejected"`,
+`failure.code`, the original `failure.bytes` and available
+`failure.integrity` details. For example, check `missing_pages` for lost
+copies or `expected_terminator` for an open format. Byte ranges are
+zero-based and end-exclusive. Text line and column numbers start at one.
+The location for a filled template belongs to the exact job bytes the
+engine checked.
 
 Review the latest job details and use its current `lifecycle.revision` for one decision. Commands reject a stale revision.
 
@@ -98,8 +108,8 @@ labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision resume-
 labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision retry-current
 ```
 
-If a whole barcode is outside the printable area, ordinary approval
-returns the report and leaves the job paused. After reviewing the affected
+If a whole barcode is outside the printable area or a PDF417 could not
+fit on a page with other visible content, ordinary approval returns the report and leaves the job paused. After reviewing the affected
 pages, add `--accept-missing-barcodes` to the approval command only if those
 symbols may be absent from this output. This choice applies once and only
 to the current revision. It does not override malformed input.

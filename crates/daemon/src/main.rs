@@ -109,7 +109,7 @@ enum Action {
     },
     Job {
         id: String,
-        /// Read the complete report for this job, including omitted counts.
+        /// Read the complete report or the structured rejection and source position.
         #[arg(long)]
         report: bool,
     },
@@ -352,7 +352,7 @@ fn run() -> Result<()> {
                 current.lifecycle.revision == revision,
                 "This job changed. Refresh its details"
             );
-            if current.requires_diagnostics_v3() {
+            if current.requires_diagnostics_v3() && current.lifecycle.version == 4 {
                 let report = store.job_report(&id, revision)?;
                 let required = report.required_consent();
                 if required == Consent::MissingBarcodes && !accept_missing_barcodes {
@@ -389,10 +389,17 @@ fn run() -> Result<()> {
         Action::Job { id, report: true } => {
             let store = Store::open(paths.clone())?;
             let job = store.job(&id)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&store.job_report(&id, job.lifecycle.revision)?)?
-            );
+            if let Some(problem) = &job.lifecycle.problem {
+                let mut rejection = serde_json::to_value(problem)?;
+                rejection["status"] = "rejected".into();
+                rejection["version"] = 3.into();
+                println!("{}", serde_json::to_string_pretty(&rejection)?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.job_report(&id, job.lifecycle.revision)?)?
+                );
+            }
             return Ok(());
         }
         Action::Retry { id, wait } => (Request::Retry { id }, wait),

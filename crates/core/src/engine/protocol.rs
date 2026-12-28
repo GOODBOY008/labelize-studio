@@ -10,6 +10,7 @@ pub const PROTOCOL: u32 = 1;
 pub const JOB_CAPABILITIES: &[&str] = &["job_media_v1", "job_diagnostics_v1"];
 pub const DIAGNOSTICS_V2: &str = "job_diagnostics_v2";
 pub const DIAGNOSTICS_V3: &str = "job_diagnostics_v3";
+pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
 mod integrity;
 pub use integrity::*;
 pub mod job_v2;
@@ -52,7 +53,17 @@ impl Identity {
     pub fn supports_diagnostics_v3(&self) -> bool {
         self.supports_diagnostics_v2() && self.capabilities.iter().any(|c| c == DIAGNOSTICS_V3)
     }
+    // Job reports and filling a template without a legacy render are separate
+    // operations. Earlier v3 adapters only provide the former.
+    pub fn supports_template_binding(&self) -> bool {
+        self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
+    }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
+                || self.supports_diagnostics_v3(),
+            "Template binding requires version 3 diagnostics"
+        );
         ensure!(
             !self.capabilities.iter().any(|c| c == DIAGNOSTICS_V3)
                 || self.supports_diagnostics_v2(),
@@ -121,6 +132,11 @@ pub struct Envelope {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
+    /// Fill and validate variables without rendering through a legacy path.
+    BindTemplateV3 {
+        request: PathBuf,
+        directory: PathBuf,
+    },
     RenderJobV3 {
         request: Box<JobRequestV2>,
     },

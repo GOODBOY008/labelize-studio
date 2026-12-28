@@ -1,6 +1,6 @@
 use anyhow::Result;
 use labelize_printer_core::{
-    approval::{Confirmation, Consent},
+    approval::{Confirmation, Consent, TemplateBinding},
     document::{
         DocumentKind, PreviewPage, PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB,
         TEMPLATE_REPORT,
@@ -25,9 +25,11 @@ pub struct Preview {
     pub directory: Arc<tempfile::TempDir>,
     pub pages: Vec<PreviewPage>,
     pub template: Option<TemplateReport>,
+    pub binding: Option<TemplateBinding>,
     pub engine: Identity,
     pub report: Option<JobReport>,
     pub analysis: Option<JobReportV2>,
+    pub problem: Option<Box<labelize_printer_core::document::JobProblem>>,
 }
 
 pub fn preview(
@@ -47,8 +49,12 @@ pub fn preview(
         .tempdir_in(cache)?;
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
-    let has_template = template.is_some();
-    let bundle = labelize_printer_core::document::preview_detailed(
+    let binding = template
+        .as_ref()
+        .map(|record| serde_json::to_vec(record).map(|data| TemplateBinding::new(&bytes, &data)))
+        .transpose()?;
+    let has_template = binding.is_some();
+    let result = labelize_printer_core::document::preview_detailed(
         &engine,
         &PreviewRequest {
             input,
@@ -58,7 +64,21 @@ pub fn preview(
         },
         directory.path(),
         Some(&cancelled),
-    )?;
+    );
+    let (bundle, problem) = match result {
+        Ok(bundle) => (bundle, None),
+        Err(error) => {
+            let problem = error.downcast::<labelize_printer_core::document::JobProblem>()?;
+            (
+                labelize_printer_core::document::PreviewBundle {
+                    pages: Vec::new(),
+                    analysis: None,
+                    report: None,
+                },
+                Some(Box::new(problem)),
+            )
+        }
+    };
     let template = if has_template {
         Some(serde_json::from_slice(&fs::read(
             directory.path().join(TEMPLATE_REPORT),
@@ -69,10 +89,12 @@ pub fn preview(
     Ok(Preview {
         directory: Arc::new(directory),
         pages: bundle.pages,
+        binding,
         template,
         engine: engine.identity.clone(),
         report: bundle.report,
         analysis: bundle.analysis,
+        problem,
     })
 }
 
@@ -90,7 +112,7 @@ pub enum ExportInput {
         bytes: Vec<u8>,
         preview_engine: Option<Identity>,
     },
-    Filled(Arc<tempfile::TempDir>, Identity),
+    Filled(Arc<tempfile::TempDir>, Identity, TemplateBinding),
 }
 
 impl ExportInput {
@@ -103,7 +125,7 @@ impl ExportInput {
                 atomic_write(input, &bytes)?;
                 Ok(preview_engine.unwrap_or_else(|| active_engine.clone()))
             }
-            Self::Filled(preview, expected) => {
+            Self::Filled(preview, expected, _) => {
                 anyhow::ensure!(
                     active_engine == &expected,
                     "Labelize engine changed; refresh the parameter preview before exporting"
@@ -120,6 +142,7 @@ impl ExportInput {
 pub struct PreparedExport {
     input: tempfile::TempDir,
     request: labelize_printer_core::DocumentSubmission,
+    template: Option<TemplateBinding>,
     pub report: Option<JobReportV2>,
 }
 
@@ -134,6 +157,10 @@ pub fn preflight(
     let engine = Client::new(paths)?;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("input");
+    let template = match &source {
+        ExportInput::Source { .. } => None,
+        ExportInput::Filled(_, _, binding) => Some(binding.clone()),
+    };
     let identity = source.stage(&input, &engine.identity)?;
     anyhow::ensure!(
         identity == engine.identity,
@@ -161,6 +188,11 @@ pub fn preflight(
             },
             None,
         )?;
+        if let labelize_printer_core::engine::protocol::JobReplyV2::Rejected { failure } = result {
+            let bytes =
+                labelize_printer_core::document::read_input(&directory.path().join("input"))?;
+            return Err(labelize_printer_core::document::JobProblem::new(failure, &bytes).into());
+        }
         let report = result.report()?;
         anyhow::ensure!(
             report.input_sha256 == digest,
@@ -171,6 +203,7 @@ pub fn preflight(
         None
     };
     Ok(PreparedExport {
+        template,
         input: directory,
         report,
         request: labelize_printer_core::DocumentSubmission {
@@ -191,12 +224,13 @@ impl PreparedExport {
         let identity = self.request.engine.clone();
         let digest = self.request.input_sha256.clone();
         if let Some(report) = self.report {
-            self.request.confirmation = Some(Confirmation::for_report(
+            self.request.confirmation = Some(Confirmation::for_input(
                 &self.request.id,
                 0,
                 &self.request.settings,
                 &report,
                 consent,
+                self.template,
             )?);
         }
         let active = Client::new(paths)?;
@@ -374,7 +408,7 @@ mod tests {
                 assert_eq!(report.summary.outside_barcodes, 1);
                 let checked = preflight(
                     &paths,
-                    ExportInput::Filled(shown.directory, shown.engine),
+                    ExportInput::Filled(shown.directory, shown.engine, shown.binding.unwrap()),
                     DocumentKind::Epl,
                     settings.clone(),
                     file.into(),
@@ -388,6 +422,132 @@ mod tests {
         }
         assert_ne!(records[0], records[1]);
         assert!(!settings.output_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn filled_zpl_uses_the_same_verified_bytes_and_counts_as_raw_input() -> Result<()> {
+        use labelize_printer_core::{
+            design::TemplateLanguage, engine::protocol::PaperMode, OutputFormat,
+        };
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let mut settings = Settings {
+            format: OutputFormat::Png,
+            width_mm: 60.,
+            height_mm: 40.,
+            output_dir: tmp.path().join("out"),
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Fixed;
+        settings.job_policy.clock_unix_ms = Some(0);
+        let bytes = b"^XA\n^CI28\n^FXLabelize field text^FS\n^FO5,5^A0N,30,30^FH^FD{{order}}^FS\n^FO0,40^B7N,5,2,3,3,Y^FD344566700123456789012345678901234567890123456789^FS^PQ2^XZ";
+        let mut last = None;
+        for value in ["First", "Other"] {
+            let shown = preview(
+                &paths,
+                bytes.to_vec(),
+                DocumentKind::Zpl,
+                settings.clone(),
+                Some(TemplateRecord {
+                    language: TemplateLanguage::Zpl,
+                    values: [("order".into(), value.into())].into(),
+                }),
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            assert!(shown.template.as_ref().unwrap().problems.is_empty());
+            let filled = fs::read(shown.directory.path().join(FILLED_JOB))?;
+            let report = shown.analysis.as_ref().unwrap();
+            assert_eq!(report.required_consent(), Consent::MissingBarcodes);
+            assert_eq!(report.missing_barcodes(), 2);
+            assert_eq!(report.summary.outside_barcodes, 0);
+            let missing = &report.integrity.as_ref().unwrap().pages[0].omissions[0];
+            assert!(filled[missing.bytes.clone()].starts_with(b"^B7"));
+            assert_ne!(last.as_ref(), Some(&report.report_id));
+            last = Some(report.report_id.clone());
+            for language in crate::i18n::Language::ALL.iter().copied() {
+                let text = language.job_report(report);
+                assert!(
+                    text.contains("PDF417") && !text.contains("%{") && !text.contains("3445667"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(if language.locale() == "zh-CN" {
+                        "第 2 页"
+                    } else {
+                        "Page 2"
+                    }),
+                    "{text}"
+                );
+            }
+            let raw = preview(
+                &paths,
+                filled,
+                DocumentKind::Zpl,
+                settings.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            assert_eq!(raw.analysis.as_ref(), Some(report));
+            let checked = preflight(
+                &paths,
+                ExportInput::Filled(shown.directory, shown.engine, shown.binding.unwrap()),
+                DocumentKind::Zpl,
+                settings.clone(),
+                "submitted".into(),
+            )?;
+            assert_eq!(checked.report.as_ref(), Some(report));
+            assert!(checked.submit(&paths, Consent::Warnings).is_err());
+            assert!(!settings.output_dir.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_preserves_failure_positions_and_binary_offsets_in_both_languages() -> Result<()> {
+        use labelize_printer_core::document::SourcePosition;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::new(root.path().join("profile"))?;
+        for (kind, input, end) in [
+            (
+                DocumentKind::Zpl,
+                "^XA^FD终^FS^XZ\r\n^XA^FD演示^FS".as_bytes(),
+                "^XZ",
+            ),
+            (DocumentKind::Dpl, b"\x02L\rD11\r", "E or X"),
+        ] {
+            let result = preview(
+                &paths,
+                input.to_vec(),
+                kind,
+                Settings::default(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            let problem = result.problem.unwrap();
+            assert!(result.pages.is_empty());
+            assert_eq!(problem.failure.bytes, Some(input.len()..input.len()));
+            assert_eq!(
+                problem.position,
+                if kind == DocumentKind::Zpl {
+                    Some(SourcePosition {
+                        line: 2,
+                        column: 12,
+                    })
+                } else {
+                    None
+                }
+            );
+            for language in crate::i18n::Language::ALL.iter().copied() {
+                let text = language.job_problem(&problem, false);
+                assert!(
+                    text.contains(end)
+                        && text.contains(&input.len().to_string())
+                        && !text.contains("%{"),
+                    "{text}"
+                );
+            }
+        }
         Ok(())
     }
 }

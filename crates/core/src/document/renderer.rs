@@ -194,31 +194,61 @@ pub fn preview_detailed(
         let mut wire = serde_json::to_value(request)?;
         wire["settings"] = serde_json::to_value(&settings)?;
         atomic_write(&request_file, &serde_json::to_vec(&wire)?)?;
-        let result = client.call(
-            Operation::Preview {
-                request: request_file,
-                directory: directory.into(),
-            },
-            cancel,
-        )?;
-        let pages: Vec<PreviewPage> =
-            serde_json::from_value(result).context("Invalid engine preview")?;
-        ensure!(pages.len() <= MAX_PAGES, "Invalid engine page count");
-        for page in &pages {
-            validate_media(page.width_mm, page.height_mm)?;
-            validate_pixels(page.width, page.height)?;
-            artifact_path(directory, &page.file)?;
+        if request.template.is_some() && client.identity.supports_template_binding() {
+            let binding = tempfile::tempdir_in(directory)?;
+            let bound: bool = serde_json::from_value(client.call(
+                Operation::BindTemplateV3 {
+                    request: request_file,
+                    directory: binding.path().into(),
+                },
+                cancel,
+            )?)?;
+            let report = artifact_path(binding.path(), Path::new(super::TEMPLATE_REPORT))?;
+            let metadata = crate::engine::read_metadata(&report)?;
+            let fields: super::TemplateReport = serde_json::from_slice(&metadata)?;
+            ensure!(
+                bound == fields.problems.is_empty(),
+                "Inconsistent template validation"
+            );
+            atomic_write(&directory.join(super::TEMPLATE_REPORT), &metadata)?;
+            if !bound {
+                atomic_write(&directory.join("pages.json"), b"[]")?;
+                return Ok(PreviewBundle {
+                    pages: vec![],
+                    report: None,
+                    analysis: None,
+                });
+            }
+            let filled = artifact_path(binding.path(), Path::new(super::FILLED_JOB))?;
+            input = directory.join(super::FILLED_JOB);
+            atomic_write(&input, &super::read_input(&filled)?)?;
+        } else {
+            let result = client.call(
+                Operation::Preview {
+                    request: request_file,
+                    directory: directory.into(),
+                },
+                cancel,
+            )?;
+            let pages: Vec<PreviewPage> =
+                serde_json::from_value(result).context("Invalid engine preview")?;
+            ensure!(pages.len() <= MAX_PAGES, "Invalid engine page count");
+            for page in &pages {
+                validate_media(page.width_mm, page.height_mm)?;
+                validate_pixels(page.width, page.height)?;
+                artifact_path(directory, &page.file)?;
+            }
+            if !jobs || pages.is_empty() {
+                return Ok(PreviewBundle {
+                    pages,
+                    report: None,
+                    analysis: None,
+                });
+            }
+            // Preview and export both use the same filled bytes. Reuse the
+            // binding result even if the source or sample data has since changed.
+            input = artifact_path(directory, Path::new(super::FILLED_JOB))?;
         }
-        if !jobs || pages.is_empty() {
-            return Ok(PreviewBundle {
-                pages,
-                report: None,
-                analysis: None,
-            });
-        }
-        // Preview and export both use the same filled bytes. Reuse the
-        // binding result even if the source or sample data has since changed.
-        input = artifact_path(directory, Path::new(super::FILLED_JOB))?;
     }
     let (report, analysis) = if client.identity.supports_diagnostics_v2() {
         // Both diagnostic operations require a fresh destination. Promote the checked
@@ -239,6 +269,11 @@ pub fn preview_detailed(
         };
         let (analysis, artifacts) = match reply {
             JobReplyV2::Ready { report, artifacts } => (report, artifacts),
+            JobReplyV2::Rejected { failure } if failure.integrity.is_some() => {
+                return Err(
+                    super::JobProblem::new(failure, &super::read_input(&request.input)?).into(),
+                )
+            }
             JobReplyV2::Rejected { failure } => return Err(failure.into()),
             JobReplyV2::Analyzed { .. } => anyhow::bail!("Missing preview artifacts"),
         };

@@ -91,7 +91,25 @@ impl From<&JobReportV2> for ReportRef {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TemplateBinding {
+    pub source_sha256: String,
+    pub values_sha256: String,
+}
+
+impl TemplateBinding {
+    pub fn new(source: &[u8], record: &[u8]) -> Self {
+        Self {
+            source_sha256: JobReportV2::input_digest(source),
+            values_sha256: JobReportV2::input_digest(record),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Confirmation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<TemplateBinding>,
     pub policy_version: u32,
     pub report_id: String,
     pub consent: Consent,
@@ -106,6 +124,17 @@ impl Confirmation {
         report: &JobReportV2,
         consent: Consent,
     ) -> Result<Self> {
+        Self::for_input(id, generation, settings, report, consent, None)
+    }
+
+    pub fn for_input(
+        id: &str,
+        generation: u32,
+        settings: &Settings,
+        report: &JobReportV2,
+        consent: Consent,
+        template: Option<TemplateBinding>,
+    ) -> Result<Self> {
         ensure!(
             report.version == 3
                 && report.integrity.is_some()
@@ -119,6 +148,7 @@ impl Confirmation {
             "The confirmation must match this report, including any missing barcodes"
         );
         let mut proof = Self {
+            template,
             policy_version: POLICY_VERSION,
             report_id: report.report_id.clone(),
             consent,
@@ -153,7 +183,21 @@ impl Confirmation {
             settings,
             engine,
         ))?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let mut hash = Sha256::new();
+        hash.update(bytes);
+        if let Some(template) = &self.template {
+            ensure!(
+                [&template.source_sha256, &template.values_sha256]
+                    .into_iter()
+                    .all(|s| s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+                "Invalid template evidence"
+            );
+            hash.update(b"studio-template-v1\0");
+            hash.update(serde_json::to_vec(template)?);
+        }
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     pub(crate) fn verify(&self, job: &JobRecord) -> Result<()> {
@@ -167,6 +211,7 @@ impl Confirmation {
             job.requires_diagnostics_v3()
                 && job.lifecycle.version == 4
                 && engine.supports_diagnostics_v3()
+                && self.template == job.lifecycle.template
                 && self.policy_version == POLICY_VERSION
                 && self.report_id.len() == 64
                 && self

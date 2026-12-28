@@ -3,6 +3,9 @@ use super::Text;
 // Match complete diagnostic messages from the printer engine and document workers.
 pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
     Some(match message {
+        "This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine."
+        | "Update or restore an engine with version 3 diagnostics before exporting"
+        | "Retry with a current engine that supports version 3 diagnostics" => Text::JobDependency,
         "Printer registration could not be verified. Repair the printer in Settings."=> Text::PrinterRepairRequired,
         "A different printer already uses the LabelizePrinter queue name" =>Text::DifferentPrinter,
         "Input changed after acceptance" | "Input changed during rendering" => Text::InputChangedAfterAcceptance,

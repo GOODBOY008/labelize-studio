@@ -142,12 +142,13 @@ impl Store {
             job.engine.as_ref().context("Missing engine")?,
             &data,
         )?;
-        let proof = Confirmation::for_report(
+        let proof = Confirmation::for_input(
             id,
             job.lifecycle.delivery_generation,
             &job.settings,
             &report,
             consent,
+            job.lifecycle.template.clone(),
         )?;
         job.lifecycle.confirmation = Some(proof.clone());
         ensure!(
