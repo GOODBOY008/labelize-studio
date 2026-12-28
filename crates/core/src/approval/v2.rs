@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const POLICY_VERSION: u32 = 2;
+const POLICY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,8 +19,8 @@ pub enum Consent {
 }
 
 impl Consent {
-    pub fn required(counts: FindingSummary) -> Self {
-        if counts.outside_barcodes != 0 {
+    fn required(counts: FindingSummary, capacity: usize) -> Self {
+        if counts.outside_barcodes != 0 || capacity != 0 {
             Self::MissingBarcodes
         } else if counts.warnings != 0 {
             Self::Warnings
@@ -37,6 +37,35 @@ pub struct ReportRef {
     pub report_id: String,
     pub summary: FindingSummary,
     pub pages: usize,
+    /// Leave absent on historical reports to preserve delivery receipt bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<IntegrityCounts>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrityCounts {
+    pub capacity_barcodes: usize,
+    pub capacity_fields: usize,
+    pub affected_pages: usize,
+}
+
+impl JobReportV2 {
+    pub fn required_consent(&self) -> Consent {
+        Consent::required(
+            self.summary,
+            self.integrity.as_ref().map_or(0, |r| r.capacity_barcodes),
+        )
+    }
+}
+
+impl ReportRef {
+    pub fn required_consent(&self) -> Consent {
+        Consent::required(
+            self.summary,
+            self.integrity.map_or(0, |r| r.capacity_barcodes),
+        )
+    }
 }
 
 impl From<&JobReportV2> for ReportRef {
@@ -46,6 +75,16 @@ impl From<&JobReportV2> for ReportRef {
             report_id: r.report_id.clone(),
             summary: r.summary,
             pages: r.pages.len(),
+            integrity: r.integrity.as_ref().map(|i| IntegrityCounts {
+                capacity_barcodes: i.capacity_barcodes,
+                capacity_fields: i.capacity_fields,
+                affected_pages: r
+                    .pages
+                    .iter()
+                    .zip(&i.pages)
+                    .filter(|(p, f)| p.summary.affected_pages > 0 || !f.omissions.is_empty())
+                    .count(),
+            }),
         }
     }
 }
@@ -68,11 +107,15 @@ impl Confirmation {
         consent: Consent,
     ) -> Result<Self> {
         ensure!(
-            report.version == 2 && report.complete && report.report_id == report.semantic_id()?,
+            report.version == 3
+                && report.integrity.is_some()
+                && report.engine.supports_diagnostics_v3()
+                && report.complete
+                && report.report_id == report.semantic_id()?,
             "Inspect the complete job before confirming"
         );
         ensure!(
-            consent == Consent::required(report.summary),
+            consent == report.required_consent(),
             "The confirmation must match this report, including any missing barcodes"
         );
         let mut proof = Self {
@@ -100,7 +143,7 @@ impl Confirmation {
         engine: &Identity,
     ) -> Result<String> {
         let bytes = serde_json::to_vec(&(
-            "studio-confirmation-v2",
+            "studio-confirmation-v3",
             self.policy_version,
             id,
             generation,
@@ -121,8 +164,9 @@ impl Confirmation {
             .context("Missing input digest")?;
         let engine = job.engine.as_ref().context("Missing engine snapshot")?;
         ensure!(
-            job.requires_diagnostics_v2()
-                && engine.supports_diagnostics_v2()
+            job.requires_diagnostics_v3()
+                && job.lifecycle.version == 4
+                && engine.supports_diagnostics_v3()
                 && self.policy_version == POLICY_VERSION
                 && self.report_id.len() == 64
                 && self
@@ -147,40 +191,46 @@ impl JobRecord {
     /// Legacy warnings cannot establish whether a barcode was missing.
     /// Preserve the original snapshot for inspection and delivery evidence.
     pub fn needs_fresh_review(&self) -> bool {
-        self.lifecycle.version < 3
+        self.requires_diagnostics_v3()
+            && self.lifecycle.version < 4
             && self.lifecycle.intent.is_none()
             && (self.lifecycle.approval.is_some()
+                || self.lifecycle.confirmation.is_some()
+                || self.lifecycle.report.is_some()
                 || self.lifecycle.warning_key.is_some()
                 || !self.lifecycle.warnings.is_empty()
                 || self.lifecycle.hold == Some(crate::HoldReason::Approval))
     }
 
-    pub fn requires_diagnostics_v2(&self) -> bool {
-        self.lifecycle.version >= 3
-            && matches!(
-                self.input,
-                PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. }
-            )
-            && !matches!(
-                self.input,
-                PrintJobInput::LabelFile {
-                    language: DocumentKind::Design,
-                    ..
-                }
-            )
+    /// The current safety policy applies even to a document using its
+    /// historical paper defaults. Receipts keep their original version.
+    pub fn requires_diagnostics_v3(&self) -> bool {
+        matches!(
+            self.input,
+            PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. }
+        ) && !matches!(
+            self.input,
+            PrintJobInput::LabelFile {
+                language: DocumentKind::Design,
+                ..
+            }
+        )
     }
 
     /// Confirm the current attempt independently of the engine's output gate.
     pub(crate) fn permits_report(&self, report: &JobReportV2) -> Result<bool> {
         ensure!(
-            self.requires_diagnostics_v2()
+            self.requires_diagnostics_v3()
+                && self.lifecycle.version == 4
                 && report.complete
-                && report.version == 2
+                && report.version == 3
+                && report.integrity.is_some()
+                && report.engine.supports_diagnostics_v3()
                 && self.lifecycle.input_sha256.as_ref() == Some(&report.input_sha256)
                 && self.engine.as_ref() == Some(&report.engine),
             "The verified job snapshot changed"
         );
-        let required = Consent::required(report.summary);
+        let required = report.required_consent();
         let Some(proof) = self.lifecycle.confirmation.as_ref() else {
             return Ok(required == Consent::NoWarnings);
         };

@@ -1,5 +1,5 @@
 use crate::{
-    engine::protocol::{JobOutput, JobPage, JobReplyV2, JobRequest, JobRequestV2},
+    engine::protocol::{JobOutput, JobPage, JobReplyV2, JobRequestV2},
     paths::atomic_write,
     *,
 };
@@ -71,39 +71,28 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
             return Err(e);
         }
     };
-    if let Some((_, kind)) = job.label_input(&store.paths)? {
-        if let Err(e) = approval::use_job_api(&client.identity, kind, &job.settings) {
-            store.pause_dependency(job, &e)?;
-            return Err(e);
+    if job.requires_diagnostics_v3() {
+        if !client.identity.supports_diagnostics_v3() {
+            let error = anyhow::anyhow!("This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine.");
+            store.pause_dependency(job, &error)?;
+            return Err(error);
         }
-    }
-    job.engine = Some(client.identity.clone());
-    if !matches!(
-        job.input,
-        PrintJobInput::LabelFile {
-            language: document::DocumentKind::Design,
-            ..
-        }
-    ) && client.identity.supports_jobs()
-    {
+        // Only a job without prior consent or delivery intent may enter
+        // this path from an older queue. Preserve its exact paper policy.
+        job.lifecycle.version = 4;
         job.settings
             .job_policy
             .clock_unix_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
     }
+    job.engine = Some(client.identity.clone());
     store.put(job)?;
-    let verified = if job.requires_diagnostics_v2() {
+    let verified = if job.requires_diagnostics_v3() {
         Some(verify_export(store, job, &client)?)
     } else {
         None
     };
-    let result = client.scope(|| render_job_inner(&store.paths, job, verified));
-    if let Err(error) = &result {
-        if let Some(review) = error.downcast_ref::<approval::Review>() {
-            store.hold_review(job, review)?;
-        }
-    }
-    result
+    client.scope(|| render_job_inner(&store.paths, job, verified))
 }
 
 struct VerifiedExport {
@@ -142,7 +131,7 @@ fn verify_export(
             directory: scratch.path().to_owned(),
             expected_report_id: proof.map(|p| p.report_id.clone()),
         };
-        let reply = client.job_v2(&request, None)?;
+        let reply = client.job_v3(&request, None)?;
         job.verify_input(&store.paths)?;
         Ok(reply)
     })();
@@ -152,7 +141,9 @@ fn verify_export(
             return Err(error);
         }
         Ok(JobReplyV2::Rejected { failure }) => return Err(failure.into()),
-        Ok(JobReplyV2::Analyzed { report, .. }) if report.summary.warnings == 0 => {
+        Ok(JobReplyV2::Analyzed { report, .. })
+            if report.required_consent() == approval::Consent::NoWarnings =>
+        {
             // A previously checked snapshot changed. Even a clean new report
             // cannot be substituted for that export without a fresh review.
             job.lifecycle.confirmation = None;
@@ -211,13 +202,14 @@ fn render_job_inner(
         match &job.input {
             PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. } => {
                 let (file, kind) = job.label_input(paths)?.context("Expected printer input")?;
-                let client = engine::Client::discover()?;
-                if job.requires_diagnostics_v2() {
+                if job.requires_diagnostics_v3() {
                     let output = verified.context("Missing verified engine output")?;
                     sink.artifacts(&job.settings, output.scratch.path(), output.pages)?;
-                } else if approval::use_job_api(&client.identity, kind, &job.settings)? {
-                    sink.print_job(job, &client, file, kind)?;
                 } else {
+                    anyhow::ensure!(
+                        kind == document::DocumentKind::Design,
+                        "Missing printer-language report"
+                    );
                     sink.document(&crate::document::read_input(&file)?, kind, &job.settings)?;
                 }
             }
@@ -295,49 +287,6 @@ impl PageSink {
             count: 0,
         }
     }
-    fn print_job(
-        &mut self,
-        job: &JobRecord,
-        client: &engine::Client,
-        input: PathBuf,
-        kind: document::DocumentKind,
-    ) -> Result<()> {
-        let digest = engine::hash(&input)?;
-        anyhow::ensure!(
-            job.lifecycle
-                .input_sha256
-                .as_ref()
-                .is_none_or(|d| d == &digest),
-            "Input changed after acceptance"
-        );
-        let scratch = tempfile::tempdir()?;
-        let settings = &job.settings;
-        let vector_pdf =
-            self.format == OutputFormat::Pdf && settings.render_mode == RenderMode::Vector;
-        let report = client.render_job(&JobRequest {
-            input: input.clone(),
-            kind,
-            settings: settings.clone(),
-            directory: scratch.path().into(),
-            policy: settings.job_policy,
-            output: if vector_pdf {
-                JobOutput::VectorPdf
-            } else {
-                JobOutput::Render
-            },
-        })?;
-        anyhow::ensure!(
-            engine::hash(&input)? == digest,
-            "Input changed during rendering"
-        );
-        if let Some(review) =
-            approval::Review::from_report(&job.id, &digest, settings, &client.identity, &report)?
-        {
-            return Err(review.into());
-        }
-        self.artifacts(settings, scratch.path(), report.pages)
-    }
-
     fn artifacts(
         &mut self,
         settings: &Settings,

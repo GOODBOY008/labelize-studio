@@ -218,14 +218,18 @@ impl JobRecord {
     }
 
     fn snapshot_digest(&self) -> Result<String> {
-        if self.requires_diagnostics_v2() {
+        if self.lifecycle.version >= 3 && self.requires_diagnostics_v3() {
             let reference = self
                 .lifecycle
                 .report
                 .as_ref()
                 .context("Missing export report")?;
             return Ok(digest(&serde_json::to_vec(&(
-                "delivery-v3",
+                if self.lifecycle.version == 3 {
+                    "delivery-v3"
+                } else {
+                    "delivery-v4"
+                },
                 &self.id,
                 &self.created_at,
                 &self.input,
@@ -509,7 +513,7 @@ impl JobLock {
             !job.needs_fresh_review(),
             "Review the older job with the current engine"
         );
-        if job.requires_diagnostics_v2() {
+        if job.requires_diagnostics_v3() {
             let report = store.job_report(&job.id, job.lifecycle.revision)?;
             ensure!(
                 job.permits_report(&report)?,

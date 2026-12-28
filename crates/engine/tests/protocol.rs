@@ -71,6 +71,7 @@ fn actual_engine_health_and_unknown_protocol_are_checked() {
     let binary = distribution_binary();
     let identity = engine::health_check(binary, &AtomicBool::new(false)).unwrap();
     assert_eq!(identity.protocol, PROTOCOL);
+    assert_eq!(identity.labelize_version, labelize::VERSION);
     let temp = tempfile::tempdir().unwrap();
     let request = temp.path().join("request.json");
     let response = temp.path().join("response.json");

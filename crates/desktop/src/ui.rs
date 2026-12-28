@@ -1271,7 +1271,7 @@ impl PrinterApp {
                     cx.notify();
                     return None;
                 }
-                let (heading, accept) = review_labels(Consent::required(report.summary));
+                let (heading, accept) = review_labels(report.required_consent());
                 Some(confirm_output(w, cx, language, heading, accept, detail))
             }) else {
                 return;
@@ -1284,8 +1284,8 @@ impl PrinterApp {
                         Work::ConfirmReport(
                             id,
                             revision,
-                            reference.report_id,
-                            Consent::required(reference.summary),
+                            reference.report_id.clone(),
+                            reference.required_consent(),
                         ),
                         cx,
                     );
@@ -1307,7 +1307,7 @@ impl PrinterApp {
         if self.busy() {
             return;
         }
-        if decision == Decision::Approve && job.requires_diagnostics_v2() {
+        if decision == Decision::Approve && job.requires_diagnostics_v3() {
             self.open_job_report(job, true, window, cx);
             return;
         }
@@ -1660,14 +1660,11 @@ impl PrinterApp {
                         cx.notify();
                     })),
             );
-            if let Some(reference) = job
-                .lifecycle
-                .report
-                .as_ref()
-                .filter(|r| r.summary.affected_pages > 0)
-            {
+            if let Some(reference) = job.lifecycle.report.as_ref().filter(|r| {
+                r.summary.affected_pages > 0 || r.required_consent() == Consent::MissingBarcodes
+            }) {
                 let counts = reference.summary;
-                let color = if counts.outside_barcodes > 0 {
+                let color = if reference.required_consent() == Consent::MissingBarcodes {
                     0xa22a34
                 } else if counts.warnings > 0 {
                     0x734103
@@ -1678,7 +1675,7 @@ impl PrinterApp {
                     div()
                         .text_xs()
                         .text_color(rgb(color))
-                        .child(self.preferences.language.report_summary(counts)),
+                        .child(self.preferences.language.report_summary(reference)),
                 );
                 let selected = job.clone();
                 controls = controls.child(
@@ -1782,7 +1779,7 @@ impl PrinterApp {
                                 .report
                                 .as_ref()
                                 .map_or(Text::AcceptWarning, |r| {
-                                    review_labels(Consent::required(r.summary)).1
+                                    review_labels(r.required_consent()).1
                                 }),
                             Decision::Approve,
                         )

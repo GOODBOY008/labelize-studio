@@ -1,15 +1,23 @@
 //! Keep artifacts private and skip encoding entirely until the report matches.
 use super::{job, read_input};
 use crate::{
-    engine::protocol::{JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
+    engine::protocol::{Diagnostics, JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
     paths::atomic_write,
     OutputFormat, RenderMode,
 };
 use anyhow::{ensure, Result};
-use labelize::job::{prepare_with_report, AnalysisTarget, Framing};
+use labelize::job::{prepare_with_integrity, prepare_with_report, AnalysisTarget, Framing};
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
+    run(request, Diagnostics::V2)
+}
+
+pub fn render_job_v3(request: &JobRequestV2) -> Result<JobReplyV2> {
+    run(request, Diagnostics::V3)
+}
+
+fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
     request.validate()?;
     let input = read_input(&request.input)?;
     let settings = &request.settings;
@@ -19,7 +27,7 @@ pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
         request.kind,
         settings,
         settings.job_policy,
-        if preview {
+        if preview && operation == Diagnostics::V2 {
             Framing::Preview
         } else {
             Framing::Complete
@@ -38,14 +46,35 @@ pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
         antialias: settings.antialias,
         ..Default::default()
     };
-    let (prepared, analysis) = match prepare_with_report(&input, &options, &target) {
-        Ok(checked) => checked.into_parts(),
-        Err(e) => {
-            return Ok(JobReplyV2::Rejected {
-                failure: job::failure(e),
-            })
-        }
+    let (prepared, analysis, integrity) = match operation {
+        Diagnostics::V2 => match prepare_with_report(&input, &options, &target) {
+            Ok(checked) => {
+                let (job, layout) = checked.into_parts();
+                (job, layout, None)
+            }
+            Err(e) => {
+                return Ok(JobReplyV2::Rejected {
+                    failure: job::failure(e),
+                })
+            }
+        },
+        Diagnostics::V3 => match prepare_with_integrity(&input, &options, &target) {
+            Ok(checked) => {
+                let (job, layout, evidence) = checked.into_parts();
+                (
+                    job,
+                    layout,
+                    Some(serde_json::from_value(serde_json::to_value(evidence)?)?),
+                )
+            }
+            Err(e) => {
+                let mut failure = job::failure(e.error);
+                failure.integrity = Some(serde_json::from_value(serde_json::to_value(e.context)?)?);
+                return Ok(JobReplyV2::Rejected { failure });
+            }
+        },
     };
+    ensure!(analysis.version == 2, "Unsupported layout report");
     let engine = crate::identity();
     ensure!(
         analysis.language == prepared.language() && Some(analysis.language) == options.language,
@@ -54,7 +83,8 @@ pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
     // Use the SDK's typed wire fields directly. A new, unrecognized safety
     // fact must fail validation rather than disappear during conversion.
     let mut report = JobReportV2 {
-        version: analysis.version,
+        version: if integrity.is_some() { 3 } else { 2 },
+        integrity,
         engine: engine.clone(),
         report_id: String::new(),
         input_sha256: JobReportV2::input_digest(&input),
@@ -64,7 +94,7 @@ pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
         summary: serde_json::from_value(serde_json::to_value(analysis.summary)?)?,
     };
     report.report_id = report.semantic_id()?;
-    report.validate(request, &engine, &input)?;
+    report.validate_for(operation, request, &engine, &input)?;
     if let Some(reason) = report.analysis_reason(request) {
         return Ok(JobReplyV2::Analyzed { report, reason });
     }

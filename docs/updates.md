@@ -40,11 +40,24 @@ It rejects unknown diagnostics, inconsistent totals, unexpected files and
 responses over 4 MiB. The activation probe tests a real missing barcode
 and verifies that the engine withholds artifacts until the report matches.
 
-New update offers must include v1 and v2 capabilities. Installed legacy engines
-remain available for compatible work and rollback. Old hosts continue to use the
-existing operations. A new host refuses an explicit media policy if the
-selected engine cannot honor it. Updater probes include an EPL render and
-an approximation diagnostic for engines that advertise both capabilities.
+With `job_diagnostics_v3`, the host calls `render_job_v3`. The version 3
+report adds input completeness, printable format and copy ranges, page
+correspondence, and PDF417 capacity omissions. Its ID covers these facts.
+Inspection, preview and delivery use the same strict preparation and frozen
+clock. The activation check exercises two copies of a missing symbol as
+well as the previous off-sheet and EPL probes.
+
+New update offers must include all three job capabilities and their
+prerequisites. A previously installed engine can still be selected for
+rollback. If it lacks v3, the host can show supported previews. It pauses
+printer-language exports, including documents with legacy paper settings.
+After restoring a compatible engine, explicitly retry with that engine to
+inspect the original input again. Direct designs and raster IPP pages do
+not require printer-language diagnostics.
+
+An earlier Studio application continues using the operations it knows.
+With the updated engine, those operations reject capacity loss even if text
+remains. Updating the engine alone does not add the new confirmation UI.
 
 ### Engine publishing
 

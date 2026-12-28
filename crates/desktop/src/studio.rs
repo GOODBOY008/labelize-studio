@@ -765,7 +765,7 @@ impl Studio {
         if kind != DocumentKind::Design
             && self
                 .fresh_preview()
-                .is_some_and(|p| !p.engine.supports_diagnostics_v2())
+                .is_some_and(|p| !p.engine.supports_diagnostics_v3())
         {
             self.notice = Some(Err(Text::ReportLegacy.into()));
             cx.notify();
@@ -809,7 +809,7 @@ impl Studio {
             let consent = prepared
                 .report
                 .as_ref()
-                .map_or(Consent::NoWarnings, |r| Consent::required(r.summary));
+                .map_or(Consent::NoWarnings, |r| r.required_consent());
             let mut approved = consent == Consent::NoWarnings;
             if let Some(report) = prepared.report.as_ref().filter(|_| !approved) {
                 let Ok(Some(choice)) = this.update_in(cx, |s, w, cx| {
@@ -2485,14 +2485,24 @@ impl Render for Studio {
             })
         });
         let page_count = self.preview.as_ref().map_or(0, |p| p.pages.len());
-        let page_facts = self
-            .fresh_preview()
-            .and_then(|p| p.analysis.as_ref())
-            .and_then(|r| r.pages.get(self.page));
-        let missing = page_facts.is_some_and(|p| p.summary.outside_barcodes > 0);
-        let info_only = page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
+        let analysis = self.fresh_preview().and_then(|p| p.analysis.as_ref());
+        let page_facts = analysis.and_then(|r| r.pages.get(self.page));
+        let integrity = analysis
+            .and_then(|r| r.integrity.as_ref())
+            .and_then(|i| i.pages.get(self.page));
+        let missing = page_facts.is_some_and(|p| p.summary.outside_barcodes > 0)
+            || integrity.is_some_and(|i| !i.omissions.is_empty());
+        let info_only =
+            !missing && page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
         let print_warnings = if let Some(page) = page_facts {
-            (page.summary.affected_pages > 0).then(|| self.language.page_report(page))
+            let mut details = Vec::new();
+            if integrity.is_none() {
+                details.push(self.t(Text::ReportLegacy).to_owned());
+            }
+            if missing || page.summary.affected_pages > 0 {
+                details.push(self.language.page_report(page, integrity));
+            }
+            (!details.is_empty()).then(|| details.join("\n"))
         } else {
             self.fresh_preview().and_then(|preview| {
                 if self.kind == DocumentKind::Design && !self.parameter_mode {

@@ -286,7 +286,23 @@ impl Client {
         request: &protocol::JobRequestV2,
         cancel: Option<&AtomicBool>,
     ) -> Result<protocol::JobReplyV2> {
-        run_job_v2(
+        run_diagnostics(
+            protocol::Diagnostics::V2,
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+        )
+    }
+
+    pub fn job_v3(
+        &self,
+        request: &protocol::JobRequestV2,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        run_diagnostics(
+            protocol::Diagnostics::V3,
             &self.binary,
             &self.identity,
             request,
@@ -530,7 +546,13 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let limit = if matches!(&operation, Operation::RenderJobV2 { .. }) {
+    let limit = if matches!(&operation, Operation::RenderJobV3 { .. }) {
+        ensure!(
+            identity.supports_diagnostics_v3(),
+            "This export requires version 3 diagnostics. Update or restore a compatible engine."
+        );
+        4 * 1024 * 1024
+    } else if matches!(&operation, Operation::RenderJobV2 { .. }) {
         ensure!(
             identity.supports_diagnostics_v2(),
             "This job requires version 2 diagnostics. Update or restore a compatible engine."
@@ -647,7 +669,8 @@ fn validate_artifacts(
     Ok(())
 }
 
-fn run_job_v2(
+fn run_diagnostics(
+    operation: protocol::Diagnostics,
     binary: &Path,
     identity: &Identity,
     request: &protocol::JobRequestV2,
@@ -669,13 +692,18 @@ fn run_job_v2(
     let reply: JobReplyV2 = serde_json::from_value(invoke(
         binary,
         identity,
-        Operation::RenderJobV2 {
-            request: Box::new(request.clone()),
+        match operation {
+            protocol::Diagnostics::V2 => Operation::RenderJobV2 {
+                request: Box::new(request.clone()),
+            },
+            protocol::Diagnostics::V3 => Operation::RenderJobV3 {
+                request: Box::new(request.clone()),
+            },
         },
         cancel,
         timeout,
     )?)?;
-    reply.validate(request, identity, &input)?;
+    reply.validate_for(operation, request, identity, &input)?;
     let count = if dir.try_exists()? {
         ensure!(
             fs::symlink_metadata(dir)?.is_dir(),
@@ -792,7 +820,14 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
             },
         };
         let run = |r: &JobRequestV2| {
-            run_job_v2(binary, &identity, r, Some(cancel), Duration::from_secs(30))
+            run_diagnostics(
+                protocol::Diagnostics::V2,
+                binary,
+                &identity,
+                r,
+                Some(cancel),
+                Duration::from_secs(30),
+            )
         };
         let JobReplyV2::Analyzed { report, .. } = run(&probe)? else {
             bail!("Engine failed to withhold an unreviewed barcode")
@@ -810,6 +845,43 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
             matches!(run(&probe)?, JobReplyV2::Ready { .. }),
             "Engine failed to render the verified job"
         );
+        if identity.supports_diagnostics_v3() {
+            probe.kind = crate::document::DocumentKind::Zpl;
+            probe.directory = temp.path().join("integrity");
+            probe.expected_report_id = None;
+            atomic_write(
+                &probe.input,
+                b"^XA^FO10,10^B7N,5,2,3,3,Y^FD123456789012345^FS^FO1,1^GB40,40,5^FS^PQ2^XZ",
+            )?;
+            let check = |r: &JobRequestV2| {
+                run_diagnostics(
+                    protocol::Diagnostics::V3,
+                    binary,
+                    &identity,
+                    r,
+                    Some(cancel),
+                    Duration::from_secs(30),
+                )
+            };
+            let JobReplyV2::Analyzed { report, .. } = check(&probe)? else {
+                bail!("Engine failed to withhold an unreviewed capacity loss")
+            };
+            ensure!(
+                report.missing_barcodes() == 2
+                    && report.pages.len() == 2
+                    && report
+                        .integrity
+                        .as_ref()
+                        .is_some_and(|i| i.capacity_fields == 1)
+                    && !probe.directory.try_exists()?,
+                "Invalid job integrity capabilities"
+            );
+            probe.expected_report_id = Some(report.report_id);
+            ensure!(
+                matches!(check(&probe)?, JobReplyV2::Ready { .. }),
+                "Engine failed to render the reviewed copies"
+            );
+        }
     }
     Ok(identity)
 }

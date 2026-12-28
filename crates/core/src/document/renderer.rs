@@ -221,20 +221,22 @@ pub fn preview_detailed(
         input = artifact_path(directory, Path::new(super::FILLED_JOB))?;
     }
     let (report, analysis) = if client.identity.supports_diagnostics_v2() {
-        // The v2 adapter requires a fresh destination. Promote the checked
+        // Both diagnostic operations require a fresh destination. Promote the checked
         // preview files only after validating its entire reply.
         let scratch = tempfile::tempdir_in(directory)?;
-        let reply = client.job_v2(
-            &JobRequestV2 {
-                input,
-                kind,
-                directory: scratch.path().into(),
-                settings: settings.clone(),
-                output: JobOutput::Preview,
-                expected_report_id: None,
-            },
-            cancel,
-        )?;
+        let request = JobRequestV2 {
+            input,
+            kind,
+            directory: scratch.path().into(),
+            settings: settings.clone(),
+            output: JobOutput::Preview,
+            expected_report_id: None,
+        };
+        let reply = if client.identity.supports_diagnostics_v3() {
+            client.job_v3(&request, cancel)?
+        } else {
+            client.job_v2(&request, cancel)?
+        };
         let (analysis, artifacts) = match reply {
             JobReplyV2::Ready { report, artifacts } => (report, artifacts),
             JobReplyV2::Rejected { failure } => return Err(failure.into()),

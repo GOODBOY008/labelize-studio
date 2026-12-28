@@ -93,7 +93,10 @@ pub struct JobReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<super::FailureContext>>,
     pub code: String,
     pub page: Option<usize>,
     pub bytes: Option<Range<usize>>,

@@ -102,7 +102,7 @@ class Host:
             assert cmd.returncode != 0
         return job
 
-    def analyze(self, data, language, output, paper="follow", scale=1, expected=None):
+    def analyze(self, data, language, output, paper="follow", scale=1, expected=None, version=2):
         work = Path(tempfile.mkdtemp(dir=self.base))
         source = work / "input"
         source.write_bytes(data)
@@ -113,7 +113,7 @@ class Host:
                        settings=settings, output=output, expected_report_id=expected)
         req, out = work / "request.json", work / "response.json"
         req.write_text(json.dumps(dict(protocol=1, operation=dict(
-            operation="render_job_v2", request=request))), encoding="utf8")
+            operation=f"render_job_v{version}", request=request))), encoding="utf8")
         subprocess.run([self.directory / ENGINE, "run", "--request", req, "--response", out],
                        check=True, env=self.env, timeout=60)
         assert out.stat().st_size <= 4 * 1024 * 1024
@@ -128,8 +128,72 @@ class Host:
         return reply, [(work / "result" / file).read_bytes() for file in files]
 
 
+def check_integrity(host):
+    """One bad field, two copies, no automatic approval or partial delivery."""
+    text = b"^FO60,220^A0N,42,42^FDVisible text^FS"
+    field = b"^B7N,5,2,3,3,Y^FD344566700123456789012345678901234567890123456789^FS"
+    first = b"^XA^BY2,3,84" + text + b"^XZ"
+    middle = b"^XA^BY2,3,84^FO30,30" + field
+    last = middle.replace(b",3,3,Y", b",,,Y") + text + b"^XZ"
+    lost = first + middle + b"^PQ2^XZ" + last
+    visible = first + middle + text + b"^PQ2^XZ" + last
+    output = Path(host.config["output_dir"])
+    prior = set(output.iterdir())
+    for data in (visible, lost):
+        rejected, _ = host.analyze(data, "zpl", "render", "fixed")
+        assert rejected["status"] == "rejected" and rejected["failure"]["code"] == "job.invalid"
+        assert "integrity" not in rejected["failure"]
+    for operation in ("inspect", "preview", "render"):
+        rejected, files = host.analyze(lost, "zpl", operation, "fixed", version=3)
+        failure = rejected["failure"]
+        assert not files and failure["code"] == "job.page_loss"
+        assert failure["bytes"] == {"start": 72, "end": 140}
+        context = failure["integrity"]
+        assert context["expected_pages"] == 4 and context["missing_pages"] == [2, 3]
+        assert context["affected_copies"] == [1, 2] and context["reason"] == "barcode.capacity"
+    host.deliver("no-prefix", lost, "failed", language="zpl")
+    preview, images = host.analyze(visible, "zpl", "preview", "fixed", version=3)
+    inspect, _ = host.analyze(visible, "zpl", "inspect", "fixed", version=3)
+    held, _ = host.analyze(visible, "zpl", "render", "fixed", version=3)
+    assert preview["report"] == inspect["report"] == held["report"] and len(images) == 4
+    assert held["reason"] == "findings"
+    report = held["report"]
+    assert report["version"] == 3 and report["summary"]["outside_barcodes"] == 0
+    facts = report["integrity"]
+    assert facts["capacity_fields"] == 1 and facts["missing_barcodes"] == 2
+    assert [p["missing_barcodes"] for p in facts["pages"]] == [0, 1, 1, 0]
+    for change in (visible.replace(b"^PQ2", b"^PQ3"), visible.replace(b"Visible", b"Changed", 1)):
+        stale, _ = host.analyze(change, "zpl", "render", "fixed", expected=report["report_id"], version=3)
+        assert stale["reason"] == "changed"
+    job = host.deliver("two-omissions", visible, "held", language="zpl")
+    assert job["lifecycle"]["hold"] == "approval"
+    approve = ["approve", job["id"], "--revision", str(job["lifecycle"]["revision"])]
+    assert host.run(*approve).returncode != 0
+    assert host.run("retry", job["id"]).returncode != 0
+    assert set(output.iterdir()) == prior
+    host.deliver("after-omissions", CLEAN, "saved")
+    host.idle()
+    host.read(*approve, "--accept-missing-barcodes")
+    assert host.run(*approve, "--accept-missing-barcodes").returncode != 0
+    eventually(lambda: host.read("job", job["id"])["state"] == "saved")
+    saved = host.read("job", job["id"])
+    assert len(saved["output_files"]) == 4 and len(saved["lifecycle"]["decisions"]) == 1
+    # The host re-encodes PNGs with physical DPI. Compare at each stage to
+    # a four-page control that deliberately leaves out the first PDF417.
+    control = visible.replace(field, b"", 1)
+    _, expected = host.analyze(control, "zpl", "preview", "fixed", version=3)
+    assert images == expected
+    assert saved["lifecycle"]["confirmation"]["policy_version"] == 3
+    assert len(set(output.iterdir()) - prior) == 2
+    clean = host.deliver("deliberately-no-symbol", control, "saved", language="zpl")
+    assert [Path(p).read_bytes() for p in saved["output_files"]] == [
+        Path(p).read_bytes() for p in clean["output_files"]]
+    host.idle()
+    print("PASS v3 evidence, stale decisions, one-time approval and idle exit")
+
+
 def check_host(host):
-    assert "job_diagnostics_v2" in host.identity["capabilities"]
+    assert {"job_diagnostics_v2", "job_diagnostics_v3"} <= set(host.identity["capabilities"])
     a = host.deliver("missing", MISSING, "held")
     assert not any(Path(host.config["output_dir"]).iterdir())
     assert a["lifecycle"]["hold"] == "approval"
@@ -292,7 +356,7 @@ def check_low_space(base, current, profile, rows):
         assert snapshot(database, 2) == rows and not list(copy.glob("printer-v2-*.sqlite3"))
         subprocess.run([current / DAEMON, "--data-dir", copy, "history"],
                        check=True, capture_output=True, timeout=30)
-        assert snapshot(database, 3) == rows
+        assert snapshot(database, 4) == rows
         backup, = copy.glob("printer-v2-*.sqlite3")
         assert snapshot(backup, 2) == rows
         print("PASS J08 backup blocked by low space, original rows retained on retry")
@@ -316,7 +380,7 @@ def check_prior_hold(work, current, legacy, migration_tmpfs):
     host.directory = directory
     task = old["id"]
     before = host.read("job", task)
-    assert snapshot(database, 3) == rows
+    assert snapshot(database, 4) == rows
     backup, = host.state.glob("printer-v2-*.sqlite3")
     assert snapshot(backup, 2) == rows
     rev = str(before["lifecycle"]["revision"])
@@ -391,6 +455,7 @@ def main():
         host = Host(work, current)
         try:
             check_host(host)
+            check_integrity(host)
             if args.labelize:
                 compare_capture(host, args.labelize.resolve())
             if args.legacy_bin_dir:

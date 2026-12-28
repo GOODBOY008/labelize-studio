@@ -11,13 +11,18 @@ use std::{fs, path::Path};
 pub fn identity() -> Identity {
     Identity {
         protocol: PROTOCOL,
-        labelize_version: env!("LABELIZE_ENGINE_VERSION").into(),
+        // A shared target directory can contain build metadata from a different pin.
+        // Advertise the SDK whose renderer is actually linked into this executable.
+        labelize_version: labelize::VERSION.into(),
         revision: env!("LABELIZE_ENGINE_REVISION").parse().unwrap(),
         target: engine::protocol::target().into(),
         capabilities: CAPABILITIES
             .iter()
             .chain(JOB_CAPABILITIES)
-            .chain(std::iter::once(&engine::protocol::DIAGNOSTICS_V2))
+            .chain([
+                &engine::protocol::DIAGNOSTICS_V2,
+                &engine::protocol::DIAGNOSTICS_V3,
+            ])
             .map(|v| (*v).into())
             .collect(),
         design_versions: (1..=4).collect(),
@@ -26,6 +31,9 @@ pub fn identity() -> Identity {
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        Operation::RenderJobV3 { request } => {
+            Ok(serde_json::to_value(document::render_job_v3(&request)?)?)
+        }
         Operation::RenderJobV2 { request } => {
             Ok(serde_json::to_value(document::render_job_v2(&request)?)?)
         }
