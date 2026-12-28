@@ -348,7 +348,7 @@ with tempfile.TemporaryDirectory(prefix='labelize-smoke-') as temporary:
             failed = cli('abort-raster', begun, 'Manifest write failed: No space left on device')
             assert failed['state'] == 'failed' and not failed['transport_complete']
             print('PASS IPP manifest write failure leaves a failed task, not a stuck reception')
-            fixture = root / '.cache' / 'raster-fixture'
+            fixture = work / 'raster-fixture'
             subprocess.run(['cc', str(root / 'native/ipp/fixture.c'), '-lcups', '-o', str(fixture)], check=True)
             cases = [
                 ('pwg',8,2,None,4), ('pwg',1,1,None,2), ('urf',8,1,None,2),
