@@ -240,6 +240,13 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
         &AtomicBool::new(false),
     )?;
     assert!(identity.supports_diagnostics_v2());
+    assert!(identity.supports_diagnostics_v3());
+    let mut broken = identity.clone();
+    broken.capabilities.retain(|v| v != DIAGNOSTICS_V2);
+    assert!(broken.validate().is_err());
+    identity.capabilities.retain(|v| v != DIAGNOSTICS_V3);
+    identity.validate()?;
+    assert!(!identity.supports_diagnostics_v3());
     identity.capabilities.retain(|v| v != DIAGNOSTICS_V2);
     identity.validate()?;
     assert!(identity.supports_jobs());

@@ -146,7 +146,7 @@ impl JobRecord {
             self.lifecycle.input_sha256.as_ref() == Some(&digest),
             "Input changed after acceptance"
         );
-        if self.requires_diagnostics_v2() {
+        if self.lifecycle.version >= 3 && self.requires_diagnostics_v3() {
             use engine::protocol::{JobReplyV2, JobRequestV2};
             let req = JobRequestV2 {
                 input,
@@ -156,7 +156,12 @@ impl JobRecord {
                 output: JobOutput::Preview,
                 expected_report_id: None,
             };
-            let result = client.job_v2(&req, None)?;
+            let result = if self.lifecycle.version == 3 {
+                // Historical previews can never be converted into a v3 confirmation.
+                client.job_v2(&req, None)?
+            } else {
+                client.job_v3(&req, None)?
+            };
             let report = result.report()?;
             ensure!(
                 matches!(result, JobReplyV2::Ready { .. })

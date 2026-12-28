@@ -1,7 +1,8 @@
 //! Localize facts without inferring printer semantics from source text.
 use super::{Language, Text};
+use labelize_printer_core::approval::ReportRef;
 use labelize_printer_core::engine::protocol::{
-    ElementKind, FindingSummary, JobPageV2, JobReportV2, Visibility,
+    ElementKind, IntegrityPage, JobPageV2, JobReportV2, Visibility,
 };
 
 fn mm(v: f64) -> String {
@@ -13,34 +14,59 @@ impl Language {
     fn counted(self, text: Text, n: usize) -> String {
         self.format(text, &[("count", &n.to_string())])
     }
-    pub fn report_summary(self, s: FindingSummary) -> String {
+    pub fn report_summary(self, r: &ReportRef) -> String {
         let mut items = Vec::new();
+        let s = r.summary;
+        let mut affected = s.affected_pages;
+        let mut warnings = s.warnings;
+        if let Some(i) = r.integrity.filter(|i| i.capacity_barcodes > 0) {
+            items.push(self.format(
+                Text::CapacitySummary,
+                &[
+                    ("count", &i.capacity_barcodes.to_string()),
+                    ("fields", &i.capacity_fields.to_string()),
+                ],
+            ));
+            affected = i.affected_pages;
+            warnings = warnings.saturating_add(i.capacity_barcodes);
+        }
         if s.outside_barcodes > 0 {
             items.push(self.counted(Text::MissingBarcodeCount, s.outside_barcodes));
         }
         if s.partial_barcodes > 0 {
             items.push(self.counted(Text::PartialBarcodeCount, s.partial_barcodes));
         }
-        if s.info > 0 && s.warnings == 0 {
+        if s.info > 0 && warnings == 0 {
             items.push(self.text(Text::ReportInfoOnly).into());
         }
         items.push(self.format(
             Text::ReportTotals,
             &[
-                ("pages", &s.affected_pages.to_string()),
-                ("warnings", &s.warnings.to_string()),
+                ("pages", &affected.to_string()),
+                ("warnings", &warnings.to_string()),
                 ("info", &s.info.to_string()),
             ],
         ));
         items.join("\n")
     }
-    pub fn page_report(self, p: &JobPageV2) -> String {
+    pub fn page_report(self, p: &JobPageV2, integrity: Option<&IntegrityPage>) -> String {
         let g = &p.geometry;
         let size = format!("{} × {}", mm(g.width_mm), mm(g.height_mm));
         let mut items = vec![self.format(
             Text::ReportPage,
             &[("number", &p.number.to_string()), ("size", &size)],
         )];
+        if let Some(i) = integrity.filter(|i| !i.omissions.is_empty()) {
+            items.push(self.format(
+                Text::CapacityPage,
+                &[
+                    ("format", &i.format.to_string()),
+                    ("copy", &i.copy.to_string()),
+                    ("copies", &i.copies.to_string()),
+                    ("count", &i.omissions.len().to_string()),
+                ],
+            ));
+        }
         let s = p.summary;
         // Suppressed symbols must still be disclosed on their own page.
         if s.outside_barcodes > 1 || (s.outside_barcodes > 0 && s.omitted > 0) {
@@ -115,16 +141,30 @@ impl Language {
         items.join("\n")
     }
     pub fn job_report(self, report: &JobReportV2) -> String {
-        let mut body = vec![self.report_summary(report.summary)];
+        let mut body = vec![self.report_summary(&ReportRef::from(report))];
         // Put the highest-impact pages first. Keep the printed page numbers
         // and every ignored media declaration, even when examples are capped.
         let mut pages = report
             .pages
             .iter()
-            .filter(|p| p.summary.affected_pages != 0)
+            .enumerate()
+            .map(|(index, p)| {
+                (
+                    p,
+                    report.integrity.as_ref().and_then(|i| i.pages.get(index)),
+                )
+            })
+            .filter(|(p, i)| {
+                p.summary.affected_pages != 0 || i.is_some_and(|v| !v.omissions.is_empty())
+            })
             .collect::<Vec<_>>();
-        pages.sort_by_key(|p| (p.summary.outside_barcodes == 0, p.summary.warnings == 0));
-        body.extend(pages.into_iter().map(|p| self.page_report(p)));
+        pages.sort_by_key(|(p, i)| {
+            (
+                p.summary.outside_barcodes == 0 && i.is_none_or(|v| v.omissions.is_empty()),
+                p.summary.warnings == 0,
+            )
+        });
+        body.extend(pages.into_iter().map(|(p, i)| self.page_report(p, i)));
         body.join("\n\n")
     }
 }

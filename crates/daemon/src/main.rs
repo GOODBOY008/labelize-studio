@@ -352,9 +352,9 @@ fn run() -> Result<()> {
                 current.lifecycle.revision == revision,
                 "This job changed. Refresh its details"
             );
-            if current.requires_diagnostics_v2() {
+            if current.requires_diagnostics_v3() {
                 let report = store.job_report(&id, revision)?;
-                let required = Consent::required(report.summary);
+                let required = report.required_consent();
                 if required == Consent::MissingBarcodes && !accept_missing_barcodes {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                     bail!("Missing barcode symbols. Review these pages and explicitly approve with --accept-missing-barcodes");

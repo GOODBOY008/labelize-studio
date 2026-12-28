@@ -79,7 +79,7 @@ impl Store {
             self.selected_engine.clone()
         };
         // A manual retry opts into the current host's delivery protections.
-        job.lifecycle.version = 3;
+        job.lifecycle.version = 4;
         job.lifecycle.approval = None;
         job.lifecycle.report = None;
         job.lifecycle.confirmation = None;
@@ -110,8 +110,7 @@ impl Store {
         };
         match (job.lifecycle.hold, decision) {
             (Some(HoldReason::Approval), Decision::Approve) => {
-                // Version 1 approval cannot distinguish a lost symbol from
-                // a simple paper difference. Require a fresh version 2 report.
+                // Earlier decisions cannot authorize v3 integrity findings.
                 ensure!(
                     !job.needs_fresh_review(),
                     "Retry with the current engine to review this older job"
@@ -126,6 +125,14 @@ impl Store {
                 ensure!(
                     !job.needs_fresh_review(),
                     "Retry with the current engine to review this older job"
+                );
+                ensure!(
+                    !job.requires_diagnostics_v3()
+                        || job
+                            .engine
+                            .as_ref()
+                            .is_none_or(|e| e.supports_diagnostics_v3()),
+                    "Retry with a current engine that supports version 3 diagnostics"
                 );
                 job.verify_input(&self.paths)?;
                 job.check_target()?;

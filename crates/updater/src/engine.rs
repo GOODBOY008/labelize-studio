@@ -100,8 +100,8 @@ fn fetch(asset: &Asset, cancel: &AtomicBool) -> Result<Vec<u8>> {
 fn validate_offer(identity: &Identity) -> Result<()> {
     identity.validate()?;
     ensure!(
-        identity.supports_diagnostics_v2(),
-        "This engine update is missing version 2 job diagnostics"
+        identity.supports_diagnostics_v3(),
+        "This engine update is missing version 3 job diagnostics"
     );
     Ok(())
 }
@@ -359,6 +359,11 @@ mod tests {
         identity
             .capabilities
             .push(runtime::protocol::DIAGNOSTICS_V2.into());
+        identity.validate().unwrap();
+        assert!(validate_offer(&identity).is_err());
+        identity
+            .capabilities
+            .push(runtime::protocol::DIAGNOSTICS_V3.into());
         validate_offer(&identity).unwrap();
         identity.protocol += 1;
         assert!(validate_offer(&identity).is_err());

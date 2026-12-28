@@ -1,8 +1,8 @@
 //! An additive protocol-1 operation. Reports contain facts only. The host
 //! verifies their identity, decides when to ask and owns the durable decision.
 use super::{
-    Identity, JobFailure, JobOutput, JobPage, JobPolicy, JobReport, JobRequest, MediaSource,
-    PaperMode,
+    Diagnostics, Identity, IntegrityReport, JobFailure, JobOutput, JobPage, JobPolicy, JobReport,
+    JobRequest, MediaSource, PaperMode,
 };
 use crate::{
     document::DocumentKind, OutputFormat, RenderMode, Settings, MAX_INPUT_BYTES, MAX_PAGES,
@@ -179,6 +179,9 @@ pub struct JobPageV2 {
 #[serde(deny_unknown_fields)]
 pub struct JobReportV2 {
     pub version: u32,
+    /// Only present on render_job_v3. V2 serialization and digest remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<Box<IntegrityReport>>,
     pub report_id: String,
     pub input_sha256: String,
     pub engine: Identity,
@@ -435,17 +438,29 @@ impl JobReportV2 {
                 .sort_by_cached_key(|f| serde_json::to_vec(f).unwrap_or_default());
         }
         let mut hash = Sha256::new();
-        hash.update(b"labelize-studio.job-report.v2\0");
+        hash.update(match self.version {
+            2 => b"labelize-studio.job-report.v2\0",
+            3 => b"labelize-studio.job-report.v3\0",
+            _ => bail!("Unsupported job report version"),
+        });
         hash.update(serde_json::to_vec(&canonical)?);
         Ok(format!("{:x}", hash.finalize()))
     }
+    pub fn missing_barcodes(&self) -> usize {
+        self.integrity
+            .as_ref()
+            .map_or(self.summary.outside_barcodes, |p| p.missing_barcodes)
+    }
+
     pub fn analysis_reason(&self, request: &JobRequestV2) -> Option<AnalysisReason> {
         match request.output {
             JobOutput::Inspect => Some(AnalysisReason::Inspect),
             JobOutput::Preview => None,
             _ => match &request.expected_report_id {
                 Some(expected) if expected != &self.report_id => Some(AnalysisReason::Changed),
-                None if self.summary.warnings > 0 => Some(AnalysisReason::Findings),
+                None if self.summary.warnings > 0 || self.missing_barcodes() > 0 => {
+                    Some(AnalysisReason::Findings)
+                }
                 _ => None,
             },
         }
@@ -463,13 +478,32 @@ impl JobReportV2 {
     }
 
     pub fn validate(&self, request: &JobRequestV2, engine: &Identity, input: &[u8]) -> Result<()> {
+        self.validate_for(Diagnostics::V2, request, engine, input)
+    }
+
+    pub fn validate_for(
+        &self,
+        operation: Diagnostics,
+        request: &JobRequestV2,
+        engine: &Identity,
+        input: &[u8],
+    ) -> Result<()> {
         request.validate()?;
         ensure!(
             engine.supports_diagnostics_v2()
                 && &self.engine == engine
-                && self.version == 2
+                && match operation {
+                    Diagnostics::V2 =>
+                        self.version == 2
+                            && self.integrity.is_none()
+                            && self.complete == (request.output != JobOutput::Preview),
+                    Diagnostics::V3 =>
+                        engine.supports_diagnostics_v3()
+                            && self.version == 3
+                            && self.integrity.is_some()
+                            && self.complete,
+                }
                 && self.profile == request.profile()
-                && self.complete == (request.output != JobOutput::Preview)
                 && !input.is_empty()
                 && (input.len() as u64) <= MAX_INPUT_BYTES
                 && self.input_sha256 == Self::input_digest(input)
@@ -493,7 +527,10 @@ impl JobReportV2 {
         })?;
         let mut totals = [0usize; 9];
         let mut detail_bytes = 0;
-        for p in &self.pages {
+        if let Some(integrity) = &self.integrity {
+            integrity.validate(self, input.len(), &mut detail_bytes)?;
+        }
+        for (index, p) in self.pages.iter().enumerate() {
             let g = &p.geometry;
             ensure!(
                 g.dpmm == self.profile.dpmm
@@ -519,7 +556,12 @@ impl JobReportV2 {
             ensure!(
                 p.summary.info
                     == usize::from(
-                        smaller && p.summary.outside + p.summary.partial + p.summary.unknown == 0
+                        smaller
+                            && p.summary.outside + p.summary.partial + p.summary.unknown == 0
+                            && self
+                                .integrity
+                                .as_ref()
+                                .is_none_or(|v| v.pages[index].omissions.is_empty())
                     ),
                 "Invalid media difference count"
             );
@@ -539,11 +581,28 @@ impl JobReportV2 {
 
 impl JobReplyV2 {
     pub fn validate(&self, request: &JobRequestV2, engine: &Identity, input: &[u8]) -> Result<()> {
+        self.validate_for(Diagnostics::V2, request, engine, input)
+    }
+
+    pub fn validate_for(
+        &self,
+        operation: Diagnostics,
+        request: &JobRequestV2,
+        engine: &Identity,
+        input: &[u8],
+    ) -> Result<()> {
         request.validate()?;
         match self {
             Self::Rejected { failure: f } => {
+                match (operation, f.integrity.as_deref()) {
+                    (Diagnostics::V2, None) if engine.supports_diagnostics_v2() => (),
+                    (Diagnostics::V3, Some(c)) if engine.supports_diagnostics_v3() => {
+                        c.validate(f, input.len())?
+                    }
+                    _ => bail!("Mismatched engine rejection version"),
+                }
                 ensure!(
-                    matches!(
+                    (matches!(
                         f.code.as_str(),
                         "media.invalid"
                             | "job.incomplete"
@@ -553,7 +612,8 @@ impl JobReplyV2 {
                             | "layout.invalid"
                             | "options.invalid"
                             | "limit.exceeded"
-                    ) && f.page.is_none_or(|n| (1..=MAX_PAGES + 1).contains(&n))
+                    ) || (operation == Diagnostics::V3 && f.code == "job.page_loss"))
+                        && f.page.is_none_or(|n| (1..=MAX_PAGES + 1).contains(&n))
                         && f.bytes
                             .as_ref()
                             .is_none_or(|r| r.start <= r.end && r.end <= input.len())
@@ -563,7 +623,7 @@ impl JobReplyV2 {
                 );
             }
             Self::Ready { report, artifacts } => {
-                report.validate(request, engine, input)?;
+                report.validate_for(operation, request, engine, input)?;
                 ensure!(
                     report.analysis_reason(request).is_none()
                         && *artifacts == report.artifacts(request.output)
@@ -572,7 +632,7 @@ impl JobReplyV2 {
                 );
             }
             Self::Analyzed { report, reason } => {
-                report.validate(request, engine, input)?;
+                report.validate_for(operation, request, engine, input)?;
                 ensure!(
                     report.analysis_reason(request) == Some(*reason),
                     "Inconsistent engine analysis"

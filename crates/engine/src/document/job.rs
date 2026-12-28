@@ -63,6 +63,7 @@ pub(super) fn options(
 pub(super) fn failure(error: job::JobError) -> JobFailure {
     let message = error.to_string();
     JobFailure {
+        integrity: None,
         code: error.code.into(),
         page: error.page,
         bytes: error.bytes,

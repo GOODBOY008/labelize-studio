@@ -69,7 +69,8 @@ impl Store {
         hold: bool,
     ) -> Result<()> {
         ensure!(
-            job.requires_diagnostics_v2()
+            job.lifecycle.version == 4
+                && job.requires_diagnostics_v3()
                 && job.state == JobState::Processing
                 && job.transport_complete
                 && job.lifecycle.intent.is_none(),
@@ -78,7 +79,7 @@ impl Store {
         let permitted = job.permits_report(report)?;
         ensure!(
             if hold {
-                !permitted && report.summary.warnings > 0
+                !permitted && report.required_consent() != Consent::NoWarnings
             } else {
                 permitted
             },
@@ -107,7 +108,8 @@ impl Store {
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
         ensure!(
-            job.requires_diagnostics_v2()
+            job.lifecycle.version == 4
+                && job.requires_diagnostics_v3()
                 && job.lifecycle.revision == revision
                 && job.state == JobState::Held
                 && job.lifecycle.hold == Some(HoldReason::Approval)
@@ -134,7 +136,12 @@ impl Store {
             directory: Default::default(),
             expected_report_id: None,
         };
-        report.validate(&req, job.engine.as_ref().context("Missing engine")?, &data)?;
+        report.validate_for(
+            engine::protocol::Diagnostics::V3,
+            &req,
+            job.engine.as_ref().context("Missing engine")?,
+            &data,
+        )?;
         let proof = Confirmation::for_report(
             id,
             job.lifecycle.delivery_generation,

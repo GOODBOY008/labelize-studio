@@ -19,7 +19,6 @@ fn main() {
         (minimum..=99999).contains(&revision),
         "invalid adapter revision for {version}"
     );
-    println!("cargo:rustc-env=LABELIZE_ENGINE_VERSION={version}");
     println!("cargo:rerun-if-changed=adapter-revisions.json");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=LABELIZE_ENGINE_REVISION");

@@ -143,14 +143,14 @@ pub fn preflight(
     let digest = labelize_printer_core::engine::hash(&input)?;
     let report = if kind != DocumentKind::Design {
         anyhow::ensure!(
-            identity.supports_diagnostics_v2(),
-            "Update or restore an engine with version 2 diagnostics before exporting"
+            identity.supports_diagnostics_v3(),
+            "Update or restore an engine with version 3 diagnostics before exporting"
         );
         settings
             .job_policy
             .clock_unix_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
-        let result = engine.job_v2(
+        let result = engine.job_v3(
             &JobRequestV2 {
                 input,
                 kind,
@@ -296,7 +296,7 @@ mod tests {
         )?;
         let report = export.report.as_ref().unwrap();
         assert_eq!(analysis.report_id, report.report_id);
-        let consent = Consent::required(report.summary);
+        let consent = report.required_consent();
         assert_eq!(consent, Consent::MissingBarcodes);
         let (_, action) = crate::ui::review_labels(consent);
         for lang in crate::i18n::Language::ALL.iter().copied() {

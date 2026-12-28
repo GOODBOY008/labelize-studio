@@ -481,7 +481,7 @@ fn legacy_approved_work_cannot_bypass_the_new_report_on_restart() -> Result<()> 
         .decide(&job.id, job.lifecycle.revision, Decision::ResumeOriginal)
         .is_err());
     let retried = store.decide(&job.id, job.lifecycle.revision, Decision::RetryCurrent)?;
-    assert!(retried.requires_diagnostics_v2() && retried.lifecycle.approval.is_none());
+    assert!(retried.requires_diagnostics_v3() && retried.lifecycle.approval.is_none());
     assert_eq!(retried.id, job.id);
     assert_eq!(output::render_job(&store.paths, &retried)?.page_count, 3);
     Ok(())

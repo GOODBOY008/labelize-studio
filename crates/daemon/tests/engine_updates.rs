@@ -531,7 +531,7 @@ fn missing_barcode_holds_the_whole_job_and_requires_a_specific_current_decision(
         let file = temp.path().join(title);
         fs::write(&file, data)?;
         let job = store.import_document(&file, title, DocumentKind::Epl, settings.clone())?;
-        assert!(job.requires_diagnostics_v2());
+        assert!(job.requires_diagnostics_v3());
         Ok(job)
     };
     let first = "N\nq640\nQ320,24\nLO10,10,80,24\nP1\n";
@@ -657,7 +657,7 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
     let data = b"N\nq480\nQ320,24\nB520,30,0,1,2,2,50,N,\"A123\"\nP1\n";
     let input = tmp.path().join("job.epl");
     fs::write(&input, data)?;
-    let inspect = client.job_v2(
+    let inspect = client.job_v3(
         &JobRequestV2 {
             input,
             kind: DocumentKind::Epl,
@@ -695,7 +695,7 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
     assert!(store.accept_v3(&wrong).is_err());
     assert!(store.accept_document(&req).is_err());
     let accepted = store.accept_v3(&req)?;
-    assert!(accepted.requires_diagnostics_v2());
+    assert!(accepted.requires_diagnostics_v3());
     assert_eq!(store.accept_v3(&req)?, accepted);
     assert!(store.accept_v3(&wrong).is_err());
     let receipt = labelize_printer_core::output::render_job(&paths, &accepted)?;

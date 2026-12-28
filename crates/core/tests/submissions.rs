@@ -123,10 +123,10 @@ fn v1_migration_includes_wal_and_is_blocked_by_an_old_owner() -> Result<()> {
     let saved: String = old_snapshot.query_row("SELECT body FROM jobs", [], |row| row.get(0))?;
     assert_eq!(saved, body.to_string());
     let version: u32 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     drop(store);
     assert_eq!(Store::open(paths.clone())?.job(&job.id)?, upgraded);
-    old.execute_batch("PRAGMA user_version=4")?;
+    old.execute_batch("PRAGMA user_version=5")?;
     assert!(Store::open(paths).is_err());
     Ok(())
 }
@@ -197,7 +197,7 @@ fn v2_upgrade_preserves_accepted_rows_and_validates_the_wal_before_switching_wri
     assert!(db.prepare("SELECT body FROM job_reports").is_err());
     db.execute("UPDATE jobs SET revision=revision-1", [])?;
     let upgraded = Store::open(paths.clone())?;
-    assert_eq!(version()?, 3);
+    assert_eq!(version()?, 4);
     assert_eq!(upgraded.job(&job.id)?, job);
     assert_eq!(
         db.query_row("SELECT body FROM jobs", [], |r| r.get::<_, String>(0))?,
@@ -219,5 +219,80 @@ fn v2_upgrade_preserves_accepted_rows_and_validates_the_wal_before_switching_wri
             2
         );
     }
+    Ok(())
+}
+
+#[test]
+fn v3_migration_backs_up_wal_and_requires_new_consent_without_rewriting_history() -> Result<()> {
+    use labelize_printer_core::{approval::Consent, Decision};
+    let (_temp, paths, request) = setup()?;
+    let store = Store::open(paths.clone())?;
+    let job = store.accept_document(&request)?;
+    drop(store);
+    let db = Connection::open(paths.database())?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=3;",
+    )?;
+    let mut body = serde_json::to_value(&job)?;
+    let old_id = "d".repeat(64);
+    body["state"] = "held".into();
+    body["lifecycle"]["version"] = 3.into();
+    body["lifecycle"]["hold"] = "approval".into();
+    body["lifecycle"]["report"] = serde_json::json!({
+        "version":2, "report_id":old_id, "pages":1,
+        "summary":labelize_printer_core::engine::protocol::FindingSummary {
+            warnings:1, affected_pages:1, outside_barcodes:1, outside:1, ..Default::default()
+        },
+    });
+    body["lifecycle"]["confirmation"] = serde_json::json!({
+        "policy_version": 2, "report_id":old_id, "consent":"missing_barcodes", "key":"e".repeat(64)
+    });
+    db.execute(
+        "UPDATE jobs SET state=?1,body=?2",
+        params!["\"held\"", body.to_string()],
+    )?;
+    let version = || db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0));
+    let guard = DataOwner::acquire(&paths)?;
+    assert!(Store::open(paths.clone()).is_err());
+    assert_eq!(version()?, 3);
+    drop(guard);
+
+    // Transaction failure leaves the original version and rows in place.
+    db.execute("UPDATE jobs SET revision=revision+1", [])?;
+    assert!(Store::open(paths.clone()).is_err());
+    assert_eq!(version()?, 3);
+    db.execute("UPDATE jobs SET revision=revision-1", [])?;
+    let store = Store::open(paths.clone())?;
+    assert_eq!(version()?, 4);
+    let snapshots = fs::read_dir(&paths.root)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("printer-v3-"))
+        .collect::<Vec<_>>();
+    assert_eq!(snapshots.len(), 2);
+    for entry in snapshots {
+        let snap = Connection::open(entry.path())?;
+        assert_eq!(
+            snap.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            3
+        );
+        assert_eq!(
+            snap.query_row("SELECT body FROM jobs", [], |row| row.get::<_, String>(0))?,
+            body.to_string()
+        );
+    }
+    let prior = store.job(&job.id)?;
+    assert_eq!(serde_json::to_value(&prior)?, body);
+    assert!(prior.needs_fresh_review());
+    let revision = prior.lifecycle.revision;
+    assert!(store
+        .confirm_report(&job.id, revision, &old_id, Consent::MissingBarcodes)
+        .is_err());
+    assert!(store.decide(&job.id, revision, Decision::Approve).is_err());
+    assert!(store.queued()?.is_none());
+    let fresh = store.decide(&job.id, revision, Decision::RetryCurrent)?;
+    assert_eq!(fresh.id, job.id);
+    assert_eq!(fresh.settings, job.settings);
+    assert_eq!(fresh.lifecycle.version, 4);
+    assert!(fresh.lifecycle.report.is_none() && fresh.lifecycle.confirmation.is_none());
     Ok(())
 }

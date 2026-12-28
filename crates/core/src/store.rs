@@ -7,7 +7,7 @@ use std::{fs, path::Path, time::Duration};
 
 mod recovery;
 mod reports;
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 
 pub struct Store {
     selected_engine: Option<crate::engine::protocol::Identity>,
@@ -56,7 +56,7 @@ impl DataOwner {
 fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Result<()> {
     let mut workers = Vec::new();
     let _maintenance;
-    if matches!(version, 1 | 2) {
+    if matches!(version, 1..=3) {
         _maintenance = engine::installation_lock(paths)?;
         maintenance::require_ready(paths)?;
         let pages: u64 = connection.pragma_query_value(None, "page_count", |r| r.get(0))?;
@@ -172,9 +172,9 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
             serde_json::from_str::<Settings>(&body).context("Cannot migrate settings")?;
         }
     }
-    // v2 already has revisions and delivery evidence. Validate it without
+    // v2 and v3 already have revisions and delivery evidence. Validate it without
     // rewriting any settings, decisions, job bodies or receipt bindings.
-    if version == 2 {
+    if matches!(version, 2 | 3) {
         let mut q = tx.prepare("SELECT id,state,revision,body FROM jobs")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
@@ -220,7 +220,7 @@ impl Store {
             version <= SCHEMA,
             "Database was created by a newer application version"
         );
-        let _ownership = if matches!(version, 1 | 2) && owner.is_none() {
+        let _ownership = if matches!(version, 1..=3) && owner.is_none() {
             Some(DataOwner::acquire(&paths)?)
         } else {
             None
@@ -457,7 +457,7 @@ impl Store {
         settings.validate_for(None)?;
         let job = JobRecord {
             lifecycle: Lifecycle {
-                version: 3,
+                version: 4,
                 ..Lifecycle::default()
             },
             engine: if matches!(input, PrintJobInput::RasterPages { .. }) {
@@ -503,7 +503,7 @@ impl Store {
             return Ok(job);
         }
         if job.state == JobState::Failed && state == JobState::Queued {
-            job.lifecycle.version = 3;
+            job.lifecycle.version = 4;
             job.lifecycle.approval = None;
             job.lifecycle.confirmation = None;
             job.lifecycle.report = None;
@@ -648,7 +648,7 @@ impl Store {
         );
         if reviewed {
             ensure!(
-                submission.engine.supports_diagnostics_v2()
+                submission.engine.supports_diagnostics_v3()
                     && submission.settings.job_policy.clock_unix_ms.is_some()
                     && submission.approval.is_none()
                     && submission.language != document::DocumentKind::Design,
@@ -677,7 +677,7 @@ impl Store {
         job.lifecycle.request_fingerprint = Some(fingerprint.clone());
         job.lifecycle.approval = submission.approval.clone();
         if let Some(proof) = &submission.confirmation {
-            job.lifecycle.version = 3;
+            job.lifecycle.version = 4;
             job.lifecycle.input_sha256 = Some(submission.input_sha256.clone());
             proof.verify(&job)?;
             job.lifecycle.confirmation = Some(proof.clone());
