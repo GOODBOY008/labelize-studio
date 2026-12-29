@@ -27,8 +27,15 @@ protocol 1. These checks used temporary profiles and synthetic records.
   accepted later jobs and rolled back successfully.
 - The [CLI contract](../scripts/test/diagnostics-contract.py) covered input
   drift, restart, cancellation, later work and single-use decisions.
-  Migrating a schema 4 profile preserved receipts and the previous
-  database snapshot. An older application refused to write to schema 5.
+  In the [loopback RAW test](../scripts/test/smoke.py), a job with two
+  damaged copies and one missing symbol required both explicit decisions.
+  A later clean job saved while the first waited. A separate restart check
+  preserved the report and rejected a replay after delivery.
+- Migrating a schema 4 profile preserved receipts and the previous
+  database snapshot. In a disposable profile, we held a SQLite writer
+  lock and stopped the upgrade process after the backup passed a read-only
+  integrity check. A retry kept both backups, one saved file and one held
+  job. An older application refused to write to schema 5.
   On a dedicated Linux tmpfs, insufficient space blocked a schema 2 backup
   before migration. Freeing space and retrying preserved the original rows.
   Filling a separate 8 MiB output volume caused a real `ENOSPC` failure
@@ -36,9 +43,11 @@ protocol 1. These checks used temporary profiles and synthetic records.
 - In an isolated Linux x86-64 container, the
   [X11 desktop checks](../scripts/test/x11-export-smoke.py) exercised
   clean, missing, damaged and mixed-risk output in English and Simplified
-  Chinese. Cancelling left no admitted job or file. Closing the last window
-  during a 20-page export produced one complete PDF in one attempt and
-  stopped the runner. The X11 and nested Wayland preview checks retained
+  Chinese. At 640 × 480, both languages kept the action buttons visible
+  while the details scrolled. Cancelling left no admitted job or file.
+  Closing the last window during a 20-page export produced one complete
+  PDF in one attempt and stopped the runner. The X11 and nested Wayland
+  preview checks retained
   new, recent and legacy EPL sizes and copy settings.
 
 These runs do not establish physical printer behavior or the native
