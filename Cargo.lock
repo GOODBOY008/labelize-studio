@@ -3637,9 +3637,9 @@ dependencies = [
 
 [[package]]
 name = "labelize"
-version = "1.16.4"
+version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b16f6c38398cd60b2dd402df95a3e2b58c4cec4687ae5651281f6d31a2ca0543"
+checksum = "1cb6afe90b397d673e5606a0026c9f9b0d6d937f8bc15120cfa7e6df67500162"
 dependencies = [
  "ab_glyph",
  "anyd",
