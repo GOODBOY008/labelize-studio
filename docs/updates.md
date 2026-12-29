@@ -75,6 +75,13 @@ remains. Updating the engine alone does not add the new confirmation UI.
 
 ### Engine publishing
 
+Before a scheduled or manually requested build can be published, the
+Linux candidate must activate in the shipped 0.6.1 daemon and a pinned
+version 3 host. Each must withhold the damaged legacy CPCL job, save the
+next compatible job in both PNG and PDF, and switch back to its previous
+engine. A failed pairing leaves the test packages available for inspection
+without recommending them to existing installations.
+
 The [engine workflow](../.github/workflows/engine.yml) checks upstream stable Labelize releases every six hours, waits for the crates.io version, and resolves one shared lockfile before building the exact pinned dependency from one workflow commit. Manual dispatch accepts a stable version and positive adapter revision. The Windows x64, macOS ARM64/x64 and Debian 12 amd64 jobs must pass the engine regression and protocol tests before publication.
 
 The bundled engine and release discovery share the minimum revision in
