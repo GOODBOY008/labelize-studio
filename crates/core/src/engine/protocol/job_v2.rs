@@ -491,6 +491,8 @@ impl JobReportV2 {
         request.validate()?;
         ensure!(
             engine.supports_diagnostics_v2()
+                && (!request.settings.job_policy.declared_copies
+                    || (operation == Diagnostics::V3 && engine.supports_declared_copies()))
                 && &self.engine == engine
                 && match operation {
                     Diagnostics::V2 =>

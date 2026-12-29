@@ -92,14 +92,18 @@ impl DesignDocument {
             ..Default::default()
         };
         let mut zpl = labelize::image_to_zpl(&image, &options)?;
-        // Matching base/target values reset any previous DPI conversion to one dot per pixel.
-        zpl.insert_str("^XA".len(), &Self::zpl_page(width, height, dpmm));
+        let start = Self::zpl_page(width, height, dpmm)?;
+        ensure!(zpl.starts_with("^XA"), "Invalid graphic field start");
+        zpl.replace_range(..3, start.trim_end());
         Ok(zpl)
     }
 
-    fn zpl_page(width: u32, height: u32, dpmm: i32) -> String {
-        let dpi = if dpmm == 8 { 200 } else { 300 };
-        format!("\n^MUD,{dpi},{dpi}\n^PW{width}\n^LL{height}\n^LH0,0")
+    fn zpl_page(width: u32, height: u32, dpmm: i32) -> Result<String> {
+        Ok(
+            labelize::native::Target::new(labelize::Language::Zpl, dpmm, height)?
+                .page(width, labelize::native::Media::Printer)?
+                .start,
+        )
     }
 }
 

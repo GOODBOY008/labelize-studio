@@ -40,6 +40,13 @@ It rejects unknown diagnostics, inconsistent totals, unexpected files and
 responses over 4 MiB. The activation probe tests a real missing barcode
 and verifies that the engine withholds artifacts until the report matches.
 
+The optional `job_declared_copies_v1` capability requires v3 diagnostics.
+Activation verifies that a two-set, two-copy EPL job produces four ordered
+pages. With `declared_copies` off, the key is omitted from the job policy
+and prior approvals keep the same input. A host cannot silently fall back
+to a single-copy engine for a job that requests expansion. Update the
+engine and retry a paused job with a compatible version.
+
 With `job_diagnostics_v3`, the host calls `render_job_v3`. The version 3
 report adds input completeness, printable format and copy ranges, page
 correspondence, and PDF417 capacity omissions. Its ID covers these facts.

@@ -22,7 +22,7 @@ impl DesignDocument {
             out.truncate(end);
             out
         } else {
-            format!("^XA{}\n", Self::zpl_page(width, height, dpmm))
+            Self::zpl_page(width, height, dpmm)?
         };
         writeln!(zpl, "^CI28\n{native}^XZ")?;
         Ok(zpl)
@@ -115,78 +115,15 @@ impl DesignDocument {
             };
             return field(out, kind, &commands, "", &expression);
         }
-        // Limit automatic sizing to the device's representable whole-dot modules.
-        let max_module = match o.kind {
-            ObjectKind::Qr => 100,
-            ObjectKind::DataMatrix => 32000,
-            _ => 10,
-        };
-        let mut layout = symbols::layout(&sample, w, h, dpmm)?;
-        if layout.module > max_module && sample.style.module_mm == 0. {
-            sample.style.module_mm = f64::from(max_module) / f64::from(dpmm);
-            layout = symbols::layout(&sample, w, h, dpmm)?;
-        }
-        let m = layout.module;
-        ensure!(
-            m <= max_module,
-            "Module width exceeds {max_module} dots for this ZPL barcode"
-        );
-        let height = layout.target_h;
-        // Zebra adds the current ^BY height to a ^FO-anchored QR. Set it below
-        // and compensate here; the QR quiet zone always supplies the extra dot.
-        let qr_offset = u32::from(o.kind == ObjectKind::Qr);
-        let position = origin(
-            layout.x as u32,
-            layout.y as u32 - qr_offset,
-            layout.source.width() * m,
-            height,
-        );
-        let mut prefix = String::new();
-        let (kind, command) = match o.kind {
-            ObjectKind::Code128 => ("code128", format!("^BC{orientation},{height},N,N,N,A")),
-            ObjectKind::Code39 => ("code39", format!("^B3{orientation},N,{height},N,N")),
-            ObjectKind::Ean13 => ("ean13", format!("^BE{orientation},{height},N,N")),
-            ObjectKind::Ean8 => ("ean8", format!("^B8{orientation},{height},N,N")),
-            ObjectKind::Upca => ("upca", format!("^BU{orientation},{height},N,N,Y")),
-            ObjectKind::Itf => ("itf", format!("^B2{orientation},{height},N,N,N")),
-            ObjectKind::Qr => {
-                ensure!(o.style.rotation == 0, "Native ZPL QR requires 0° rotation");
-                prefix = format!("{:?}A,", o.style.qr_ecc);
-                ("qr", format!("^BY2,3,1^BQN,2,{m}"))
-            }
-            ObjectKind::DataMatrix => {
-                let shape = if o.style.matrix_shape == MatrixShape::Square {
-                    1
-                } else {
-                    2
-                };
-                (
-                    "datamatrix",
-                    format!("^BX{orientation},{m},200,,,,|,{shape}"),
-                )
-            }
-            ObjectKind::Pdf417 => (
-                "pdf417",
-                format!(
-                    "^B7{orientation},{},{},{},,N",
-                    m * 3,
-                    o.style.pdf417_security,
-                    if o.style.pdf417_columns == 0 {
-                        String::new()
-                    } else {
-                        o.style.pdf417_columns.to_string()
-                    }
-                ),
-            ),
-            ObjectKind::Aztec => ("aztec", format!("^BO{orientation},{m},N,0,N")),
-            _ => anyhow::bail!("Select a text or barcode object"),
-        };
-        let mut commands = position;
-        if !o.kind.is_matrix() || o.kind == ObjectKind::Pdf417 {
-            write!(commands, "^BY{m},3,1")?;
-        }
-        commands.push_str(&command);
-        field(out, kind, &commands, &prefix, &expression)?;
+        let (layout, command) = symbols::native_field(
+            &sample,
+            TemplateLanguage::Zpl,
+            dpmm,
+            render::canvas_extent(self.height_mm, dpmm),
+        )?;
+        let kind = layout.resolved.name();
+        writeln!(out, "^FXLabelize field {kind}^FS")?;
+        write!(out, "{}{expression}{}", command.head, command.tail)?;
         if layout.text_height > 0 {
             let position = origin(0, layout.text_y, w, layout.text_height);
             let commands = format!("{position}{font}^FB{w},1,0,C,0");

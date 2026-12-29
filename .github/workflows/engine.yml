@@ -10,6 +10,8 @@ on:
       - 'crates/updater/**'
       - 'examples/print-templates/**'
       - 'scripts/engine/**'
+      - 'scripts/test/diagnostics-contract.py'
+      - 'scripts/test/native-contract.py'
       - 'scripts/package/collect-licenses.py'
   schedule:
     - cron: '23 */6 * * *'
@@ -149,6 +151,8 @@ jobs:
           docker run --rm -e LABELIZE_ENGINE_REVISION -e GITHUB_SHA -v "$PWD:/build" -w /build rust:1.99.1-bookworm bash -ec '
             cargo build -p labelize-studio-engine --release --locked
             cargo test -p labelize-studio-engine --release --locked
+            cargo build -p labelize-printer-daemon --release --locked
+            python3 scripts/test/native-contract.py --bin-dir target/release
             python3 scripts/package/collect-licenses.py
             python3 scripts/engine/release.py package --binary target/release/labelize-studio-engine
             LABELIZE_ENGINE_PACKAGE=dist/engine/labelize-studio-engine-x86_64-unknown-linux-gnu.tar.gz cargo test -p labelize-studio-engine --release --locked --test protocol published_archive_round_trip -- --ignored

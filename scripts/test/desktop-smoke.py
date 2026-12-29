@@ -85,9 +85,9 @@ def open_and_check(desktop, source, expected, state, cli):
 
 def check_epl_profiles(work, desktop, daemon):
     source = work / "media.epl"
-    data = b"N\nq384\nQ256,24\nLO16,16,80,24\nP1\n"
+    data = b"N\nq384\nQ256,24\nLO16,16,80,24\nP2,2\n"
     source.write_bytes(data)
-    for case in ("new", "recent", "legacy"):
+    for case in ("new", "recent", "legacy", "copies"):
         state = work / case
         state.mkdir()
         cli = [str(daemon), "--data-dir", str(state)]
@@ -95,12 +95,14 @@ def check_epl_profiles(work, desktop, daemon):
             workspace = state / "workspace"
             workspace.mkdir()
             manifest = dict(version=1, recent=[str(source)], tabs=[], active=None)
-            if case == "legacy":
-                # Restore a real v1 tab before asking the application to open
-                # the same path again. The previous canvas must win.
+            if case in ("legacy", "copies"):
+                # The stored draft takes precedence over the defaults for a new file.
                 options = json.loads(subprocess.check_output([*cli, "settings"], timeout=10))
                 options.update(dpmm=8, width_mm=100., height_mm=60.)
-                options.pop("job_policy", None)
+                if case == "copies":
+                    options["job_policy"] = dict(paper="follow", declared_copies=True, clock_unix_ms=None)
+                else:
+                    options.pop("job_policy", None)
                 fingerprint = hashlib.sha256(data).hexdigest()
                 (workspace / f"{fingerprint}.bin").write_bytes(data)
                 draft = dict(id=str(uuid.uuid4()), file=str(source), fingerprint=fingerprint,
@@ -113,10 +115,12 @@ def check_epl_profiles(work, desktop, daemon):
                 manifest.update(tabs=[key], active=draft["id"])
             (workspace / "workspace.json").write_text(json.dumps(manifest), encoding="utf-8")
         expected = [(100., 60., 800, 480)] if case == "legacy" else [(48., 32., 384, 256)]
+        if case == "copies":
+            expected *= 4
         try:
             open_and_check(desktop, source, expected, state, cli)
             assert source.read_bytes() == data
-            print(f"PASS GPUI EPL {case} profile opened at {expected[0][2:]}")
+            print(f"PASS GPUI EPL {case} profile opened {len(expected)} page(s) at {expected[0][2:]}")
         finally:
             stop_daemon(cli)
 

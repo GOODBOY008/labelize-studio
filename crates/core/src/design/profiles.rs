@@ -87,12 +87,22 @@ impl TemplateEncoding {
 pub struct PrinterProfile {
     pub font: String,
     pub encoding: TemplateEncoding,
+    /// Zero retains the continuous stock used by earlier exports.
+    #[serde(skip_serializing_if = "continuous")]
+    pub epl_gap_dots: u16,
+}
+fn continuous(dots: &u16) -> bool {
+    *dots == 0
 }
 impl PrinterProfile {
     pub(crate) fn validate(&self, lang: TemplateLanguage) -> Result<()> {
         ensure!(
             lang != TemplateLanguage::Zpl,
             "Use printer_font for the ZPL font"
+        );
+        ensure!(
+            lang == TemplateLanguage::Epl || self.epl_gap_dots == 0,
+            "A label gap is only supported on the EPL profile"
         );
         ensure!(
             self.encoding == TemplateEncoding::Ascii || lang.supports_utf8(),
@@ -119,6 +129,7 @@ impl DesignDocument {
             PrinterProfile {
                 font: self.printer_font.clone(),
                 encoding: TemplateEncoding::Utf8,
+                ..Default::default()
             }
         } else {
             self.printer_profiles

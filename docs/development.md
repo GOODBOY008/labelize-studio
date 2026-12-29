@@ -139,9 +139,11 @@ before submitting another copy.
 
 Since v0.2.0, the daemon accepts ZPL, EPL, TSPL/TSC, CPCL, DPL, and `.labelize.json` templates through `submit`. The desktop executable can also take a label file as its first argument.
 
+Use `submit order.epl --paper follow --declared-copies --format pdf --wait` to follow the media and quantity declarations in a printer job. The default keeps one page per format outside ZPL. ZPL `^PQ` expands once either way. A rejected batch writes no partial file.
+
 Since v0.6.0, `submit --format` overrides the output format for one job. Choose `pdf` or `png` for any label document, or `zpl` for a design template. The job uses the configured output directory and resolution.
 
-To export a host-filled template, run `target/debug/labelize-printer-daemon export-template examples/print-templates/shipping.labelize.json --language tspl --dpmm 8 --output shipping.tpl.tspl`. The accepted languages are `zpl` (default), `tspl` (`tsc`), `epl` (`epl2`), `cpcl` and `dpl`. The desktop uses the same exporter in an isolated worker. The bundled engine pins Labelize 1.16.0. Compatible engine packages update independently of Studio. Run `cargo test -p labelize-studio-engine --locked --test zpl_templates --test print_templates` for fixed native jobs, pixel comparisons and independent barcode decoding. Set `LABELIZE_CLI` to the 1.16.0 executable to compare all 20 parameter previews against the CLI. [Application integration](print-templates.md)
+To export a host-filled template, run `target/debug/labelize-printer-daemon export-template examples/print-templates/shipping.labelize.json --language tspl --dpmm 8 --output shipping.tpl.tspl`. The accepted languages are `zpl` (default), `tspl` (`tsc`), `epl` (`epl2`), `cpcl` and `dpl`. The desktop uses the same exporter in an isolated worker. The bundled engine pins [an exact Labelize version](../crates/engine/Cargo.toml). Compatible engine packages update independently of Studio. Run `cargo test -p labelize-studio-engine --locked --test zpl_templates --test print_templates` for fixed native jobs, pixel comparisons and independent barcode decoding. Set `LABELIZE_CLI` to the 1.16.0 executable to compare all 20 parameter previews against the CLI. [Application integration](print-templates.md)
 
 | Command | Behavior |
 | --- | --- |

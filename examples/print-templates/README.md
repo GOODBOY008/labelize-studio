@@ -17,7 +17,7 @@ cd examples/print-templates
 ## CLI
 
 ```sh
-cargo install labelize --version '=1.16.0' --locked --features serve,vector
+cargo install labelize --version '=1.16.4' --locked --features serve,vector
 sh cli.sh shipping.tpl.tspl first.json ../../output/cli
 ```
 

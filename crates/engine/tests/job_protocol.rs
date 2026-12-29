@@ -34,6 +34,7 @@ fn job(base: &Path) -> Result<(Client, JobRequest)> {
         policy: JobPolicy {
             paper: PaperMode::Follow,
             clock_unix_ms: Some(0),
+            declared_copies: false,
         },
         output: JobOutput::Inspect,
     };

@@ -1,4 +1,4 @@
-pub const TEMPLATE_VERSION: u32 = 4;
+pub const TEMPLATE_VERSION: u32 = 5;
 
 #[derive(Clone, Copy)]
 pub enum Alignment {

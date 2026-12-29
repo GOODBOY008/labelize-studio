@@ -18,7 +18,14 @@ pub enum PaperMode {
 #[serde(deny_unknown_fields)]
 pub struct JobPolicy {
     pub paper: PaperMode,
+    /// Omit the default in protocol messages and existing approval digests.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declared_copies: bool,
     pub clock_unix_ms: Option<i64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl JobPolicy {
