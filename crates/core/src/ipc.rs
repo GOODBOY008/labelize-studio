@@ -17,8 +17,9 @@ const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 
 // Keep the profile lock shared across generations, but make it impossible
 // for an old daemon to deserialize a new request and silently drop fields.
-const CURRENT: &str = "labelize-v4";
-const PREVIOUS: &str = "labelize-v3";
+const CURRENT: &str = "labelize-v5";
+const PREVIOUS: &str = "labelize-v4";
+const THIRD: &str = "labelize-v3";
 const SECOND: &str = "labelize-v2";
 const LEGACY: &str = "labelize-printer";
 
@@ -186,7 +187,8 @@ pub fn stop_if_running(paths: &AppPaths) -> Result<Option<Response>> {
     let namespace = match version {
         1 => LEGACY,
         2 => SECOND,
-        3 => PREVIOUS,
+        3 => THIRD,
+        4 => PREVIOUS,
         _ => return Ok(None),
     };
     if let Some(previous) = connect(paths, namespace)? {

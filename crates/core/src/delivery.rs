@@ -225,10 +225,11 @@ impl JobRecord {
                 .as_ref()
                 .context("Missing export report")?;
             return Ok(digest(&serde_json::to_vec(&(
-                if self.lifecycle.version == 3 {
-                    "delivery-v3"
-                } else {
-                    "delivery-v4"
+                match self.lifecycle.version {
+                    3 => "delivery-v3",
+                    4 => "delivery-v4",
+                    5 => "delivery-v5",
+                    _ => anyhow::bail!("Unsupported delivery evidence version"),
                 },
                 &self.id,
                 &self.created_at,

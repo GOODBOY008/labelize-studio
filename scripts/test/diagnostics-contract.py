@@ -192,13 +192,13 @@ def check_integrity(host):
     control = visible.replace(field, b"", 1)
     _, expected = host.analyze(control, "zpl", "preview", "fixed", version=3)
     assert images == expected
-    assert saved["lifecycle"]["confirmation"]["policy_version"] == 3
+    assert saved["lifecycle"]["confirmation"]["policy_version"] == 4
     assert len(set(output.iterdir()) - prior) == 2
     clean = host.deliver("deliberately-no-symbol", control, "saved", language="zpl")
     assert [Path(p).read_bytes() for p in saved["output_files"]] == [
         Path(p).read_bytes() for p in clean["output_files"]]
     host.idle()
-    print("PASS v3 evidence, stale decisions, one-time approval and idle exit")
+    print("PASS v3 transport, v4 one-time approval, stale decisions and idle exit")
 
 
 def check_off_sheet_only(host):
@@ -258,10 +258,13 @@ def check_host(host):
     assert result["lifecycle"]["confirmation"]["consent"] == "missing_barcodes"
     assert len(list(Path(host.config["output_dir"]).iterdir())) == 2
     print("PASS D05-D07, J02 equal pixels, distinct risks, explicit one-time decision")
-    # This host still uses v3 and cannot grant separate damage consent.
-    partial = host.deliver("partial", PARTIAL, "failed")
-    assert partial["lifecycle"]["problem"]["failure"]["code"] == "job.invalid"
-    assert not partial["output_files"]
+    partial = host.deliver("partial", PARTIAL, "held")
+    assert partial["lifecycle"]["report"]["summary"]["partial_barcodes"] == 1
+    assert partial["lifecycle"]["report"]["quality"]["damaged_barcodes"] == 1
+    approval = ["approve", partial["id"], "--revision", str(partial["lifecycle"]["revision"])]
+    assert host.run(*approval).returncode != 0
+    assert host.run(*approval, "--accept-missing-barcodes").returncode != 0
+    assert not host.read("job", partial["id"])["output_files"]
     bad = host.deliver("ignored", BAD, "held")
     findings = host.read("job", bad["id"], "--report")["pages"][0]["findings"]
     assert [d["declaration"] for d in findings] == ["Qabc,24", "Qdef,24"]
@@ -407,7 +410,7 @@ def check_low_space(base, current, profile, rows):
         assert snapshot(database, 2) == rows and not list(copy.glob("printer-v2-*.sqlite3"))
         subprocess.run([current / DAEMON, "--data-dir", copy, "history"],
                        check=True, capture_output=True, timeout=30)
-        assert snapshot(database, 4) == rows
+        assert snapshot(database, 5) == rows
         backup, = copy.glob("printer-v2-*.sqlite3")
         assert snapshot(backup, 2) == rows
         print("PASS J08 backup blocked by low space, original rows retained on retry")
@@ -431,7 +434,7 @@ def check_prior_hold(work, current, legacy, migration_tmpfs):
     host.directory = directory
     task = old["id"]
     before = host.read("job", task)
-    assert snapshot(database, 4) == rows
+    assert snapshot(database, 5) == rows
     backup, = host.state.glob("printer-v2-*.sqlite3")
     assert snapshot(backup, 2) == rows
     rev = str(before["lifecycle"]["revision"])

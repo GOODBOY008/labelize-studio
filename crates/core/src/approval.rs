@@ -163,6 +163,8 @@ impl JobRecord {
             let result = if self.lifecycle.version == 3 {
                 // Historical previews can never be converted into a v3 confirmation.
                 client.job_v2(&req, None)?
+            } else if self.requires_diagnostics_v4() {
+                client.job_v4(&req, None)?
             } else {
                 client.job_v3(&req, None)?
             };

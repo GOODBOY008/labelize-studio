@@ -80,7 +80,15 @@ impl DocumentSubmission {
         let send = || {
             platform::request_work(
                 paths,
-                if self.confirmation.is_some() {
+                if self
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|proof| proof.policy_version == 4)
+                {
+                    Request::SubmitDocumentV4 {
+                        submission: Box::new(self.clone()),
+                    }
+                } else if self.confirmation.is_some() {
                     Request::SubmitDocumentV3 {
                         submission: Box::new(self.clone()),
                     }
