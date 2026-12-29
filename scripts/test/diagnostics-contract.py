@@ -258,8 +258,10 @@ def check_host(host):
     assert result["lifecycle"]["confirmation"]["consent"] == "missing_barcodes"
     assert len(list(Path(host.config["output_dir"]).iterdir())) == 2
     print("PASS D05-D07, J02 equal pixels, distinct risks, explicit one-time decision")
-    partial = host.deliver("partial", PARTIAL, "held")
-    assert partial["lifecycle"]["report"]["summary"]["partial_barcodes"] == 1
+    # This host still uses v3 and cannot grant separate damage consent.
+    partial = host.deliver("partial", PARTIAL, "failed")
+    assert partial["lifecycle"]["problem"]["failure"]["code"] == "job.invalid"
+    assert not partial["output_files"]
     bad = host.deliver("ignored", BAD, "held")
     findings = host.read("job", bad["id"], "--report")["pages"][0]["findings"]
     assert [d["declaration"] for d in findings] == ["Qabc,24", "Qdef,24"]
