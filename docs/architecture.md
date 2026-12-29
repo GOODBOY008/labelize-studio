@@ -103,13 +103,15 @@ A child process with a 300-second deadline renders one attempt under an exclusiv
 
 Startup, timeout and unexpected worker termination use the same evidence. Interrupted reception fails. The scheduler waits for a live job lock. A complete, unchanged pre-commit snapshot can resume once automatically. Another interruption pauses it. A matching published receipt only needs accounting. A missing directory after intent, damaged receipt or changed output requires verification. A saved job stays saved even if the files move. Studio cannot prove that another system consumed the output only once.
 
-For printer-language jobs, the host requires a v3 report before creating
-destination files. Labelize reconciles expected and actual pages, identifies
-the original field and confirms that affected pages still have visible ink.
-The adapter maps this evidence onto protocol 1. The host validates counts,
-page and copy order, required details, input ranges and report identity.
-A missing barcode requires a specific decision. Generic
-approval and retry cannot authorize it. Each report is stored separately
+For new printer-language jobs the host requires `job_diagnostics_v4`
+before creating destination files. The adapter calls the Labelize quality
+API once per operation and supplies layout, integrity and composition facts
+through `render_job_v4` on protocol 1. An older host that cannot describe a
+new risk receives an error before the adapter creates an output file.
+Studio validates counts, page and copy order, required details, input
+ranges and report identity. A damaged barcode and a missing barcode require
+separate decisions. A batch with both requires explicit acceptance of both
+risks. Each report is stored separately
 in `job_reports` alongside a compact reference on the job. SQLite commits
 the reference, details and notice together. The host checks the current
 revision and report ID before accepting a decision and verifies the binding

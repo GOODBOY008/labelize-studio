@@ -70,6 +70,7 @@ def output_pages(files):
 
 def verify(host, current, mode, fmt):
     assert ("job_diagnostics_v3" in host.identity["capabilities"]) == current
+    assert ("job_diagnostics_v4" in host.identity["capabilities"]) == current
     assert "job_diagnostics_v2" in host.identity["capabilities"]
     host.config.update(render_mode=mode, format=fmt)
     config = host.base / "settings.json"
@@ -96,7 +97,7 @@ def verify(host, current, mode, fmt):
                     assert failure["integrity"]["expected_pages"] == 4
         else:
             report = host.read("job", job["id"], "--report")
-            assert report["version"] == (3 if current else 2)
+            assert report["version"] == (4 if current else 2)
             assert report["summary"]["outside_barcodes"] == int(category == "held")
             if current:
                 facts = report["integrity"]

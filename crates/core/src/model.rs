@@ -433,6 +433,9 @@ pub enum Request {
         path: PathBuf,
         title: String,
     },
+    SubmitDocumentV4 {
+        submission: Box<DocumentSubmission>,
+    },
     SubmitDocumentV3 {
         submission: Box<DocumentSubmission>,
     },

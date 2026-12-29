@@ -69,7 +69,7 @@ impl Store {
         hold: bool,
     ) -> Result<()> {
         ensure!(
-            job.lifecycle.version == 4
+            matches!(job.lifecycle.version, 4 | 5)
                 && job.requires_diagnostics_v3()
                 && job.state == JobState::Processing
                 && job.transport_complete
@@ -108,7 +108,7 @@ impl Store {
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
         ensure!(
-            job.lifecycle.version == 4
+            matches!(job.lifecycle.version, 4 | 5)
                 && job.requires_diagnostics_v3()
                 && job.lifecycle.revision == revision
                 && job.state == JobState::Held
@@ -119,7 +119,9 @@ impl Store {
         );
         let report = self.job_report(id, revision)?;
         ensure!(
-            report_id == report.report_id && consent != Consent::NoWarnings,
+            report_id == report.report_id
+                && consent != Consent::NoWarnings
+                && report.version == job.report_generation(),
             "A current warning report is required"
         );
         job.verify_input(&self.paths)?;
@@ -137,7 +139,11 @@ impl Store {
             expected_report_id: None,
         };
         report.validate_for(
-            engine::protocol::Diagnostics::V3,
+            if job.requires_diagnostics_v4() {
+                engine::protocol::Diagnostics::V4
+            } else {
+                engine::protocol::Diagnostics::V3
+            },
             &req,
             job.engine.as_ref().context("Missing engine")?,
             &data,

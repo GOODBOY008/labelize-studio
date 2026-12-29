@@ -8,7 +8,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const POLICY_VERSION: u32 = 3;
+const INTEGRITY_POLICY: u32 = 3;
+const QUALITY_POLICY: u32 = 4;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,13 +17,38 @@ pub enum Consent {
     NoWarnings,
     Warnings,
     MissingBarcodes,
+    DamagedBarcodes,
+    MissingAndDamagedBarcodes,
 }
 
 impl Consent {
-    fn required(counts: FindingSummary, capacity: usize) -> Self {
-        if counts.outside_barcodes != 0 || capacity != 0 {
+    pub fn accepts_missing(self) -> bool {
+        matches!(
+            self,
+            Self::MissingBarcodes | Self::MissingAndDamagedBarcodes
+        )
+    }
+    pub fn accepts_damage(self) -> bool {
+        matches!(
+            self,
+            Self::DamagedBarcodes | Self::MissingAndDamagedBarcodes
+        )
+    }
+    pub fn high_risk(self) -> bool {
+        self.accepts_missing() || self.accepts_damage()
+    }
+
+    fn required(counts: FindingSummary, capacity: usize, quality: Option<QualityCounts>) -> Self {
+        let missing = counts.outside_barcodes != 0 || capacity != 0;
+        if quality.is_some_and(|q| q.damaged_barcodes > 0) {
+            if missing {
+                Self::MissingAndDamagedBarcodes
+            } else {
+                Self::DamagedBarcodes
+            }
+        } else if missing {
             Self::MissingBarcodes
-        } else if counts.warnings != 0 {
+        } else if counts.warnings != 0 || quality.is_some_and(|q| q.warnings > 0) {
             Self::Warnings
         } else {
             Self::NoWarnings
@@ -40,6 +66,34 @@ pub struct ReportRef {
     /// Leave absent on historical reports to preserve delivery receipt bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegrityCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityCounts>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualityCounts {
+    pub warnings: usize,
+    pub damaged_barcodes: usize,
+    pub uncertain_barcodes: usize,
+    pub affected_pages: usize,
+}
+
+impl From<&crate::engine::protocol::QualityReport> for QualityCounts {
+    fn from(r: &crate::engine::protocol::QualityReport) -> Self {
+        Self {
+            warnings: r.warnings,
+            damaged_barcodes: r.damaged_barcodes,
+            uncertain_barcodes: r.uncertain_barcodes,
+            affected_pages: r
+                .pages
+                .iter()
+                .filter(|p| {
+                    p.layout_warnings != 0 || p.omitted_barcodes != 0 || !p.findings.is_empty()
+                })
+                .count(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,6 +109,7 @@ impl JobReportV2 {
         Consent::required(
             self.summary,
             self.integrity.as_ref().map_or(0, |r| r.capacity_barcodes),
+            self.quality.as_deref().map(Into::into),
         )
     }
 }
@@ -64,6 +119,7 @@ impl ReportRef {
         Consent::required(
             self.summary,
             self.integrity.map_or(0, |r| r.capacity_barcodes),
+            self.quality,
         )
     }
 }
@@ -72,6 +128,7 @@ impl From<&JobReportV2> for ReportRef {
     fn from(r: &JobReportV2) -> Self {
         Self {
             version: r.version,
+            quality: r.quality.as_deref().map(Into::into),
             report_id: r.report_id.clone(),
             summary: r.summary,
             pages: r.pages.len(),
@@ -136,20 +193,23 @@ impl Confirmation {
         template: Option<TemplateBinding>,
     ) -> Result<Self> {
         ensure!(
-            report.version == 3
-                && report.integrity.is_some()
-                && report.engine.supports_diagnostics_v3()
+            report.integrity.is_some()
+                && match report.version {
+                    3 => report.engine.supports_diagnostics_v3() && report.quality.is_none(),
+                    4 => report.engine.supports_diagnostics_v4() && report.quality.is_some(),
+                    _ => false,
+                }
                 && report.complete
                 && report.report_id == report.semantic_id()?,
             "Inspect the complete job before confirming"
         );
         ensure!(
             consent == report.required_consent(),
-            "The confirmation must match this report, including any missing barcodes"
+            "The confirmation must match this report, including all missing and damaged barcodes"
         );
         let mut proof = Self {
             template,
-            policy_version: POLICY_VERSION,
+            policy_version: report.version,
             report_id: report.report_id.clone(),
             consent,
             key: String::new(),
@@ -173,7 +233,11 @@ impl Confirmation {
         engine: &Identity,
     ) -> Result<String> {
         let bytes = serde_json::to_vec(&(
-            "studio-confirmation-v3",
+            match self.policy_version {
+                INTEGRITY_POLICY => "studio-confirmation-v3",
+                QUALITY_POLICY => "studio-confirmation-v4",
+                _ => anyhow::bail!("Unsupported export confirmation"),
+            },
             self.policy_version,
             id,
             generation,
@@ -209,10 +273,12 @@ impl Confirmation {
         let engine = job.engine.as_ref().context("Missing engine snapshot")?;
         ensure!(
             job.requires_diagnostics_v3()
-                && job.lifecycle.version == 4
-                && engine.supports_diagnostics_v3()
+                && job.accepts_engine(engine)
                 && self.template == job.lifecycle.template
-                && self.policy_version == POLICY_VERSION
+                && matches!(
+                    (job.lifecycle.version, self.policy_version),
+                    (4, INTEGRITY_POLICY) | (5, QUALITY_POLICY)
+                )
                 && self.report_id.len() == 64
                 && self
                     .report_id
@@ -262,15 +328,39 @@ impl JobRecord {
         )
     }
 
+    /// A persisted job keeps the diagnostic protocol it was admitted with.
+    /// New commands and explicit retries require composition checks.
+    pub fn requires_diagnostics_v4(&self) -> bool {
+        self.lifecycle.version >= 5 && self.requires_diagnostics_v3()
+    }
+    pub(crate) fn accepts_engine(&self, identity: &Identity) -> bool {
+        if self.requires_diagnostics_v4() {
+            identity.supports_diagnostics_v4()
+        } else {
+            identity.supports_diagnostics_v3()
+        }
+    }
+    pub(crate) fn report_generation(&self) -> u32 {
+        if self.requires_diagnostics_v4() {
+            4
+        } else {
+            3
+        }
+    }
+    pub(crate) fn reset_protocol(&mut self) {
+        self.lifecycle.version = if self.requires_diagnostics_v3() { 5 } else { 4 };
+    }
+
     /// Confirm the current attempt independently of the engine's output gate.
     pub(crate) fn permits_report(&self, report: &JobReportV2) -> Result<bool> {
         ensure!(
             self.requires_diagnostics_v3()
-                && self.lifecycle.version == 4
+                && matches!(self.lifecycle.version, 4 | 5)
                 && report.complete
-                && report.version == 3
+                && report.version == self.report_generation()
+                && report.quality.is_some() == self.requires_diagnostics_v4()
                 && report.integrity.is_some()
-                && report.engine.supports_diagnostics_v3()
+                && self.accepts_engine(&report.engine)
                 && self.lifecycle.input_sha256.as_ref() == Some(&report.input_sha256)
                 && self.engine.as_ref() == Some(&report.engine),
             "The verified job snapshot changed"

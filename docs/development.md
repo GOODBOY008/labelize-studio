@@ -84,10 +84,10 @@ target/debug/labelize-printer-daemon retry TASK_UUID --wait
 Use `history`, `held`, `job` and `settings` offline. For a profile without a printer, opening **Settings → System printer** or running `refresh` explicitly detects system queues and drivers. The `status` command checks for a running service. The profile-aware `run` command handles pending jobs and exits when idle unless its system queue is enabled. Use `--paper follow` or `--paper fixed` to opt into the new media policy from the CLI. Omitting it preserves CLI compatibility.
 
 Use `job TASK_UUID --report` to read per-page findings, including the
-number of missing barcodes on each page. The v3 report distinguishes
+number of missing barcodes on each page. The v4 report distinguishes
 `integrity.capacity_barcodes` from `integrity.outside_barcodes`. A smaller
-fixed sheet with all content intact needs no confirmation. A missing v3
-engine pauses that export. After restoring a compatible engine, use
+fixed sheet with all content intact needs no confirmation. An engine without v4 checks
+pauses that export. After restoring a compatible engine, use
 `retry-current` to inspect the original job again.
 
 For a rejected job, the same command returns `status: "rejected"`,
@@ -111,8 +111,15 @@ labelize-printer-daemon resolve TASK_UUID --revision REVISION --decision retry-c
 If a whole barcode is outside the printable area or a PDF417 could not
 fit on a page with other visible content, ordinary approval returns the report and leaves the job paused. After reviewing the affected
 pages, add `--accept-missing-barcodes` to the approval command only if those
-symbols may be absent from this output. This choice applies once and only
-to the current revision. It does not override malformed input.
+symbols may be absent from this output.
+
+Check `quality.pages[].findings` for a damaged symbol, a quiet zone
+intrusion, lost caption or approximated command. A damaged or partially cut
+barcode may no longer scan. Accept this risk with
+`--accept-damaged-barcodes` only after checking the affected pages and
+copies. Use both flags when the same job also has missing barcodes.
+Each decision applies once to the current revision. Neither flag can
+override malformed input, an incomplete report or an uncertain delivery.
 
 An uncertain delivery requires manual checks. Only after confirming the outcome, use `resolve` with `--decision delivered` or `--decision reissue --allow-duplicate`. Reissuing may deliver an extra copy.
 

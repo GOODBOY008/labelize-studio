@@ -158,9 +158,13 @@ def rollback(binary, previous):
             data = BATCHES["epl"][0]
             host.deliver("held-copies", data, "held", "follow", "epl", declared=True)
             assert not list(Path(host.config["output_dir"]).iterdir())
-            saved = host.deliver("unrelated", data, "saved", "follow", "epl")
-            assert len(saved["output_files"]) == 1
-            print("PASS rollback holds declared copies and continues compatible jobs")
+            blocked = host.deliver("unrelated", data, "held", "follow", "epl")
+            assert blocked["lifecycle"]["hold"] == "dependency"
+            assert not list(Path(host.config["output_dir"]).iterdir())
+            # A rollback can still be used for independent editing previews.
+            preview, images = host.analyze(data, "epl", "preview", version=3)
+            assert preview["status"] == "ready" and images
+            print("PASS rollback holds new command exports and still previews on v3")
         finally:
             host.idle()
 

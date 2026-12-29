@@ -77,14 +77,16 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
             store.pause_dependency(job, &error)?;
             return Err(error);
         }
-        if !client.identity.supports_diagnostics_v3() {
-            let error = anyhow::anyhow!("This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine.");
+        if !job.accepts_engine(&client.identity) {
+            let error = anyhow::anyhow!("This export requires version {} diagnostics. Restore a compatible engine or retry with the current engine.",job.report_generation());
             store.pause_dependency(job, &error)?;
             return Err(error);
         }
         // Only a job without prior consent or delivery intent may enter
         // this path from an older queue. Preserve its exact paper policy.
-        job.lifecycle.version = 4;
+        if job.lifecycle.version < 4 {
+            job.lifecycle.version = 4;
+        }
         job.settings
             .job_policy
             .clock_unix_ms
@@ -136,7 +138,11 @@ fn verify_export(
             directory: scratch.path().to_owned(),
             expected_report_id: proof.map(|p| p.report_id.clone()),
         };
-        let reply = client.job_v3(&request, None)?;
+        let reply = if job.requires_diagnostics_v4() {
+            client.job_v4(&request, None)?
+        } else {
+            client.job_v3(&request, None)?
+        };
         job.verify_input(&store.paths)?;
         Ok(reply)
     })();
@@ -185,7 +191,7 @@ fn verify_export(
     // must never allow even a matching report to reach the final sink.
     if !job.permits_report(&report)? {
         store.record_report(job, &report, true)?;
-        anyhow::bail!("Review the missing barcodes before exporting");
+        anyhow::bail!("Review the barcode risks before exporting");
     }
     store.record_report(job, &report, false)?;
     Ok(VerifiedExport {

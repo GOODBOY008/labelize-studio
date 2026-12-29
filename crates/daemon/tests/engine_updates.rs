@@ -657,7 +657,7 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
     let data = b"N\nq480\nQ320,24\nB520,30,0,1,2,2,50,N,\"A123\"\nP1\n";
     let input = tmp.path().join("job.epl");
     fs::write(&input, data)?;
-    let inspect = client.job_v3(
+    let inspect = client.job_v4(
         &JobRequestV2 {
             input,
             kind: DocumentKind::Epl,
@@ -726,22 +726,135 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
     let mut stale = req.clone();
     stale.confirmation.as_mut().unwrap().template =
         Some(TemplateBinding::new(b"template", b"different"));
-    assert!(store.accept_v3(&stale).is_err());
+    assert!(store.accept_v4(&stale).is_err());
     let mut wrong = req.clone();
     wrong.settings.output_dir = tmp.path().join("other");
-    assert!(store.accept_v3(&wrong).is_err());
+    assert!(store.accept_v4(&wrong).is_err());
     assert!(store.accept_document(&req).is_err());
-    let accepted = store.accept_v3(&req)?;
+    assert!(store.accept_v3(&req).is_err());
+    let accepted = store.accept_v4(&req)?;
+    assert!(accepted.requires_diagnostics_v4());
     assert_eq!(accepted.lifecycle.template.as_ref(), Some(&binding));
     assert!(accepted.requires_diagnostics_v3());
-    assert_eq!(store.accept_v3(&req)?, accepted);
-    assert!(store.accept_v3(&wrong).is_err());
+    assert_eq!(store.accept_v4(&req)?, accepted);
+    assert!(store.accept_v4(&wrong).is_err());
     let receipt = labelize_printer_core::output::render_job(&paths, &accepted)?;
     assert_eq!(receipt.files.len(), 1);
-    let acknowledged = store.accept_v3(&req)?;
+    let acknowledged = store.accept_v4(&req)?;
     assert_eq!(acknowledged.state, JobState::Saved);
     assert_eq!(acknowledged.lifecycle.decisions.len(), 1);
     assert_eq!(store.jobs(10)?.len(), 1);
     assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn damage_waits_without_blocking_following_jobs_or_reusing_a_decision() -> Result<()> {
+    use labelize_printer_core::{
+        approval::Consent, document::DocumentKind, Decision, HoldReason, OutputFormat,
+    };
+    let temp = tempfile::tempdir()?;
+    let paths = AppPaths::new(temp.path().join("profile"))?;
+    let settings = Settings {
+        output_dir: temp.path().join("exports"),
+        format: OutputFormat::Png,
+        width_mm: 60.,
+        height_mm: 40.,
+        autostart: false,
+        ..Default::default()
+    };
+    let store = Store::open(paths.clone())?.with_engine(Some(Client::new(&paths)?.identity));
+    store.save_settings(&settings)?;
+    let submit = |name: &str, bytes: &[u8]| -> Result<JobRecord> {
+        let file = temp.path().join(name);
+        fs::write(&file, bytes)?;
+        store.import_document(&file, name, DocumentKind::Epl, settings.clone())
+    };
+    let risk = b"N\nB60,60,0,1,2,4,40,N,\"ABC123\"\nLO80,60,20,20\nP1\n";
+    let clean = b"N\nB60,60,0,1,2,4,40,N,\"ABC123\"\nP1\n";
+    let missing = b"N\nB520,60,0,1,2,4,40,N,\"ABC123\"\nP1\n";
+    let a = submit("first.epl", risk)?;
+    let b = submit("next.epl", clean)?;
+    let mixed = submit("both.epl", &[risk.as_slice(), missing.as_slice()].concat())?;
+    let cancel = submit("cancel.epl", risk)?;
+    let altered = submit("changed.epl", risk)?;
+    let service = start_service(&paths)?;
+    let a = finished(&paths, &a.id)?;
+    let b = finished(&paths, &b.id)?;
+    let mixed = finished(&paths, &mixed.id)?;
+    let cancel = finished(&paths, &cancel.id)?;
+    let altered = finished(&paths, &altered.id)?;
+    assert_eq!(b.state, JobState::Saved);
+    for j in [&a, &cancel, &mixed, &altered] {
+        assert!(j.requires_diagnostics_v4());
+        assert_eq!(j.lifecycle.hold, Some(HoldReason::Approval));
+        assert!(j.output_files.is_empty() && !j.destination()?.exists() && !j.staging()?.exists());
+    }
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 1);
+    drop(service);
+    let _restarted = start_service(&paths)?;
+    let detail = |job: &JobRecord| store.job_report(&job.id, job.lifecycle.revision);
+    assert_eq!(store.job(&a.id)?, a);
+    assert_eq!(
+        a.review_preview(&paths, temp.path().join("preview"))?
+            .pages
+            .len(),
+        1
+    );
+    let approve = |j: &JobRecord, consent| -> Result<JobRecord> {
+        ipc::request(
+            &paths,
+            Request::DecideV2 {
+                id: j.id.clone(),
+                revision: j.lifecycle.revision,
+                report_id: detail(j)?.report_id,
+                consent,
+            },
+        )?
+        .decode()
+    };
+    assert_eq!(detail(&a)?.required_consent(), Consent::DamagedBarcodes);
+    assert_eq!(
+        detail(&mixed)?.required_consent(),
+        Consent::MissingAndDamagedBarcodes
+    );
+    assert_eq!(
+        a.lifecycle
+            .report
+            .as_ref()
+            .unwrap()
+            .quality
+            .unwrap()
+            .affected_pages,
+        1
+    );
+    for j in [&a, &mixed] {
+        assert!(approve(j, Consent::Warnings).is_err());
+        assert!(approve(j, Consent::MissingBarcodes).is_err());
+        assert!(store
+            .decide(&j.id, j.lifecycle.revision, Decision::Approve)
+            .is_err());
+    }
+    assert!(approve(&mixed, Consent::DamagedBarcodes).is_err());
+    let (source, _) = altered.label_input(&paths)?.unwrap();
+    fs::write(source, clean)?;
+    assert!(approve(&altered, Consent::DamagedBarcodes).is_err());
+    store.decide(&cancel.id, cancel.lifecycle.revision, Decision::Cancel)?;
+    assert!(approve(&cancel, Consent::DamagedBarcodes).is_err());
+    for (job, consent) in [
+        (&a, Consent::DamagedBarcodes),
+        (&mixed, Consent::MissingAndDamagedBarcodes),
+    ] {
+        approve(job, consent)?;
+        assert!(approve(job, consent).is_err());
+        let saved = finished(&paths, &job.id)?;
+        assert_eq!(saved.state, JobState::Saved, "{saved:?}");
+        assert_eq!(saved.lifecycle.decisions.len(), 1);
+        let proof = saved.lifecycle.confirmation.unwrap();
+        assert_eq!((proof.consent, proof.policy_version), (consent, 4));
+    }
+    assert_eq!(fs::read_dir(&settings.output_dir)?.count(), 3);
+    assert_eq!(store.job(&cancel.id)?.state, JobState::Cancelled);
+    assert!(store.job(&altered.id)?.output_files.is_empty());
     Ok(())
 }

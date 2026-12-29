@@ -6,16 +6,21 @@ under one application name. The system print dialog still lists **Labelize Print
 
 ## Upgrading a Studio workspace and print history
 
-This build uses database schema 4. Before upgrading, finish active
+This build uses database schema 5. Before upgrading, finish active
 exports, quit all old Studio windows and stop the old background process.
 The local control socket is versioned so an old service cannot silently
 ignore new print settings. The explicit `stop` command can still ask a
 previous service to shut down when idle.
 
-Schema 4 keeps earlier per-page reports and their original delivery receipts.
-New printer-language exports require version 3 job diagnostics. Ordinary
-approval and earlier missing-barcode approvals cannot authorize a new export.
-The control socket uses `labelize-v4`.
+Schema 5 preserves older jobs, per-page reports, engine pins and delivery
+receipts. New printer-language exports and explicit retries with the current
+engine require version 4 job diagnostics. If you roll the engine back, you
+can still edit and preview compatible files. New command exports wait for
+an engine with the required checks. Restoring the original engine lets
+existing jobs resume under their own policy.
+
+The control socket uses `labelize-v5`. A fresh export requires a new
+decision for any missing or damaged barcodes.
 The independent engine remains on protocol 1. Older applications cannot
 open an upgraded database. After new jobs have been accepted, keep the
 current profile and use a compatible application to recover it. Restoring
@@ -26,7 +31,7 @@ packages. Allow room for a complete database backup. If an old worker,
 installation lock or insufficient free space prevents migration, resolve that
 condition and reopen Studio.
 
-On first use Studio takes an exclusive ownership lock, copies a schema 1, 2 or 3
+On first use Studio takes an exclusive ownership lock, copies a schema 1, 2, 3 or 4
 database including committed WAL data into a new
 `printer-v<previous-schema>-<uuid>.sqlite3` file and checks the copy before
 applying a transaction. If the upgrade fails, the original database stays at

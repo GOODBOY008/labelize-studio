@@ -139,6 +139,9 @@ enum Action {
         /// Explicitly accept missing barcode symbols on this specific job.
         #[arg(long)]
         accept_missing_barcodes: bool,
+        /// Accept affected symbols that may not scan on this job only.
+        #[arg(long)]
+        accept_damaged_barcodes: bool,
     },
     Cancel {
         id: String,
@@ -359,6 +362,7 @@ fn run() -> Result<()> {
             id,
             revision,
             accept_missing_barcodes,
+            accept_damaged_barcodes,
         } => {
             use labelize_printer_core::approval::Consent;
             let store = Store::open(paths.clone())?;
@@ -367,18 +371,29 @@ fn run() -> Result<()> {
                 current.lifecycle.revision == revision,
                 "This job changed. Refresh its details"
             );
-            if current.requires_diagnostics_v3() && current.lifecycle.version == 4 {
+            if current.requires_diagnostics_v3() && matches!(current.lifecycle.version, 4 | 5) {
                 let report = store.job_report(&id, revision)?;
                 let required = report.required_consent();
-                if required == Consent::MissingBarcodes && !accept_missing_barcodes {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                    bail!("Missing barcode symbols. Review these pages and explicitly approve with --accept-missing-barcodes");
-                }
-                let consent = if accept_missing_barcodes {
-                    Consent::MissingBarcodes
-                } else {
-                    Consent::Warnings
+                let consent = match (accept_missing_barcodes, accept_damaged_barcodes) {
+                    (true, true) => Consent::MissingAndDamagedBarcodes,
+                    (true, false) => Consent::MissingBarcodes,
+                    (false, true) => Consent::DamagedBarcodes,
+                    (false, false) => Consent::Warnings,
                 };
+                if consent != required {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    let flags = match required {
+                        Consent::MissingAndDamagedBarcodes => {
+                            "--accept-missing-barcodes --accept-damaged-barcodes"
+                        }
+                        Consent::MissingBarcodes => "--accept-missing-barcodes",
+                        Consent::DamagedBarcodes => "--accept-damaged-barcodes",
+                        _ => bail!(
+                            "No matching barcode risk. Review this job without barcode overrides."
+                        ),
+                    };
+                    bail!("Barcode risk. Check this report and explicitly accept the indicated risks with {flags}");
+                }
                 (
                     Request::DecideV2 {
                         id,
@@ -902,6 +917,9 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         }
         Request::SubmitZpl { path, title } => {
             serde_json::to_value(store.import_zpl(&path, &title, "local-zpl")?)?
+        }
+        Request::SubmitDocumentV4 { submission } => {
+            serde_json::to_value(store.accept_v4(&submission)?)?
         }
         Request::SubmitDocumentV3 { submission } => {
             serde_json::to_value(store.accept_v3(&submission)?)?

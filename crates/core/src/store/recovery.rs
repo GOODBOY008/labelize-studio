@@ -79,7 +79,7 @@ impl Store {
             self.selected_engine.clone()
         };
         // A manual retry opts into the current host's delivery protections.
-        job.lifecycle.version = 4;
+        job.reset_protocol();
         job.lifecycle.approval = None;
         job.lifecycle.report = None;
         job.lifecycle.problem = None;
@@ -129,11 +129,9 @@ impl Store {
                 );
                 ensure!(
                     !job.requires_diagnostics_v3()
-                        || job
-                            .engine
-                            .as_ref()
-                            .is_none_or(|e| e.supports_diagnostics_v3()),
-                    "Retry with a current engine that supports version 3 diagnostics"
+                        || job.engine.as_ref().is_none_or(|e| job.accepts_engine(e)),
+                    "Retry with an engine supporting version {} diagnostics",
+                    job.report_generation()
                 );
                 job.verify_input(&self.paths)?;
                 job.check_target()?;
