@@ -142,6 +142,15 @@ If the fixed sheet is smaller but the content fits, Studio shows both sizes and 
 
 In a Studio build with v3 diagnostics, a ZPL PDF417 field that cannot fit its requested rows and columns is flagged on every affected copy. If other visible content remains on each affected page, Studio can show the result. Only **Export with missing barcodes** allows that export. If any affected page would be blank, Studio stops the entire job. Earlier Studio hosts paired with engine 1.16.2 or 1.16.3 reject either case. Check the affected pages and adjust the data or dimensions. For example, change `^B7N,5,2,3,3,Y` to `^B7N,5,2,,,Y` for automatic sizing. Confirm the page count and scan a sample before sending the corrected job.
 
+With version 4 diagnostics, Studio checks the final printed dots when you
+preview or export printer commands, including filled templates. If another
+mark covers the bars, the review lists each affected page and copy, the
+printer element and the affected region. Check the original label and
+adjust its layout, or choose **Accept scan risk and export** for this job.
+A mark inside a quiet zone or a missing caption calls for ordinary review.
+If the batch also contains missing barcodes, confirm both risks together.
+Unattended jobs wait for your decision while later jobs continue.
+
 **Jobs → Needs attention** lists paused jobs independently of recent activity. Check the affected pages and dimensions, preview again, then accept the warning for that output or cancel the job. A missing engine requires an update or restoration. A truncated binary field cannot be approved.
 
 | Shortcut | Action |

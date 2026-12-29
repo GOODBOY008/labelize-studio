@@ -2607,15 +2607,21 @@ impl Render for Studio {
             .and_then(|i| i.pages.get(self.page));
         let missing = page_facts.is_some_and(|p| p.summary.outside_barcodes > 0)
             || integrity.is_some_and(|i| !i.omissions.is_empty());
-        let info_only =
-            !missing && page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
+        let quality = analysis
+            .and_then(|r| r.quality.as_ref())
+            .and_then(|q| q.pages.get(self.page));
+        let high_risk = missing || quality.is_some_and(|q| q.damaged_barcodes > 0);
+        let additional = quality.is_some_and(|q| !q.findings.is_empty());
+        let info_only = !high_risk
+            && !additional
+            && page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
         let print_warnings = if let Some(page) = page_facts {
             let mut details = Vec::new();
-            if integrity.is_none() {
+            if quality.is_none() {
                 details.push(self.t(Text::ReportLegacy).to_owned());
             }
-            if missing || page.summary.affected_pages > 0 {
-                details.push(self.language.page_report(page, integrity, None));
+            if high_risk || additional || page.summary.affected_pages > 0 {
+                details.push(self.language.page_report(page, integrity, quality));
             }
             (!details.is_empty()).then(|| details.join("\n"))
         } else {
@@ -2824,6 +2830,16 @@ impl Render for Studio {
                 .and_then(|r| r.pages.get(self.page))
                 .and_then(|p| p.omissions.first())
                 .map(|m| &m.bytes)
+                .or_else(|| {
+                    report
+                        .quality
+                        .as_ref()?
+                        .pages
+                        .get(self.page)?
+                        .findings
+                        .iter()
+                        .find_map(|f| f.bytes())
+                })
                 .or_else(|| page.findings.iter().find_map(|f| f.bytes.as_ref()))?;
             Some((range.start, report.input_sha256.clone()))
         });
@@ -2856,7 +2872,7 @@ impl Render for Studio {
                             .px_3()
                             .py_1()
                             .text_xs()
-                            .text_color(rgb(if self.preview_error.is_some() || missing {
+                            .text_color(rgb(if self.preview_error.is_some() || high_risk {
                                 0xa22a34
                             } else if info_only {
                                 ACCENT
@@ -2865,7 +2881,7 @@ impl Render for Studio {
                             } else {
                                 MUTED
                             }))
-                            .bg(rgb(if self.preview_error.is_some() || missing {
+                            .bg(rgb(if self.preview_error.is_some() || high_risk {
                                 0xfff0f0
                             } else if info_only {
                                 TINT

@@ -550,4 +550,110 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn quality_review_names_the_symbol_and_requires_the_matching_localized_action() -> Result<()> {
+        use labelize_printer_core::{engine::protocol::PaperMode, OutputFormat, Store};
+        let dir = tempfile::tempdir()?;
+        let paths = AppPaths::new(dir.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        let mut settings = Settings {
+            format: OutputFormat::Png,
+            output_dir: dir.path().join("result"),
+            width_mm: 60.,
+            height_mm: 40.,
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Fixed;
+        settings.job_policy.declared_copies = true;
+        let damaged = b"N\nB60,60,0,1,2,4,40,N,\"ABC123\"\nLO80,60,20,20\nP2\n";
+        let missing = b"N\nB550,60,0,1,2,4,40,N,\"ABC123\"\nP1\n";
+        let quiet = b"N\nB60,60,0,1,2,4,40,N,\"ABC123\"\nLO262,60,1,10\nP1\n";
+        let approximate = b"N\nb20,20,Q,m1,\"ABC123\"\nP1\n";
+        for (source, consent, english, chinese) in [
+            (
+                damaged.to_vec(),
+                Consent::DamagedBarcodes,
+                "may not scan",
+                "可能无法扫码",
+            ),
+            (
+                [damaged.as_slice(), missing].concat(),
+                Consent::MissingAndDamagedBarcodes,
+                "may not scan",
+                "可能无法扫码",
+            ),
+            (quiet.to_vec(), Consent::Warnings, "clear margin", "静区"),
+            (
+                approximate.to_vec(),
+                Consent::Warnings,
+                "Model 1",
+                "Model 1",
+            ),
+        ] {
+            let view = preview(
+                &paths,
+                source.clone(),
+                DocumentKind::Epl,
+                settings.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            let report = view.analysis.as_ref().unwrap();
+            assert_eq!(report.version, 4);
+            assert_eq!(report.required_consent(), consent);
+            let span = report.quality.as_ref().unwrap().pages[0].findings[0]
+                .bytes()
+                .unwrap();
+            assert_eq!(span.start, 2);
+            let (_, action) = crate::ui::review_labels(consent);
+            for &locale in crate::i18n::Language::ALL {
+                let text = locale.job_report(report);
+                let zh = locale.locale() == "zh-CN";
+                assert!(
+                    !text.contains("ABC123")
+                        && !text.contains("%{")
+                        && text.contains(if zh { chinese } else { english }),
+                    "{text}"
+                );
+                assert!(text.contains("[2, "));
+                if consent.accepts_damage() {
+                    assert!(text.contains("20 × 20") && text.contains("Code 128"));
+                    assert!(
+                        text.contains(if zh { "第 2 份" } else { "Copy 2" }),
+                        "{text}"
+                    );
+                    assert_ne!(
+                        locale.text(action),
+                        locale.text(crate::i18n::Text::AcceptWarning)
+                    );
+                    assert!(locale
+                        .text(action)
+                        .contains(if zh { "风险" } else { "risk" }));
+                }
+            }
+            settings.job_policy.clock_unix_ms = report.profile.policy.clock_unix_ms;
+            let export = preflight(
+                &paths,
+                ExportInput::Source {
+                    bytes: source,
+                    preview_engine: Some(view.engine.clone()),
+                },
+                DocumentKind::Epl,
+                settings.clone(),
+                "Check".into(),
+            )?;
+            assert_eq!(export.report.as_ref().unwrap().report_id, report.report_id);
+            // A canceled preflight never stages a submission. No report is
+            // allowed to use another category of consent.
+            if consent.accepts_damage() {
+                assert!(export.submit(&paths, Consent::Warnings).is_err());
+            } else {
+                drop(export);
+            }
+            assert!(store.jobs(10)?.is_empty());
+            assert!(!settings.output_dir.exists());
+        }
+        Ok(())
+    }
 }
