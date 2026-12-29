@@ -132,7 +132,11 @@ fn cargo_test_profile(caller: &Path) -> Option<&Path> {
         || !unit.ends_with(hash)
         || !matches!(
             package.file_name()?.to_str()?,
-            "labelize-printer-core" | "labelize-studio-engine" | "labelize-printer"
+            "labelize-printer-core"
+                | "labelize-printer-daemon"
+                | "labelize-printer-updater"
+                | "labelize-studio-engine"
+                | "labelize-printer"
         )
         || !build.ends_with("build")
     {
@@ -1039,7 +1043,12 @@ mod artifact_tests {
         let harness = out.join(format!("delivery-{unit}"));
         assert_eq!(bundled_binary_for(&harness)?, engine);
         assert_eq!(bundled_binary_for(&harness.with_extension("exe"))?, engine);
-        for package in ["labelize-studio-engine", "labelize-printer"] {
+        for package in [
+            "labelize-printer-daemon",
+            "labelize-printer-updater",
+            "labelize-studio-engine",
+            "labelize-printer",
+        ] {
             let test = profile.join(format!("build/{package}/{unit}/out/designer-{unit}"));
             assert_eq!(bundled_binary_for(&test)?, engine);
         }
@@ -1058,6 +1067,8 @@ mod artifact_tests {
                 "build/labelize-studio-engine/{unit}/bin/designer-{unit}"
             )),
             profile.join("build/labelize-studio-engine/bad/out/designer-bad"),
+            profile
+                .join("build/labelize-printer-daemon/zzzzzzzzzzzzzzzz/out/test-zzzzzzzzzzzzzzzz"),
             profile.join("bin/labelize-printer"),
         ] {
             assert!(bundled_binary_for(&other).is_err(), "{other:?}");
