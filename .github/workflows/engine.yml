@@ -193,8 +193,42 @@ jobs:
           path: dist/engine/*
           if-no-files-found: error
 
+  compatibility:
+    needs: [discover, linux]
+    if: github.event_name != 'pull_request' && needs.discover.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 773864807553f70583c799c880f69248692c42fe
+          path: previous-v3
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: engine-package-linux-x64
+          path: candidate
+      - name: Build the pinned v3 host and its original engine
+        working-directory: previous-v3
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo build --locked -p labelize-printer-daemon -p labelize-studio-engine
+      - name: Check the candidate with the shipped 0.6.1 daemon and the v3 host
+        run: |
+          curl -fsSL --retry 3 -o previous.deb https://github.com/GOODBOY008/labelize-studio/releases/download/v0.6.1/labelize-studio_0.6.1_amd64.deb
+          echo 'b13b3ede6c1457015bb62024df12f7e4ed012f7cc6249abdfdd8d53b26c8982c  previous.deb' | sha256sum -c -
+          dpkg-deb -x previous.deb shipped
+          old="$(find shipped -type f -name labelize-printer-daemon -print -quit)"
+          test -n "$old"
+          tar -C candidate -xzf candidate/labelize-studio-engine-x86_64-unknown-linux-gnu.tar.gz labelize-studio-engine
+          python3 scripts/engine/compatibility.py --candidate candidate/labelize-studio-engine \
+            --bundled "$(dirname "$old")" --bundled previous-v3/target/debug
+
   publish:
-    needs: [discover, validate]
+    needs: [discover, validate, compatibility]
     if: github.repository == 'GOODBOY008/labelize-studio' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
