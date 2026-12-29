@@ -150,16 +150,52 @@ def review_raw(settings, work, config, cli):
         cli('approve', held['id'], '--revision', str(held['lifecycle']['revision']),
             '--accept-missing-barcodes')
 
-        def finished():
-            task = cli('job', held['id'])
+        def finished(task_id):
+            task = cli('job', task_id)
             return task if task['state'] in ('saved', 'failed', 'held') else None
-        result = eventually(finished)
+        result = eventually(lambda: finished(held['id']))
         assert result['state'] == 'saved' and len(result['output_files']) == 2, result
         assert result['lifecycle']['confirmation']['consent'] == 'missing_barcodes'
         ref = pathlib.Path(saved['output_files'][0]).read_bytes()
         assert struct.unpack('>II', ref[16:24]) == (480, 320)
         assert all(pathlib.Path(path).read_bytes() == ref for path in result['output_files'])
         print('PASS RAW ZPL missing barcode waits, next job saves, explicit consent releases both pages')
+
+        # One RAW submission can require both kinds of explicit consent. Count
+        # physical copies independently and keep later jobs moving.
+        damaged = (b'^XA^PW480^LL320^FO60,60^BY2^BCN,40,N,N,N^FDABC123^FS'
+                   b'^FO80,60^GB20,20,20^FS^PQ2^XZ')
+        before = set(output.iterdir())
+        mixed = submit(damaged + missing)
+        assert mixed['state'] == 'held' and not mixed['output_files']
+        assert set(output.iterdir()) == before
+        report = cli('job', mixed['id'], '--report')
+        quality = report['quality']
+        assert (quality['damaged_barcodes'], quality['missing_barcodes']) == (2, 1)
+        assert [(p['copy'], p['copies'], p['damaged_barcodes']) for p in quality['pages']] == [
+            (1, 2, 1), (2, 2, 1), (1, 1, 0)]
+        assert submit(clean)['state'] == 'saved'
+        control = set(output.iterdir())
+        assert len(control - before) == 1
+        approve = ('approve', mixed['id'], '--revision', str(mixed['lifecycle']['revision']))
+        accept = ('--accept-missing-barcodes', '--accept-damaged-barcodes')
+        for args in [(), (accept[0],), (accept[1],)]:
+            try:
+                cli(*approve, *args)
+            except RuntimeError as error:
+                assert all(flag in str(error) for flag in accept), error
+            else:
+                raise AssertionError('Incomplete consent accepted for a mixed-risk job')
+            assert cli('job', mixed['id']) == mixed and set(output.iterdir()) == control
+        cli(*approve, *accept)
+        delivered = eventually(lambda: finished(mixed['id']))
+        assert delivered['state'] == 'saved' and len(delivered['output_files']) == 3
+        proof = delivered['lifecycle']['confirmation']
+        assert proof['report_id'] == report['report_id'] and proof['consent'] == 'missing_and_damaged_barcodes'
+        first, second, last = (pathlib.Path(p).read_bytes() for p in delivered['output_files'])
+        assert first == second and first != last and last == ref
+        assert len(set(output.iterdir()) - control) == 1
+        print('PASS RAW mixed barcode risks require both decisions and publish one three-page batch')
     finally:
         config.write_text(json.dumps(settings))
         cli('settings', '--file', str(config))
