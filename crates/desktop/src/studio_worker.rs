@@ -654,6 +654,25 @@ mod tests {
             assert!(store.jobs(10)?.is_empty());
             assert!(!settings.output_dir.exists());
         }
+        let prefix = b"N\nb315,165,Q,m1,\"EARLIER\"\n";
+        let mixed = [prefix.as_slice(), &damaged[2..]].concat();
+        let view = preview(
+            &paths,
+            mixed,
+            DocumentKind::Epl,
+            settings,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let report = view.analysis.as_ref().unwrap();
+        assert_eq!(report.required_consent(), Consent::DamagedBarcodes);
+        for page in 0..2 {
+            assert_eq!(
+                crate::studio::review_offset(report, page),
+                Some(prefix.len())
+            );
+        }
+        assert_eq!(crate::studio::review_offset(report, 2), None);
         Ok(())
     }
 }
