@@ -77,8 +77,14 @@ impl DesignObject {
 
 impl DesignDocument {
     pub fn portable_version(&self) -> u32 {
-        if !self.printer_profiles.is_empty() {
+        if self
+            .printer_profiles
+            .values()
+            .any(|profile| profile.epl_gap_dots != 0)
+        {
             TEMPLATE_VERSION
+        } else if !self.printer_profiles.is_empty() {
+            4
         } else if self.objects.iter().any(|o| o.variable)
             || !self.samples.is_empty()
             || !self.printer_font.is_empty()
@@ -146,6 +152,10 @@ impl DesignDocument {
         );
         for (&language, profile) in &self.printer_profiles {
             profile.validate(language)?;
+            ensure!(
+                self.version >= 5 || profile.epl_gap_dots == 0,
+                "An explicit EPL gap requires a version 5 design"
+            );
         }
         ensure!(
             self.version >= 3 || self.portable_version() == 2,

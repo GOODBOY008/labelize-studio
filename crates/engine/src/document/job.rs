@@ -121,6 +121,10 @@ pub(super) fn pdf(job: &PreparedJob, settings: &Settings) -> Result<Vec<u8>> {
 }
 
 pub fn render_job(request: &JobRequest) -> Result<JobReply> {
+    ensure!(
+        !request.policy.declared_copies && !request.settings.job_policy.declared_copies,
+        "Declared copies require version 3 diagnostics"
+    );
     let input = read_input(&request.input)?;
     let settings = &request.settings;
     if request.output == JobOutput::VectorPdf {

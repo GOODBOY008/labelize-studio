@@ -10,6 +10,7 @@ pub const PROTOCOL: u32 = 1;
 pub const JOB_CAPABILITIES: &[&str] = &["job_media_v1", "job_diagnostics_v1"];
 pub const DIAGNOSTICS_V2: &str = "job_diagnostics_v2";
 pub const DIAGNOSTICS_V3: &str = "job_diagnostics_v3";
+pub const DECLARED_COPIES: &str = "job_declared_copies_v1";
 pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
 mod integrity;
 pub use integrity::*;
@@ -55,10 +56,18 @@ impl Identity {
     }
     // Job reports and filling a template without a legacy render are separate
     // operations. Earlier v3 adapters only provide the former.
+    pub fn supports_declared_copies(&self) -> bool {
+        self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == DECLARED_COPIES)
+    }
     pub fn supports_template_binding(&self) -> bool {
         self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.capabilities.iter().any(|c| c == DECLARED_COPIES)
+                || self.supports_diagnostics_v3(),
+            "Declared copies require version 3 diagnostics"
+        );
         ensure!(
             !self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
                 || self.supports_diagnostics_v3(),

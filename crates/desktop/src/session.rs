@@ -17,7 +17,7 @@ use std::{
 };
 
 /// First nine fields retain their version-1 order for existing local drafts.
-pub const DESIGN_FIELD_COUNT: usize = 18;
+pub const DESIGN_FIELD_COUNT: usize = 19;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -308,7 +308,7 @@ impl SessionStore {
                         .is_some_and(|d| index < d.objects.len())
                 });
                 ensure!(
-                    [0, 9, 17, DESIGN_FIELD_COUNT].contains(&draft.fields.len()),
+                    [0, 9, 17, 18, DESIGN_FIELD_COUNT].contains(&draft.fields.len()),
                     "Invalid draft fields"
                 );
                 draft.zoom = draft
@@ -362,6 +362,7 @@ mod tests {
                 PrinterProfile {
                     font: "TSS24.BF2".into(),
                     encoding: TemplateEncoding::Utf8,
+                    ..Default::default()
                 },
             )
             .unwrap();

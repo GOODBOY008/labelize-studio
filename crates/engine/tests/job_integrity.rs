@@ -32,6 +32,7 @@ fn fixture(base: &Path) -> Result<(Client, JobRequestV2)> {
             job_policy: JobPolicy {
                 paper: PaperMode::Fixed,
                 clock_unix_ms: Some(0),
+                declared_copies: false,
             },
             ..Default::default()
         },

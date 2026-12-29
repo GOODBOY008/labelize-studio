@@ -5,6 +5,7 @@ No installer, system printer, login service, external network or third-party
 Python module is used. All documents and profiles are disposable.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -87,11 +88,11 @@ class Host:
         status = self.read("history")
         assert not status["raw_listening"] and not status["platform"]["ipp_running"]
 
-    def deliver(self, name, data, expected, paper="fixed", language="epl"):
+    def deliver(self, name, data, expected, paper="fixed", language="epl", *, declared=False):
         path = self.base / (name + "." + language)
         path.write_bytes(data)
         cmd = self.run("submit", path, "--format", self.config["format"], "--paper", paper,
-                       "--title", name, "--wait")
+                       "--title", name, "--wait", *(["--declared-copies"] if declared else []))
         tasks = [j for j in self.read("history")["jobs"] if j["title"] == name]
         assert len(tasks) == 1, (name, tasks, cmd.stderr)
         job = tasks[0]
@@ -304,7 +305,8 @@ def check_host(host):
     print("PASS PDF417 capacity failure is not approvable, corrected job saves all four pages")
 
 
-def compare_capture(host, labelize):
+@contextmanager
+def capture(host, labelize, *, declared=False):
     # Keep both listener addresses on loopback, even on shared CI hosts.
     with socket.socket() as a, socket.socket() as b:
         for sock in (a, b):
@@ -328,25 +330,37 @@ def compare_capture(host, labelize):
     assert version == host.identity["labelize_version"], "Capture and Studio SDK versions differ"
     server = subprocess.Popen([labelize, "serve", "--host", "127.0.0.1",
                                "--port", str(http), "--printer-port", str(tcp),
-                               "--printer-width", "60", "--printer-height", "40"],
+                               "--printer-width", "60", "--printer-height", "40",
+                               *(["--printer-declared-copies"] if declared else [])],
                               stdout=subprocess.DEVNULL)
     try:
         assert eventually(online)["labels"] == []
-        total = 0
+        def send(data, count):
+            total = len(json.loads(request())["labels"]) + count
+            with socket.create_connection(("127.0.0.1", tcp), timeout=5) as stream:
+                stream.sendall(data)
+
+            def complete():
+                entries = json.loads(request())["labels"]
+                assert len(entries) <= total, entries
+                return entries if len(entries) == total else None
+
+            return list(reversed(eventually(complete)[:count]))
+
+        yield send, request
+    finally:
+        server.terminate()
+        server.wait(timeout=15)
+
+
+def compare_capture(host, labelize):
+    with capture(host, labelize) as (send, request):
         for language, data in SAMPLES.items():
             reply, files = host.analyze(data, language, "render")
             assert reply["status"] == "ready", reply
             pages = reply["report"]["pages"]
             assert len(pages) == len(files) == (2 if language in ("epl", "zpl") else 1)
-            with socket.create_connection(("127.0.0.1", tcp), timeout=5) as stream:
-                stream.sendall(data)
-            total += len(files)
-
-            def complete():
-                entries = json.loads(request())["labels"]
-                return entries if len(entries) >= total else None
-
-            entries = list(reversed(eventually(complete)[:len(files)]))
+            entries = send(data, len(files))
             for entry, page, png in zip(entries, pages, files):
                 assert entry["language"] == language and entry["analysis"] == dict(version=2, **page)
                 assert request(f"/{entry['id']}/image") == png
@@ -356,9 +370,6 @@ def compare_capture(host, labelize):
             if language == "zpl":
                 assert [p["copy"] for p in pages] == [1, 2]
             print("PASS D01/D11", language, [size(png) for png in files])
-    finally:
-        server.terminate()
-        server.wait(timeout=15)
 
 
 def snapshot(database, version):

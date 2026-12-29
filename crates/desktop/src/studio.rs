@@ -420,6 +420,11 @@ impl Studio {
                 .as_ref()
                 .map(|d| d.printer_profile(self.template_language).font)
                 .unwrap_or_default(),
+            self.design
+                .as_ref()
+                .map(|d| d.printer_profile(TemplateLanguage::Epl).epl_gap_dots)
+                .unwrap_or_default()
+                .to_string(),
         ]
     }
     fn form_changed(&self, cx: &App) -> bool {
@@ -533,8 +538,17 @@ impl Studio {
                     .context("Image threshold must be 0–255")?;
             }
             let mut profile = next.printer_profile(self.template_language);
-            if profile.font != self.fields[17].read(cx).value().as_str() {
-                profile.font = self.fields[17].read(cx).value().to_string();
+            let previous = profile.clone();
+            profile.font = self.fields[17].read(cx).value().to_string();
+            if self.template_language == TemplateLanguage::Epl {
+                profile.epl_gap_dots = self.fields[18]
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse()
+                    .context(self.t(Text::InvalidGap))?;
+            }
+            if profile != previous {
                 next.set_printer_profile(self.template_language, profile)?;
             }
             self.read_samples(&mut next, cx);
@@ -1805,6 +1819,26 @@ impl Studio {
                 ),
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(self.t(help)));
+        if self.kind != DocumentKind::Zpl {
+            let active = self.options.job_policy.declared_copies;
+            controls = controls.child(
+                segments().children(
+                    [(false, Text::SingleLabel), (true, Text::DeclaredCopies)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (enabled, key))| {
+                            segment(("copy-mode", i), self.t(key), active == enabled)
+                                .small()
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if s.options.job_policy.declared_copies != enabled {
+                                        s.options.job_policy.declared_copies = enabled;
+                                        s.render_options_changed(cx);
+                                    }
+                                }))
+                        }),
+                ),
+            );
+        }
         if let Some(page) = self
             .fresh_preview()
             .and_then(|p| p.report.as_ref())

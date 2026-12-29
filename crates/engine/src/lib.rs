@@ -23,10 +23,11 @@ pub fn identity() -> Identity {
                 &engine::protocol::DIAGNOSTICS_V2,
                 &engine::protocol::DIAGNOSTICS_V3,
                 &engine::protocol::BIND_TEMPLATE_V3,
+                &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
             .collect(),
-        design_versions: (1..=4).collect(),
+        design_versions: (1..=design::TEMPLATE_VERSION).collect(),
     }
 }
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {

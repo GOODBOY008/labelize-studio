@@ -1,8 +1,45 @@
 # Acceptance record
 
-Updated 2026-12-28. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-29. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
+
+## Native templates, output integrity and copies (development checks, 2026-12-29)
+
+Built the host and independent engine from source on macOS arm64 against
+the [Labelize candidate](https://github.com/GOODBOY008/labelize/pull/250).
+All runs used disposable profiles and loopback listeners. No physical
+printer or system queue was installed.
+
+- [Template tests](../crates/engine/tests/print_templates.rs) checked 336
+  supported object placements and independently decoded 200 filled fields
+  across five languages at 8 and 12 dots/mm. The position check allows one
+  dot for DPL's metric coordinates. Previous templates retained their fixed
+  bytes. A separate 60-case sample compared ink bounds and scans in design
+  previews and filled jobs. All matched exactly.
+- Six bottom-edge ZPL retail examples retained their full height. Explicit
+  EPL gap stock produced 480 × 320 and 720 × 480 for 60 × 40 mm designs
+  with 100 × 60 mm fallback paper. Continuous stock kept its warning. A
+  one-column PDF417 template rejected the mixed-case record during binding
+  and identified its field.
+- [Delivery checks](../scripts/test/native-contract.py) exercised middle-page
+  and same-page CPCL omissions in raster and vector PNG/PDF. All eight bad
+  jobs left the output directory unchanged and all eight corrected jobs
+  delivered the expected pages and scans. The real daemon and TCP receiver
+  agreed on expanded page counts and pixels for all five languages.
+  Rolling back to engine 1.16.3 r1 held the opt-in copy job while the next
+  compatible job saved normally.
+
+The [desktop smoke test](../scripts/test/desktop-smoke.py) opened one
+384 × 256 page for both a new EPL file and a recent path without a draft,
+one 800 × 480 page for its old draft, and four 384 × 256 pages for a
+draft that requested `P2,2`. The preview left the printer service idle.
+
+Run `python3 scripts/test/native-contract.py --bin-dir target/debug` after
+building the daemon and engine. Pass `--labelize /path/to/labelize --decode`
+to compare a matching TCP server and independently open and scan files with
+Pillow, pypdfium2 and zxing-cpp. Pass `--previous-engine /path/to/binary`
+for the rollback check with an older v3 engine.
 
 ## Job integrity v3 (development checks, 2026-12-28)
 

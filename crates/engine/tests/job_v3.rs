@@ -35,6 +35,7 @@ fn fixture(root: &Path, data: &[u8]) -> Result<(Client, JobRequestV2)> {
                 job_policy: JobPolicy {
                     paper: PaperMode::Fixed,
                     clock_unix_ms: Some(0),
+                    declared_copies: false,
                 },
                 ..Default::default()
             },
@@ -241,5 +242,67 @@ fn reject_missing_or_inconsistent_evidence_even_if_rehashed() -> Result<()> {
     assert!(legacy
         .validate_for(Diagnostics::V3, &req, &client.identity, &bytes)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn declared_copies_require_a_capable_engine_and_fresh_decision() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = b"N\nq384\nQ256,24\nLO16,16,80,24\nP2,2\n";
+    let (mut client, mut req) = fixture(root.path(), data)?;
+    req.kind = DocumentKind::Epl;
+    req.settings.job_policy.paper = PaperMode::Follow;
+    let ordinary = client.job_v3(&req, None)?;
+    let old = ordinary.report()?;
+    assert_eq!(old.pages.len(), 1);
+    let json = serde_json::to_string(&req.settings.job_policy)?;
+    assert!(!json.contains("declared_copies"));
+    req.settings.job_policy.declared_copies = true;
+    let expanded = client.job_v3(&req, None)?;
+    let job = expanded.report()?;
+    assert_ne!(job.report_id, old.report_id);
+    assert_eq!(job.pages.len(), 4);
+    for (n, page) in job.pages.iter().enumerate() {
+        assert_eq!((page.format, page.copy, page.copies), (1, n + 1, 4));
+        assert_eq!((page.width, page.height), (384, 256));
+    }
+    req.output = JobOutput::Render;
+    req.expected_report_id = Some(old.report_id.clone());
+    assert!(matches!(
+        client.job_v3(&req, None)?,
+        JobReplyV2::Analyzed { .. }
+    ));
+    assert!(!req.directory.exists());
+    assert!(client.job_v2(&req, None).is_err());
+    client
+        .identity
+        .capabilities
+        .retain(|s| s != DECLARED_COPIES);
+    assert!(client.job_v3(&req, None).is_err());
+    assert!(!req.directory.exists());
+    Ok(())
+}
+
+#[test]
+fn cpcl_parameter_loss_is_rejected_before_any_prefix_is_rendered() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let page = "! 0 200 200 320 1\r\nTEXT 0 0 20 24 A\r\nPRINT\r\n";
+    let data =
+        format!("{page}! 0 200 200 320 1\r\nBARCODE 128 2 5 60 30 80 ABC123\r\nPRINT\r\n{page}");
+    let (client, mut req) = fixture(root.path(), data.as_bytes())?;
+    req.kind = DocumentKind::Cpcl;
+    for output in [JobOutput::Inspect, JobOutput::Preview, JobOutput::Render] {
+        req.output = output;
+        let JobReplyV2::Rejected { failure } = client.job_v3(&req, None)? else {
+            panic!("accepted incomplete output")
+        };
+        assert_eq!(failure.code, "job.invalid");
+        assert_eq!(failure.page, Some(2));
+        assert_eq!(
+            &data[failure.bytes.unwrap()],
+            "BARCODE 128 2 5 60 30 80 ABC123"
+        );
+        assert!(!req.directory.exists());
+    }
     Ok(())
 }

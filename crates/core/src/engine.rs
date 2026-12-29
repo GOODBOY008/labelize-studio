@@ -552,7 +552,11 @@ fn invoke(
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
-    } else if matches!(&operation, Operation::RenderJobV3 { .. }) {
+    } else if let Operation::RenderJobV3 { request } = &operation {
+        ensure!(
+            !request.settings.job_policy.declared_copies || identity.supports_declared_copies(),
+            "This engine cannot expand declared copies"
+        );
         ensure!(
             identity.supports_diagnostics_v3(),
             "This export requires version 3 diagnostics. Update or restore a compatible engine."
@@ -780,6 +784,7 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
             policy: protocol::JobPolicy {
                 paper: protocol::PaperMode::Follow,
                 clock_unix_ms: Some(0),
+                declared_copies: false,
             },
             output: protocol::JobOutput::Render,
             settings: crate::Settings::default(),
@@ -821,6 +826,7 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
                 job_policy: JobPolicy {
                     paper: PaperMode::Follow,
                     clock_unix_ms: Some(0),
+                    declared_copies: false,
                 },
                 ..Default::default()
             },
@@ -887,6 +893,26 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
                 matches!(check(&probe)?, JobReplyV2::Ready { .. }),
                 "Engine failed to render the reviewed copies"
             );
+            if identity.supports_declared_copies() {
+                probe.kind = crate::document::DocumentKind::Epl;
+                probe.directory = temp.path().join("copies");
+                probe.output = JobOutput::Inspect;
+                probe.expected_report_id = None;
+                probe.settings.job_policy.declared_copies = true;
+                atomic_write(&probe.input, b"N\nq96\nQ64,24\nLO4,4,12,12\nP2,2\n")?;
+                let reply = check(&probe)?;
+                let pages = &reply.report()?.pages;
+                ensure!(
+                    pages.len() == 4
+                        && pages.iter().enumerate().all(|(n, page)| (
+                            page.format,
+                            page.copy,
+                            page.copies
+                        ) == (1, n + 1, 4))
+                        && !probe.directory.try_exists()?,
+                    "Engine failed to verify declared quantities"
+                );
+            }
         }
     }
     Ok(identity)

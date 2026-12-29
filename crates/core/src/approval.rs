@@ -107,6 +107,10 @@ pub fn use_job_api(identity: &Identity, kind: DocumentKind, settings: &Settings)
         return Ok(false);
     }
     ensure!(
+        !settings.job_policy.declared_copies || identity.supports_declared_copies(),
+        "This document requests declared copies. Update or restore a compatible engine."
+    );
+    ensure!(
         identity.supports_jobs() || settings.job_policy.is_legacy(),
         "This paper mode requires a newer Labelize engine"
     );

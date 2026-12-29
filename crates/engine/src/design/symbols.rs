@@ -2,128 +2,90 @@ use super::*;
 use ab_glyph::FontRef;
 use image::imageops::{self, FilterType};
 use labelize::{
-    barcodes,
-    elements::{barcode_datamatrix::DatamatrixRatio, barcode_qr::QrErrorCorrectionLevel},
+    elements::{barcode_qr::QrErrorCorrectionLevel, field_orientation::FieldOrientation},
+    native::{Barcode, InkBox, Target},
 };
 
-fn digits(text: &str, lengths: &[usize]) -> Result<()> {
-    ensure!(
-        text.bytes().all(|b| b.is_ascii_digit()) && lengths.contains(&text.len()),
-        "Barcode requires only digits, with length {lengths:?}"
-    );
-    Ok(())
-}
-fn checked_gtin(text: &str, body_len: usize) -> Result<String> {
-    digits(text, &[body_len, body_len + 1])?;
-    let body = &text[..body_len];
-    let sum: u32 = body
-        .bytes()
-        .rev()
-        .enumerate()
-        .map(|(i, b)| u32::from(b - b'0') * if i % 2 == 0 { 3 } else { 1 })
-        .sum();
-    let check = b'0' + ((10 - sum % 10) % 10) as u8;
-    ensure!(
-        text.len() == body_len || text.as_bytes()[body_len] == check,
-        "Invalid check digit; expected {}",
-        check as char
-    );
-    Ok(format!("{body}{}", check as char))
+pub(super) fn barcode(o: &DesignObject) -> Result<Barcode> {
+    Ok(match o.kind {
+        ObjectKind::Code128 => Barcode::Code128,
+        ObjectKind::Code39 => Barcode::Code39,
+        ObjectKind::Ean13 => Barcode::Ean13,
+        ObjectKind::Ean8 => Barcode::Ean8,
+        ObjectKind::Upca => Barcode::Upca,
+        ObjectKind::Itf => Barcode::Itf,
+        ObjectKind::Qr => Barcode::Qr(match o.style.qr_ecc {
+            QrEcc::L => QrErrorCorrectionLevel::L,
+            QrEcc::M => QrErrorCorrectionLevel::M,
+            QrEcc::Q => QrErrorCorrectionLevel::Q,
+            QrEcc::H => QrErrorCorrectionLevel::H,
+        }),
+        ObjectKind::DataMatrix => Barcode::DataMatrix {
+            rectangular: o.style.matrix_shape != MatrixShape::Square,
+        },
+        ObjectKind::Pdf417 => Barcode::Pdf417 {
+            security: o.style.pdf417_security,
+            columns: o.style.pdf417_columns,
+        },
+        ObjectKind::Aztec => Barcode::Aztec,
+        _ => anyhow::bail!("Not a barcode object"),
+    })
 }
 
-pub(super) fn encode(o: &DesignObject) -> Result<(GrayImage, String)> {
-    let text = &o.text;
-    ensure!(!text.is_empty(), "Barcode data is empty");
-    let mut caption = text.clone();
-    let result = match o.kind {
-        ObjectKind::Code128 => {
-            ensure!(
-                text.is_ascii() && text.len() <= 512,
-                "Code 128 requires at most 512 ASCII bytes"
-            );
-            barcodes::code128::encode_auto(text, 1, 1)
-        }
-        ObjectKind::Code39 => {
-            ensure!(
-                text.len() <= 512
-                    && text.bytes().all(|b| b.is_ascii_uppercase()
-                        || b.is_ascii_digit()
-                        || b" -.$/+%".contains(&b)),
-                "Code 39 requires uppercase letters, digits, space or -.$/+%"
-            );
-            barcodes::code39::encode(text, 1, 3., 1)
-        }
-        ObjectKind::Ean13 => {
-            caption = checked_gtin(text, 12)?;
-            barcodes::ean13::encode(&caption, 1, 1).map(|s| s.image)
-        }
-        ObjectKind::Ean8 => {
-            caption = checked_gtin(text, 7)?;
-            barcodes::ean8::encode(&caption, 1, 1).map(|s| s.image)
-        }
-        ObjectKind::Upca => {
-            caption = checked_gtin(text, 11)?;
-            barcodes::upca::encode(&caption, 1, 1).map(|s| s.image)
-        }
-        ObjectKind::Itf => {
-            ensure!(
-                text.len() <= 512
-                    && text.len().is_multiple_of(2)
-                    && text.bytes().all(|b| b.is_ascii_digit()),
-                "ITF requires an even number of digits (at most 512)"
-            );
-            barcodes::twooffive::encode(text, 1, 3., 1, false)
-        }
-        ObjectKind::Qr => barcodes::qrcode::encode(
-            text,
-            1,
-            match o.style.qr_ecc {
-                QrEcc::L => QrErrorCorrectionLevel::L,
-                QrEcc::M => QrErrorCorrectionLevel::M,
-                QrEcc::Q => QrErrorCorrectionLevel::Q,
-                QrEcc::H => QrErrorCorrectionLevel::H,
-            },
-        ),
-        ObjectKind::DataMatrix => barcodes::datamatrix::encode_with_ratio(
-            text,
-            1,
-            0,
-            0,
-            Some(if o.style.matrix_shape == MatrixShape::Square {
-                DatamatrixRatio::Square
-            } else {
-                DatamatrixRatio::Rectangular
-            }),
-        ),
-        ObjectKind::Pdf417 => {
-            ensure!(
-                text.is_ascii(),
-                "PDF417 currently requires ASCII data; use QR or Data Matrix for UTF-8"
-            );
-            barcodes::pdf417::encode(
-                text,
-                3,
-                o.style.pdf417_security.into(),
-                o.style.pdf417_columns.into(),
-                0,
-                false,
-                1,
-            )
-        }
-        ObjectKind::Aztec => barcodes::aztec::encode(text, 1, 0),
-        _ => anyhow::bail!("Not a barcode object"),
+pub(super) fn orientation(o: &DesignObject) -> FieldOrientation {
+    match o.style.rotation {
+        90 => FieldOrientation::Rotated90,
+        180 => FieldOrientation::Rotated180,
+        270 => FieldOrientation::Rotated270,
+        _ => FieldOrientation::Normal,
     }
-    .map_err(anyhow::Error::msg)?;
-    let mut pixels = composite_white(&result);
-    if o.kind == ObjectKind::Qr {
-        // The engine includes four quiet modules. Apply the selected margin once.
-        pixels =
-            imageops::crop_imm(&pixels, 4, 4, pixels.width() - 8, pixels.height() - 8).to_image();
-    } else if !o.kind.is_matrix() {
-        // EAN/UPC includes guard extensions; data bars all share the first row.
-        pixels = imageops::crop_imm(&pixels, 0, 0, pixels.width(), 1).to_image();
+}
+
+/// Object alignment and layer order are editor choices. Device constraints
+/// and the corresponding printer command come from the same engine.
+pub(super) fn native_field(
+    o: &DesignObject,
+    lang: TemplateLanguage,
+    dpmm: i32,
+    page_height: u32,
+) -> Result<(SymbolLayout, labelize::native::Command)> {
+    let language =
+        labelize::Language::from_name(lang.extension()).context("Unknown printer language")?;
+    let target = Target::new(language, dpmm, page_height)?;
+    let spec = barcode(o)?;
+    let dots = |v: f64| (v * f64::from(dpmm)).round() as u32;
+    let (w, h) = (dots(o.width), dots(o.height));
+    let encoded = spec.encode(&o.text)?;
+    let mut symbol = layout_encoded(o, w, h, dpmm, &encoded)?;
+    let module = target.module(spec, symbol.module, o.style.module_mm == 0.)?;
+    if module != symbol.module {
+        let mut adjusted = o.clone();
+        adjusted.style.module_mm = f64::from(module) / f64::from(dpmm);
+        symbol = layout_encoded(&adjusted, w, h, dpmm, &encoded)?;
     }
-    Ok((pixels, caption))
+    let (left, top) = (symbol.x as u32, symbol.y as u32);
+    let width = symbol.source.width() * module;
+    let height = symbol.target_h;
+    let orientation = orientation(o);
+    let (dx, dy) = match o.style.rotation {
+        90 => (h.saturating_sub(top + height), left),
+        180 => (
+            w.saturating_sub(left + width),
+            h.saturating_sub(top + height),
+        ),
+        270 => (top, w.saturating_sub(left + width)),
+        _ => (left, top),
+    };
+    let ink = InkBox {
+        x: dots(o.x) + dx,
+        y: dots(o.y) + dy,
+        width,
+        height,
+        orientation,
+    };
+    let kind = encoded.for_target(target);
+    let command = target.barcode(kind, ink, module, o.style.background == Background::Black)?;
+    Ok((symbol, command))
 }
 
 pub(super) fn draw(
@@ -153,6 +115,7 @@ pub(super) fn draw(
 }
 
 pub(super) struct SymbolLayout {
+    pub resolved: Barcode,
     pub source: GrayImage,
     pub caption: String,
     pub module: u32,
@@ -165,9 +128,20 @@ pub(super) struct SymbolLayout {
 
 /// The two backends share module sizing, quiet zones, caption and alignment.
 pub(super) fn layout(o: &DesignObject, width: u32, height: u32, dpmm: i32) -> Result<SymbolLayout> {
-    let (source, caption) = encode(o)?;
+    layout_encoded(o, width, height, dpmm, &barcode(o)?.encode(&o.text)?)
+}
+
+fn layout_encoded(
+    o: &DesignObject,
+    width: u32,
+    height: u32,
+    dpmm: i32,
+    encoded: &labelize::native::Symbol,
+) -> Result<SymbolLayout> {
+    let source = composite_white(&encoded.modules);
+    let caption = encoded.caption.clone();
     let quiet = u32::from(if o.style.quiet_modules == 0 {
-        o.kind.minimum_quiet()
+        encoded.resolved.symmetric_quiet()
     } else {
         o.style.quiet_modules
     });
@@ -214,6 +188,7 @@ pub(super) fn layout(o: &DesignObject, width: u32, height: u32, dpmm: i32) -> Re
         0
     };
     Ok(SymbolLayout {
+        resolved: encoded.resolved,
         source,
         caption,
         module,
@@ -223,4 +198,16 @@ pub(super) fn layout(o: &DesignObject, width: u32, height: u32, dpmm: i32) -> Re
         text_height,
         text_y: available_h + gap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editor_hints_match_the_engine_without_linking_it_to_the_host() {
+        for kind in ObjectKind::BARCODES {
+            let spec = barcode(&DesignObject::new(kind)).unwrap();
+            assert_eq!(kind.minimum_quiet(), spec.symmetric_quiet(), "{kind:?}");
+        }
+    }
 }

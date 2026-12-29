@@ -87,6 +87,9 @@ enum Action {
         /// Use declared media per page, or keep the configured paper for every page.
         #[arg(long,value_parser=["follow","fixed"])]
         paper: Option<String>,
+        /// Expand declared sets and copies once for printer-language input.
+        #[arg(long)]
+        declared_copies: bool,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value = "Label print job")]
@@ -261,6 +264,7 @@ fn run() -> Result<()> {
             path,
             format,
             paper,
+            declared_copies,
             wait,
             title,
         } => {
@@ -268,12 +272,23 @@ fn run() -> Result<()> {
             let bytes = document::read_input(&path)?;
             let kind = engine::Client::new(&paths)?
                 .scope(|| document::DocumentKind::detect(&path, &bytes))?;
-            if kind == document::DocumentKind::Zpl && format.is_none() && paper.is_none() {
+            if kind == document::DocumentKind::Zpl
+                && format.is_none()
+                && paper.is_none()
+                && !declared_copies
+            {
                 (Request::SubmitZpl { path, title }, wait)
             } else {
                 let mut settings = Store::open(paths.clone())?.settings()?;
                 if let Some(format) = format {
                     settings.format = format;
+                }
+                if declared_copies {
+                    anyhow::ensure!(
+                        kind != document::DocumentKind::Design,
+                        "Designs do not contain printer quantities"
+                    );
+                    settings.job_policy.declared_copies = true;
                 }
                 if let Some(paper) = paper {
                     anyhow::ensure!(

@@ -4,6 +4,7 @@ use super::{
     template::{parts, Part},
     *,
 };
+use labelize::native::{Media, Target, TemplateWriter as NativeJob};
 use std::fmt::Write as _;
 mod dpl;
 mod native;
@@ -57,20 +58,29 @@ impl DesignDocument {
         }
         self.validate(dpmm)?;
         let profile = self.printer_profile(language);
+        let lang = labelize::Language::from_name(language.extension())
+            .context("Unknown printer language")?;
+        let target = Target::new(lang, dpmm, render::canvas_extent(self.height_mm, dpmm))?;
+        let writer = || target.template(profile.encoding == TemplateEncoding::Utf8);
         let fixed = if language == TemplateLanguage::Dpl {
-            dpl::native_background(self, &profile, dpmm)
+            dpl::native_background(self, &profile, dpmm, writer()?)
         } else {
             None
         };
-        let mut job = NativeJob::default();
-        let background = self.template_layers(dpmm, language, fixed.is_some(), |i, o| {
+        let native_background = fixed.is_some();
+        let mut job = match fixed {
+            Some(job) => job,
+            None => writer()?,
+        };
+        let background = self.template_layers(dpmm, language, native_background, |i, o| {
             native::object(&mut job, language, &profile, self, i, o, dpmm)
         })?;
-        let (mut prefix, suffix) = self.native_frame(language, &profile, dpmm, background)?;
-        if let Some(commands) = fixed {
-            prefix.extend(commands);
-        }
-        Ok(job.finish(language, profile.encoding, prefix, &suffix))
+        let media = match (language, profile.epl_gap_dots) {
+            (TemplateLanguage::Epl, 0) => Media::EplContinuous,
+            (TemplateLanguage::Epl, dots) => Media::EplGap(dots),
+            _ => Media::Printer,
+        };
+        Ok(job.finish(media, &background)?)
     }
 
     pub(super) fn template_layers(
@@ -146,174 +156,5 @@ impl DesignDocument {
             problems.join("\n")
         );
         Ok(canvas)
-    }
-
-    fn native_frame(
-        &self,
-        lang: TemplateLanguage,
-        profile: &PrinterProfile,
-        dpmm: i32,
-        image: GrayImage,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let (width, height) = image.dimensions();
-        if lang == TemplateLanguage::Dpl {
-            return dpl::frame(&image, dpmm);
-        }
-        let ink = image.as_raw().iter().any(|&p| p < 128);
-        match lang {
-            TemplateLanguage::Tspl => {
-                let end = b"PRINT 1,1\r\n";
-                let mut head = if ink {
-                    let rgba = image::DynamicImage::ImageLuma8(image).into_rgba8();
-                    let mut bytes = labelize::image_to_tspl(
-                        &rgba,
-                        &labelize::ReverseOptions {
-                            dpmm,
-                            ..Default::default()
-                        },
-                    )?;
-                    ensure!(bytes.ends_with(end), "Unexpected TSPL bitmap terminator");
-                    bytes.truncate(bytes.len() - end.len());
-                    bytes
-                } else {
-                    format!("SIZE {} mm,{} mm\r\nCLS\r\n", self.width_mm, self.height_mm)
-                        .into_bytes()
-                };
-                let code = if profile.encoding == TemplateEncoding::Utf8 {
-                    "UTF-8"
-                } else {
-                    "1252"
-                };
-                // Reset positioning before the BITMAP as well as the native fields.
-                head.splice(
-                    0..0,
-                    b"DIRECTION 1\r\nREFERENCE 0,0\r\nSHIFT 0\r\n"
-                        .iter()
-                        .copied(),
-                );
-                head.extend_from_slice(format!("CODEPAGE {code}\r\n").as_bytes());
-                Ok((head, end.to_vec()))
-            }
-            TemplateLanguage::Epl | TemplateLanguage::Cpcl => {
-                let epl = lang == TemplateLanguage::Epl;
-                let dpi = if dpmm == 8 { 200 } else { 300 };
-                let mut prefix = if epl {
-                    format!("N\r\nq{width}\r\nQ{height},0\r\nR0,0\r\n")
-                } else {
-                    format!(
-                        "! 0 {dpi} {dpi} {height} 1\r\nPAGE-WIDTH {width}\r\nBARCODE-TEXT OFF\r\n"
-                    )
-                }
-                .into_bytes();
-                if !epl && profile.encoding == TemplateEncoding::Utf8 {
-                    prefix.extend_from_slice(b"COUNTRY UTF-8\r\n");
-                }
-                if ink {
-                    let graphic = pack(&image, 0, 0);
-                    let row = graphic.row_bytes;
-                    if epl {
-                        prefix.extend_from_slice(format!("GW0,0,{row},{height},").as_bytes());
-                        // EPL GW prints cleared bits. CPCL CG and pack() use set bits for ink.
-                        prefix.extend(graphic.data.into_iter().map(|byte| !byte));
-                    } else {
-                        prefix.extend_from_slice(format!("CG {row} {height} 0 0 ").as_bytes());
-                        prefix.extend(graphic.data);
-                    }
-                    prefix.extend_from_slice(b"\r\n");
-                }
-                Ok((
-                    prefix,
-                    if epl {
-                        b"P1\r\n".to_vec()
-                    } else {
-                        b"PRINT\r\n".to_vec()
-                    },
-                ))
-            }
-            TemplateLanguage::Dpl | TemplateLanguage::Zpl => unreachable!(),
-        }
-    }
-}
-
-struct Slot {
-    offset: usize,
-    length: usize,
-    object: usize,
-    kind: String,
-    codec: String,
-    params: String,
-}
-
-#[derive(Default)]
-struct NativeJob {
-    body: Vec<u8>,
-    slots: Vec<Slot>,
-    // Fixed native DPL fields are filled before the variable template is assembled.
-    fixed: labelize::TemplateValues,
-}
-impl NativeJob {
-    fn raw(&mut self, text: &str) {
-        self.body.extend_from_slice(text.as_bytes());
-    }
-    fn field(
-        &mut self,
-        index: usize,
-        kind: &str,
-        codec: &str,
-        expr: &str,
-        o: &DesignObject,
-    ) -> Result<()> {
-        let token = expression(expr)?;
-        let params = match o.kind {
-            ObjectKind::Qr => format!("{:?}", o.style.qr_ecc),
-            ObjectKind::DataMatrix => match o.style.matrix_shape {
-                MatrixShape::Square => "square".into(),
-                MatrixShape::Rectangle => "rectangle".into(),
-            },
-            ObjectKind::Pdf417 => format!("{},{}", o.style.pdf417_columns, o.style.pdf417_security),
-            _ => "-".into(),
-        };
-        self.slots.push(Slot {
-            offset: self.body.len(),
-            length: token.len(),
-            object: index,
-            kind: kind.to_owned(),
-            codec: codec.to_owned(),
-            params,
-        });
-        self.raw(&token);
-        Ok(())
-    }
-    fn finish(
-        self,
-        language: TemplateLanguage,
-        encoding: TemplateEncoding,
-        prefix: Vec<u8>,
-        suffix: &[u8],
-    ) -> Vec<u8> {
-        let mut header = format!(
-            "LABELIZE-TPL/1 {} {}\n",
-            language.extension(),
-            encoding.name()
-        );
-        for slot in self.slots {
-            writeln!(
-                header,
-                "{} {} {} {} {} {}",
-                prefix.len() + slot.offset,
-                slot.length,
-                slot.object,
-                slot.kind,
-                slot.codec,
-                slot.params
-            )
-            .unwrap();
-        }
-        header.push('\n');
-        let mut bytes = header.into_bytes();
-        bytes.extend(prefix);
-        bytes.extend(self.body);
-        bytes.extend(suffix);
-        bytes
     }
 }

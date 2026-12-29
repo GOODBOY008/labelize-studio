@@ -77,6 +77,7 @@ fn language_profiles_round_trip_at_the_lowest_portable_version() {
     let p = PrinterProfile {
         font: "TSS24.BF2".into(),
         encoding: TemplateEncoding::Utf8,
+        ..Default::default()
     };
     d.set_printer_profile(TemplateLanguage::Tspl, p.clone())
         .unwrap();
@@ -213,6 +214,7 @@ fn mixed_width_chinese_font_samples_fit_their_native_cells() {
             PrinterProfile {
                 font: font.into(),
                 encoding: TemplateEncoding::Utf8,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -311,6 +313,7 @@ fn chinese_device_font_templates() {
                 PrinterProfile {
                     font: font.into(),
                     encoding: TemplateEncoding::Utf8,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -519,20 +522,38 @@ fn all_supported_barcodes_decode_at_both_resolutions() {
         }
     }
     let mut positions = Vec::new();
-    for lang in TemplateLanguage::ALL
-        .into_iter()
-        .filter(|l| *l != TemplateLanguage::Zpl)
-    {
+    for lang in TemplateLanguage::ALL {
         for (&kind, values) in ObjectKind::BARCODES.iter().zip(pairs) {
             for angle in [0, 90, 180, 270] {
                 for dpmm in [8, 12] {
                     let mut d = symbol(kind, values[0]);
                     d.height_mm = 100.;
+                    // ZPL can promote alphanumeric QR correction levels without
+                    // increasing the version. Pin H here for a byte-exact matrix.
+                    if lang == TemplateLanguage::Zpl && kind == ObjectKind::Qr {
+                        d.objects[0].style.qr_ecc = QrEcc::H;
+                    }
                     d.objects[0].style.rotation = angle;
-                    let Ok(template) = d.to_print_template(lang, dpmm) else {
-                        continue;
-                    };
                     let id = format!("position-{}-{kind:?}-{angle}-{dpmm}", lang.extension());
+                    let supported = match lang {
+                        TemplateLanguage::Cpcl => matches!(angle, 0 | 270),
+                        TemplateLanguage::Epl
+                            if matches!(
+                                kind,
+                                ObjectKind::Qr | ObjectKind::DataMatrix | ObjectKind::Aztec
+                            ) =>
+                        {
+                            angle == 0
+                        }
+                        TemplateLanguage::Zpl if kind == ObjectKind::Qr => angle == 0,
+                        _ => true,
+                    };
+                    let result = d.to_print_template(lang, dpmm);
+                    if !supported {
+                        assert!(result.is_err(), "{id} unexpectedly accepted");
+                        continue;
+                    }
+                    let template = result.unwrap_or_else(|e| panic!("{id}: {e:#}"));
                     positions.push((id, lang, dpmm, d, template));
                 }
             }
@@ -542,7 +563,8 @@ fn all_supported_barcodes_decode_at_both_resolutions() {
         outputs.len(),
         TemplateLanguage::ALL.len() * ObjectKind::BARCODES.len() * 2
     );
-    assert_eq!(positions.len(), 262);
+    // 262 previous targets plus 74 ZPL placements (QR only at 0°).
+    assert_eq!(positions.len(), 336);
     let mut errors = vec![];
     for (lang, kind, format, values, dpmm, template) in outputs {
         let base = format!("{lang:?}-{kind:?}-{dpmm}");
@@ -744,6 +766,7 @@ fn escaped_and_counted_fields_decode_with_their_original_data() {
                 PrinterProfile {
                     font: "TSS24.BF2".into(),
                     encoding: TemplateEncoding::Utf8,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -989,4 +1012,133 @@ fn generated_slots_keep_printer_specific_validation_and_legacy_dpl_data() {
             .unwrap(),
         job
     );
+}
+
+#[test]
+fn an_explicit_gap_round_trips_without_silently_changing_legacy_stock() {
+    use labelize::job::{prepare_with_integrity, AnalysisTarget, JobOptions};
+    let mut d = shipping();
+    let lang = TemplateLanguage::Epl;
+    let config = JobOptions {
+        width_mm: 120.,
+        height_mm: 80.,
+        ..Default::default()
+    };
+    let filled = |doc: &DesignDocument| {
+        load_template(lang, &doc.to_print_template(lang, 8).unwrap())
+            .fill(&doc.samples)
+            .unwrap()
+    };
+    let old = filled(&d);
+    let continuous = prepare_with_integrity(&old, &config, &AnalysisTarget::default()).unwrap();
+    assert_eq!(
+        continuous.prepared().pages()[0].geometry().size(),
+        (800, 640)
+    );
+    assert_eq!(continuous.layout().summary.warnings, 1);
+    assert!(!String::from_utf8(serde_json::to_vec(&d).unwrap())
+        .unwrap()
+        .contains("epl_gap_dots"));
+    d.set_printer_profile(
+        lang,
+        PrinterProfile {
+            epl_gap_dots: 24,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(d.portable_version(), 5);
+    let saved = serde_json::to_vec(&d).unwrap();
+    let mut decoded: DesignDocument = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(decoded, d);
+    let data = filled(&decoded);
+    let gap = prepare_with_integrity(&data, &config, &AnalysisTarget::default()).unwrap();
+    assert_eq!(gap.prepared().pages()[0].geometry().size(), (800, 400));
+    assert_eq!(gap.layout().summary.warnings, 0);
+    assert_eq!(gap.prepared().pages()[0].diagnostics().len(), 0);
+    decoded.version = 4;
+    assert!(decoded.validate(8).is_err());
+    d.set_printer_profile(
+        lang,
+        PrinterProfile {
+            epl_gap_dots: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(d.to_print_template(lang, 8).is_err());
+    d.set_printer_profile(lang, Default::default()).unwrap();
+    assert_eq!(d.portable_version(), 3);
+    assert_eq!(filled(&d), old);
+}
+
+#[test]
+fn old_native_templates_still_fill_to_the_original_bytes() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/print-templates");
+    for lang in [
+        TemplateLanguage::Cpcl,
+        TemplateLanguage::Dpl,
+        TemplateLanguage::Epl,
+    ] {
+        let ext = lang.extension();
+        let name = if lang == TemplateLanguage::Dpl {
+            "shipping-logo"
+        } else {
+            "shipping"
+        };
+        let file = dir.join(format!("legacy-{name}.tpl.{ext}"));
+        let template = load_template(lang, &fs::read(file).unwrap());
+        for record in ["first", "second"] {
+            let data: TemplateValues = serde_json::from_slice(
+                &fs::read(examples().join(format!("{record}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                template.fill(&data).unwrap(),
+                fs::read(dir.join(format!("legacy-{record}.{ext}"))).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn retail_barcodes_on_the_last_row_keep_the_full_design_height() {
+    use labelize::job::{prepare_with_integrity, AnalysisTarget, JobOptions};
+    for dpmm in [8, 12] {
+        for (kind, code) in [
+            (ObjectKind::Ean13, "5901234123457"),
+            (ObjectKind::Ean8, "12345670"),
+            (ObjectKind::Upca, "123456789012"),
+        ] {
+            let mut d = symbol(kind, code);
+            d.width_mm = 60.;
+            d.height_mm = 40.;
+            let o = &mut d.objects[0];
+            o.y = 30.;
+            o.width = 50.;
+            o.height = 10.;
+            o.style.human_readable = false;
+            o.style.module_mm = 0.;
+            let design = d.render_pixels(dpmm, RenderMode::Raster, 1, false).unwrap();
+            let t = load_template(
+                TemplateLanguage::Zpl,
+                &d.to_print_template(TemplateLanguage::Zpl, dpmm).unwrap(),
+            );
+            let data = t.fill(&d.samples).unwrap();
+            let print = printed(&data, TemplateLanguage::Zpl, dpmm, 60., 40.);
+            assert_eq!(ink_bounds(&design), ink_bounds(&print));
+            assert_eq!(ink_bounds(&print)[3] + 1, 40 * dpmm as u32);
+            let job = prepare_with_integrity(
+                &data,
+                &JobOptions {
+                    dpmm,
+                    ..Default::default()
+                },
+                &AnalysisTarget::default(),
+            )
+            .unwrap();
+            assert_eq!(job.layout().summary.warnings, 0);
+            assert_eq!(job.report().missing_barcodes, 0);
+        }
+    }
 }

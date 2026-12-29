@@ -11,7 +11,7 @@ SETMAG 4 4
 TEXT 0 0 32 32 _4F_72_64_65_72_3A_20{{order_no}}
 SETMAG 4 4
 TEXT 0 0 32 112 {{product}}
-BARCODE 128 2 3 128 52 216 {{order_no}}
+BARCODE 128 1 3 128 52 216 {{order_no}}
 BARCODE QR 584 112 M 2 U 4
 MA,{{order_no}}
 ENDQR

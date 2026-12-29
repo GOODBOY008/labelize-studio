@@ -34,6 +34,14 @@ impl Studio {
             TemplateLanguage::Dpl => self.t(Text::DplFontHint),
         };
         panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(hint));
+        if lang == TemplateLanguage::Epl {
+            panel = panel.child(self.field(18, self.t(Text::LabelGap))).child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.t(Text::GapHint)),
+            );
+        }
         if matches!(lang, TemplateLanguage::Cpcl | TemplateLanguage::Tspl) {
             panel = panel.child(
                 row().children(

@@ -6,7 +6,9 @@ use crate::{
     OutputFormat, RenderMode,
 };
 use anyhow::{ensure, Result};
-use labelize::job::{prepare_with_integrity, prepare_with_report, AnalysisTarget, Framing};
+use labelize::job::{
+    prepare_with_integrity_and_copies, prepare_with_report, AnalysisTarget, CopyPolicy, Framing,
+};
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
@@ -21,6 +23,10 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
     request.validate()?;
     let input = read_input(&request.input)?;
     let settings = &request.settings;
+    ensure!(
+        operation == Diagnostics::V3 || !settings.job_policy.declared_copies,
+        "Declared copies require version 3 diagnostics"
+    );
     let preview = request.output == JobOutput::Preview;
     let options = job::options(
         &input,
@@ -58,7 +64,16 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
                 })
             }
         },
-        Diagnostics::V3 => match prepare_with_integrity(&input, &options, &target) {
+        Diagnostics::V3 => match prepare_with_integrity_and_copies(
+            &input,
+            &options,
+            &target,
+            if settings.job_policy.declared_copies {
+                CopyPolicy::Declared
+            } else {
+                CopyPolicy::Compatible
+            },
+        ) {
             Ok(checked) => {
                 let (job, layout, evidence) = checked.into_parts();
                 (

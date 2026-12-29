@@ -72,6 +72,11 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
         }
     };
     if job.requires_diagnostics_v3() {
+        if job.settings.job_policy.declared_copies && !client.identity.supports_declared_copies() {
+            let error=anyhow::anyhow!("This job needs an engine that supports declared copies. Restore a compatible engine or retry with the current engine.");
+            store.pause_dependency(job, &error)?;
+            return Err(error);
+        }
         if !client.identity.supports_diagnostics_v3() {
             let error = anyhow::anyhow!("This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine.");
             store.pause_dependency(job, &error)?;

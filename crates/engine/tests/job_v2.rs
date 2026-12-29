@@ -29,6 +29,7 @@ fn fixture(root: &Path, data: &[u8]) -> Result<(Client, JobRequestV2)> {
             job_policy: JobPolicy {
                 paper: PaperMode::Fixed,
                 clock_unix_ms: Some(0),
+                declared_copies: false,
             },
             ..Default::default()
         },
@@ -253,6 +254,10 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     identity.validate()?;
     assert!(identity.supports_diagnostics_v3());
     assert!(!identity.supports_template_binding());
+    assert!(identity.supports_declared_copies());
+    identity.capabilities.retain(|v| v != DECLARED_COPIES);
+    identity.validate()?;
+    assert!(!identity.supports_declared_copies());
     identity.capabilities.retain(|v| v != DIAGNOSTICS_V3);
     identity.validate()?;
     assert!(!identity.supports_diagnostics_v3());

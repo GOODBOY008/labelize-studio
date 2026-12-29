@@ -45,7 +45,7 @@ EAN-13, EAN-8, and UPC-A accept the full number or the body without its final ch
 
 ## Saving and compatibility
 
-Templates embed images and the document font. Studio reads versions 1 through 4. Saving a static design uses version 2. Shared variables and the ZPL device font use version 3. Setting a device profile for another language uses version 4. Text in an existing design, including literal double braces, stays literal until you enable binding for that object.
+Templates embed images and the document font. Studio reads versions 1 through 5. Saving a static design uses version 2. Shared variables and the ZPL device font use version 3. Setting a device profile for another language uses version 4. A nonzero EPL gap uses version 5 so that an older engine cannot silently discard the stock setting. Without that setting, existing designs keep their earlier version rules. Text in an existing design, including literal double braces, stays literal until you enable binding for that object.
 
 PDF combines the document pages into one file. PNG saves one image per page. Exports capture the content and options when submitted and continue in the background after a tab or window closes.
 
