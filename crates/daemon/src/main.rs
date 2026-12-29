@@ -181,6 +181,62 @@ fn parse_output_format(value: &str) -> Result<OutputFormat> {
     }
 }
 
+/// Keep stdout machine-readable. Show a bounded sample from the verified
+/// report without echoing source text or the data encoded in a barcode.
+fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
+    use engine::protocol::{ElementKind, QualityFinding, Visibility};
+    let mut shown = 0;
+    let mut show = |page: &engine::protocol::JobPageV2, detail: String| {
+        if shown < 4 {
+            eprintln!(
+                "Page {} · copy {} of {} · {detail}",
+                page.number, page.copy, page.copies
+            );
+            shown += 1;
+        }
+    };
+    for (index, page) in report.pages.iter().enumerate() {
+        if let Some(quality) = report.quality.as_ref().and_then(|q| q.pages.get(index)) {
+            for finding in &quality.findings {
+                if let QualityFinding::Occluded(b) = finding {
+                    let [left, top, right, bottom] = b.affected_dots;
+                    show(page, format!("{} element {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
+                        b.symbology, b.element, b.changed_dots));
+                }
+            }
+        }
+        for finding in &page.findings {
+            if let (Some(ElementKind::Barcode), Some(element), Some(visibility)) =
+                (finding.kind, finding.element, finding.visibility)
+            {
+                match visibility {
+                    Visibility::Outside => show(
+                        page,
+                        format!("barcode element {element} is outside the paper"),
+                    ),
+                    Visibility::Partial => show(
+                        page,
+                        format!("barcode element {element} is clipped and may not scan"),
+                    ),
+                    Visibility::Unknown => {}
+                }
+            }
+        }
+        if let Some(facts) = report.integrity.as_ref().and_then(|i| i.pages.get(index)) {
+            for omitted in &facts.omissions {
+                show(
+                    page,
+                    format!(
+                        "{} is missing · source bytes [{}, {})",
+                        omitted.symbology, omitted.bytes.start, omitted.bytes.end
+                    ),
+                );
+            }
+        }
+    }
+    eprintln!("Review all findings with `job {id} --report` before approving or cancelling.");
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error:#}");
@@ -381,6 +437,7 @@ fn run() -> Result<()> {
                     (false, false) => Consent::Warnings,
                 };
                 if consent != required {
+                    review_hint(&id, &report);
                     println!("{}", serde_json::to_string_pretty(&report)?);
                     let flags = match required {
                         Consent::MissingAndDamagedBarcodes => {
@@ -534,6 +591,22 @@ fn run() -> Result<()> {
     if wait {
         let job: JobRecord = response.decode()?;
         let result = control::wait_for_job(&paths, &job.id)
+            .inspect_err(|_| {
+                // A failure to load a hint must never replace the actual job error.
+                let Ok(store) = Store::open(paths.clone()) else {
+                    return;
+                };
+                let Ok(current) = store.job(&job.id) else {
+                    return;
+                };
+                if current.state == JobState::Held
+                    && current.lifecycle.hold == Some(HoldReason::Approval)
+                {
+                    if let Ok(report) = store.job_report(&job.id, current.lifecycle.revision) {
+                        review_hint(&job.id, &report);
+                    }
+                }
+            })
             .with_context(|| format!("Print job {}", job.id))?;
         println!("{}", serde_json::to_string(&result)?);
     } else {

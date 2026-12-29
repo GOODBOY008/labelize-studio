@@ -201,6 +201,59 @@ def check_integrity(host):
     print("PASS v3 transport, v4 one-time approval, stale decisions and idle exit")
 
 
+def check_quality(host):
+    """Exercise the real CLI and an unchanged printer program in a disposable profile."""
+    assert "job_diagnostics_v4" in host.identity["capabilities"]
+    raw = b'N\nB60,60,0,1,2,4,40,N,"ABC123"\nLO80,60,20,20\nP1\n'
+    prior = Path(host.config["output_dir"])
+    before = set(prior.iterdir())
+    facts, _ = host.analyze(raw, "epl", "inspect", "fixed", version=4)
+    view, images = host.analyze(raw, "epl", "preview", "fixed", version=4)
+    held, files = host.analyze(raw, "epl", "render", "fixed", version=4)
+    assert not files and held["reason"] == "findings" and len(images) == 1
+    assert facts["report"] == view["report"] == held["report"]
+    report = held["report"]
+    assert report["version"] == 4 and report["quality"]["damaged_barcodes"] == 1
+    impact, = report["quality"]["pages"][0]["findings"]
+    assert impact["code"] == "barcode.occluded" and impact["element"] == 1
+    assert impact["changed_dots"] > 0 and impact["intersection_dots"] == [80, 60, 100, 80]
+    assert impact["bytes"]["start"] == 2
+    stale, files = host.analyze(raw.replace(b"ABC123", b"ABC124"), "epl", "render", "fixed",
+                                version=4, expected=report["report_id"])
+    assert not files and stale["reason"] == "changed"
+    path = host.base / "overlap.epl"
+    path.write_bytes(raw)
+    submit = host.run("submit", path, "--format", "png", "--paper", "fixed", "--title", "overlap", "--wait")
+    assert submit.returncode != 0 and b"may not scan" in submit.stderr and b"ABC123" not in submit.stderr
+    job, = (j for j in host.read("history")["jobs"] if j["title"] == "overlap")
+    assert job["state"] == "held" and not job["output_files"] and set(prior.iterdir()) == before
+    command = ["approve", job["id"], "--revision", str(job["lifecycle"]["revision"])]
+    host.deliver("after-overlap", CLEAN, "saved")
+    host.idle()
+    assert host.read("job", job["id"]) == job
+    saved = host.read("job", job["id"], "--report")
+    assert report["quality"] == saved["quality"]
+    control = set(prior.iterdir())
+    assert len(control - before) == 1
+    for args in ([], ["--accept-missing-barcodes"], ["--accept-missing-barcodes", "--accept-damaged-barcodes"]):
+        reply = host.run(*command, *args)
+        assert reply.returncode != 0 and b"--accept-damaged-barcodes" in reply.stderr
+        assert b"Page 1" in reply.stderr and b"code128 element 1" in reply.stderr
+        assert json.loads(reply.stdout) == saved and set(prior.iterdir()) == control
+    host.read(*command, "--accept-damaged-barcodes")
+    assert host.run(*command, "--accept-damaged-barcodes").returncode != 0
+    eventually(lambda: host.read("job", job["id"])["state"] == "saved")
+    delivered = host.read("job", job["id"])
+    assert delivered["lifecycle"]["confirmation"]["report_id"] == saved["report_id"]
+    assert len(delivered["output_files"]) == len(set(prior.iterdir()) - control) == 1
+    after = set(prior.iterdir())
+    other = host.deliver("cancel-overlap", raw, "held")
+    host.read("cancel", other["id"], "--revision", str(other["lifecycle"]["revision"]))
+    assert host.read("job", other["id"])["state"] == "cancelled" and set(prior.iterdir()) == after
+    host.idle()
+    print("PASS print quality with damage, drift, restart, one explicit decision and cancellation")
+
+
 def check_off_sheet_only(host):
     """An intact page can be blank when the only barcode lies beyond the paper."""
     cases = {
@@ -511,6 +564,7 @@ def main():
             check_host(host)
             check_integrity(host)
             check_off_sheet_only(host)
+            check_quality(host)
             if args.labelize:
                 compare_capture(host, args.labelize.resolve())
             if args.legacy_bin_dir:

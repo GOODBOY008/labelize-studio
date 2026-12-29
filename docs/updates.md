@@ -57,21 +57,30 @@ well as the previous off-sheet and EPL probes.
 Template binding has a separate protocol 1 capability, `bind_template_v3`.
 Only engines that advertise it receive that operation. An earlier v3
 engine can preview a supported template through the original preview
-operation. Studio then checks the filled bytes with v3 diagnostics.
+operation. Studio checks the filled bytes with the newest supported diagnostics.
 The earlier preview may reject capacity loss before a review is possible.
 A failed binding operation never falls back to a different renderer.
 
-New update offers must include all three job capabilities, template
-binding and their prerequisites. A previously installed engine can
-still be selected for rollback. If it lacks v3, the host can show supported previews. It pauses
-printer-language exports, including documents with legacy paper settings.
+With `job_diagnostics_v4`, the host calls `render_job_v4` and validates a
+version 4 report. Its `quality` section describes changes to printed barcode
+dots, quiet zones, captions and approximated printer commands. The report
+ID includes the complete evidence. The host binds each decision to a job
+and delivery generation, including the template, values, destination and
+engine. Activation must withhold a real barcode conflict before accepting
+a matching report. A failed v4 check cannot fall back to an older operation.
+
+New update offers must support v4, template binding and their prerequisite
+operations. A previously installed engine can still be selected for
+rollback. If it lacks v4, the host can show supported previews. It pauses
+new printer-language exports, including documents with legacy paper settings.
 After restoring a compatible engine, explicitly retry with that engine to
 inspect the original input again. Direct designs and raster IPP pages do
 not require printer-language diagnostics.
 
 An earlier Studio application continues using the operations it knows.
-With the updated engine, those operations reject capacity loss even if text
-remains. Updating the engine alone does not add the new confirmation UI.
+When an operation cannot express a new risk, the engine refuses output and
+the operator can correct the source or upgrade Studio. An engine update
+alone cannot add the new confirmation UI.
 
 ### Engine publishing
 
