@@ -97,23 +97,50 @@ pub fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 pub fn bundled_binary() -> Result<PathBuf> {
-    let sibling = crate::platform::sibling_binary("labelize-studio-engine")?;
-    // Cargo integration-test executables live one directory below the binaries.
+    bundled_binary_for(&std::env::current_exe()?)
+}
+
+fn bundled_binary_for(caller: &Path) -> Result<PathBuf> {
+    let sibling = caller.with_file_name(BINARY);
     if sibling.is_file() {
         return Ok(sibling);
     }
-    let parent = sibling.parent().context("Missing engine directory")?;
-    if parent.file_name().is_some_and(|n| n == "deps") {
-        let binary = parent
-            .parent()
-            .context("Missing build directory")?
-            .join(BINARY);
+    if let Some(profile) = cargo_test_profile(caller) {
+        let binary = profile.join(BINARY);
         if binary.is_file() {
             return Ok(binary);
         }
     }
     bail!("Missing bundled Labelize engine; reinstall Studio")
 }
+
+fn cargo_test_profile(caller: &Path) -> Option<&Path> {
+    let dir = caller.parent()?;
+    if dir.ends_with("deps") {
+        return dir.parent();
+    }
+    // Cargo 1.101 runs tests from build/<package>/<unit>/out/<name>-<unit>.
+    // Match the complete layout. Never search ancestors for an engine or
+    // let an environment variable redirect an installed application.
+    let (_, hash) = caller.file_stem()?.to_str()?.rsplit_once('-')?;
+    let unit = dir.parent()?;
+    let package = unit.parent()?;
+    let build = package.parent()?;
+    if hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !dir.ends_with("out")
+        || !unit.ends_with(hash)
+        || !matches!(
+            package.file_name()?.to_str()?,
+            "labelize-printer-core" | "labelize-studio-engine" | "labelize-printer"
+        )
+        || !build.ends_with("build")
+    {
+        return None;
+    }
+    build.parent()
+}
+
 pub fn inspect(binary: &Path) -> Result<Identity> {
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("info.json");
@@ -995,6 +1022,52 @@ fn run(
 mod artifact_tests {
     use super::*;
     use protocol::{JobOutput, JobPage, MediaSource};
+
+    #[test]
+    fn bundled_engine_lookup_recognizes_cargo_test_executables_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = temp.path().join("debug");
+        let unit = "28d13d62e46abf35";
+        let out = profile
+            .join("build/labelize-printer-core")
+            .join(unit)
+            .join("out");
+        fs::create_dir_all(&out)?;
+        let engine = profile.join(BINARY);
+        fs::write(&engine, [])?;
+
+        let harness = out.join(format!("delivery-{unit}"));
+        assert_eq!(bundled_binary_for(&harness)?, engine);
+        assert_eq!(bundled_binary_for(&harness.with_extension("exe"))?, engine);
+        for package in ["labelize-studio-engine", "labelize-printer"] {
+            let test = profile.join(format!("build/{package}/{unit}/out/designer-{unit}"));
+            assert_eq!(bundled_binary_for(&test)?, engine);
+        }
+        assert_eq!(
+            bundled_binary_for(&profile.join("deps/designer-abcdef"))?,
+            engine
+        );
+        for other in [
+            out.join("labelize-printer-daemon"),
+            out.join("designer-aaaaaaaaaaaaaaaa"),
+            profile.join(format!("build/other/{unit}/out/designer-{unit}")),
+            profile.join(format!(
+                "misc/labelize-studio-engine/{unit}/out/designer-{unit}"
+            )),
+            profile.join(format!(
+                "build/labelize-studio-engine/{unit}/bin/designer-{unit}"
+            )),
+            profile.join("build/labelize-studio-engine/bad/out/designer-bad"),
+            profile.join("bin/labelize-printer"),
+        ] {
+            assert!(bundled_binary_for(&other).is_err(), "{other:?}");
+        }
+
+        let sibling = out.join(BINARY);
+        fs::write(&sibling, [])?;
+        assert_eq!(bundled_binary_for(&harness)?, sibling);
+        Ok(())
+    }
 
     #[test]
     fn truncated_but_dimensionally_correct_files_are_not_artifacts() -> Result<()> {
