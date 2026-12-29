@@ -169,13 +169,15 @@ Printer fields, filenames and job data retain their original contents. Studio tr
 
 ### Rust checks
 
+Build the engine before the core tests. They exercise an actual worker in the same Cargo profile. Use the same target directory and profile for the build and tests.
+
 ```sh
 cargo fmt --all --check
+cargo build -p labelize-studio-engine --locked
 cargo test -p labelize-printer-updater --locked
 cargo test -p labelize-printer-core --no-default-features --locked
 cargo test -p labelize-printer-core --locked
 cargo test -p labelize-studio-engine --locked
-cargo build -p labelize-studio-engine --locked
 cargo test -p labelize-printer --lib --bins --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
