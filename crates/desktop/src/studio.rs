@@ -1644,6 +1644,44 @@ fn row() -> Div {
 fn field_row() -> Div {
     div().grid().grid_cols(2).gap_2().w_full().min_w_0()
 }
+/// Open the command responsible for the highest risk on this physical page.
+/// The byte range always refers to the frozen job, including after template fill.
+pub(crate) fn review_offset(
+    report: &labelize_printer_core::engine::protocol::JobReportV2,
+    index: usize,
+) -> Option<usize> {
+    use labelize_printer_core::engine::protocol::{ElementKind, QualityFinding, Visibility};
+    let page = report.pages.get(index)?;
+    let quality = report.quality.as_ref().and_then(|q| q.pages.get(index));
+    let range = report
+        .integrity
+        .as_ref()
+        .and_then(|r| r.pages.get(index))
+        .and_then(|p| p.omissions.first())
+        .map(|m| &m.bytes)
+        .or_else(|| {
+            quality?.findings.iter().find_map(|f| match f {
+                QualityFinding::Occluded(b) => b.bytes.as_ref(),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            page.findings
+                .iter()
+                .filter(|f| {
+                    f.kind == Some(ElementKind::Barcode)
+                        && matches!(
+                            f.visibility,
+                            Some(Visibility::Outside | Visibility::Partial)
+                        )
+                })
+                .find_map(|f| f.bytes.as_ref())
+        })
+        .or_else(|| quality?.findings.iter().find_map(QualityFinding::bytes))
+        .or_else(|| page.findings.iter().find_map(|f| f.bytes.as_ref()))?;
+    Some(range.start)
+}
+
 fn can_navigate(source: &str, digest: &str, offset: usize) -> bool {
     source.is_char_boundary(offset)
         && labelize_printer_core::engine::protocol::JobReportV2::input_digest(source.as_bytes())
@@ -2823,25 +2861,10 @@ impl Render for Studio {
                     .map(|r| (r.start, problem.input_sha256.clone()));
             }
             let report = preview.analysis.as_ref()?;
-            let page = report.pages.get(self.page)?;
-            let range = report
-                .integrity
-                .as_ref()
-                .and_then(|r| r.pages.get(self.page))
-                .and_then(|p| p.omissions.first())
-                .map(|m| &m.bytes)
-                .or_else(|| {
-                    report
-                        .quality
-                        .as_ref()?
-                        .pages
-                        .get(self.page)?
-                        .findings
-                        .iter()
-                        .find_map(|f| f.bytes())
-                })
-                .or_else(|| page.findings.iter().find_map(|f| f.bytes.as_ref()))?;
-            Some((range.start, report.input_sha256.clone()))
+            Some((
+                review_offset(report, self.page)?,
+                report.input_sha256.clone(),
+            ))
         });
         let mut center = div()
             .flex()
