@@ -12,6 +12,22 @@ Choose **Export print template…** to bundle the layout with an application. Yo
 
 Re-export a design to use the new command layout. Opening an earlier printer template preserves its fixed bytes. Check its preview when upgrading the engine.
 
+### When a longer record overlaps another mark
+
+Preview the actual record before exporting. A barcode that fits the sample
+can grow into a nearby graphic even when both objects fit on the paper.
+With version 4 diagnostics, Studio shows the affected page, copy, printer
+element and changed dots. The byte range refers to the filled job. A
+printer element number can differ from a design object number.
+
+If a barcode must scan, cancel the export, make room in the original
+design and preview the same record again. Re-export the template when
+you want the new layout. **Accept scan risk and export** keeps the
+existing artwork and applies to this job only. Applications that fill
+templates outside Studio can use the
+[Labelize job API](https://github.com/GOODBOY008/labelize/blob/v1.16.5/docs/tutorials/rust-library.md#check-printed-barcode-dots)
+to inspect the filled bytes before delivery.
+
 ## Fill a template with Labelize
 
 This source revision pins the [Labelize SDK](../crates/engine/Cargo.toml) in the engine package. Compatible engines can be updated independently in Software update. Keep the template and filled job as bytes, including any binary artwork. Supply string values for all declared fields to preserve identifiers such as `000123`. These examples use the bundled 100 × 50 mm shipping labels at 8 dots/mm. [Runnable CLI, HTTP and Rust SDK examples](../examples/print-templates/README.md) · [Labelize SDK and format reference](https://github.com/GOODBOY008/labelize/blob/v1.16.4/docs/PRINT_TEMPLATES.md)

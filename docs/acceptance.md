@@ -1,8 +1,48 @@
 # Acceptance record
 
-Updated 2026-12-29. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-30. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
+
+## Printed barcode quality (development checks, 2026-12-30)
+
+The source build used Labelize 1.16.5 and diagnostic operation 4 under
+protocol 1. These checks used temporary profiles and synthetic records.
+
+- On macOS arm64, compared 120 design and saved-template previews with
+  CLI-filled bytes across ZPL, EPL, TSPL, CPCL and DPL. In the 60 raster
+  and vector PNG/PDF jobs, 20 long records put bars under adjacent artwork.
+  All 20 waited without publishing a file. Generic approval failed. Explicit
+  approval saved one batch each and a repeated decision failed. The 40
+  controls saved directly and decoded correctly. The 20 approved damaged
+  outputs still failed to decode. PDF checks used PDFium and Poppler,
+  with ZXing and ZBar for the barcode readings.
+- On the [original CPCL sample](https://github.com/GOODBOY008/labelize/blob/v1.16.5/testdata/quality/README.md),
+  the 303-dot symbol intersected a graphic over 46 dots horizontally.
+  The report identified 1,680 changed symbol dots and a separate intrusion
+  into the quiet zone. Removing the graphic restored the ABC123 scan.
+  [Older host checks](../scripts/engine/compatibility.py) rejected an
+  adapter that would have published the damaged sample. With the new
+  adapter, both the 0.6.1 daemon and a v3 host refused the unsafe output,
+  accepted later jobs and rolled back successfully.
+- The [CLI contract](../scripts/test/diagnostics-contract.py) covered input
+  drift, restart, cancellation, later work and single-use decisions.
+  Migrating a schema 4 profile preserved receipts and the previous
+  database snapshot. An older application refused to write to schema 5.
+  On a dedicated Linux tmpfs, insufficient space blocked a schema 2 backup
+  before migration. Freeing space and retrying preserved the original rows.
+  Filling a separate 8 MiB output volume caused a real `ENOSPC` failure
+  before file publication. The same job ID succeeded after space was freed.
+- In an isolated Linux x86-64 container, the
+  [X11 desktop checks](../scripts/test/x11-export-smoke.py) exercised
+  clean, missing, damaged and mixed-risk output in English and Simplified
+  Chinese. Cancelling left no admitted job or file. Closing the last window
+  during a 20-page export produced one complete PDF in one attempt and
+  stopped the runner. The X11 and nested Wayland preview checks retained
+  new, recent and legacy EPL sizes and copy settings.
+
+These runs do not establish physical printer behavior or the native
+installation and startup coverage listed under [remaining acceptance work](#remaining-acceptance-work).
 
 ## Native templates, output integrity and copies (development checks, 2026-12-29)
 
