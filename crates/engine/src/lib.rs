@@ -22,6 +22,7 @@ pub fn identity() -> Identity {
             .chain([
                 &engine::protocol::DIAGNOSTICS_V2,
                 &engine::protocol::DIAGNOSTICS_V3,
+                &engine::protocol::DIAGNOSTICS_V4,
                 &engine::protocol::BIND_TEMPLATE_V3,
                 &engine::protocol::DECLARED_COPIES,
             ])
@@ -33,6 +34,9 @@ pub fn identity() -> Identity {
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        Operation::RenderJobV4 { request } => {
+            Ok(serde_json::to_value(document::render_job_v4(&request)?)?)
+        }
         Operation::RenderJobV3 { request } => {
             Ok(serde_json::to_value(document::render_job_v3(&request)?)?)
         }

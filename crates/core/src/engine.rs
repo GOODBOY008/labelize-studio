@@ -327,6 +327,20 @@ impl Client {
         )
     }
 
+    pub fn job_v4(
+        &self,
+        request: &protocol::JobRequestV2,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        run_diagnostics(
+            protocol::Diagnostics::V4,
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+        )
+    }
     pub fn job_v3(
         &self,
         request: &protocol::JobRequestV2,
@@ -597,6 +611,16 @@ fn invoke(
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
+    } else if let Operation::RenderJobV4 { request } = &operation {
+        ensure!(
+            identity.supports_diagnostics_v4(),
+            "This export requires version 4 diagnostics. Update or restore a compatible engine."
+        );
+        ensure!(
+            !request.settings.job_policy.declared_copies || identity.supports_declared_copies(),
+            "This engine cannot expand declared copies"
+        );
+        4 * 1024 * 1024
     } else if let Operation::RenderJobV3 { request } = &operation {
         ensure!(
             !request.settings.job_policy.declared_copies || identity.supports_declared_copies(),
@@ -749,6 +773,9 @@ fn run_diagnostics(
         identity,
         match operation {
             protocol::Diagnostics::V2 => Operation::RenderJobV2 {
+                request: Box::new(request.clone()),
+            },
+            protocol::Diagnostics::V4 => Operation::RenderJobV4 {
                 request: Box::new(request.clone()),
             },
             protocol::Diagnostics::V3 => Operation::RenderJobV3 {
@@ -958,6 +985,41 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
                     "Engine failed to verify declared quantities"
                 );
             }
+        }
+        if identity.supports_diagnostics_v4() {
+            probe.kind = crate::document::DocumentKind::Epl;
+            probe.directory = temp.path().join("quality");
+            probe.expected_report_id = None;
+            probe.output = JobOutput::Render;
+            probe.settings.job_policy.declared_copies = false;
+            atomic_write(
+                &probe.input,
+                b"N\nq384\nQ256,24\nB60,60,0,1,2,4,40,N,\"ABC123\"\nLO80,60,20,20\nP1\n",
+            )?;
+            let run = |r: &JobRequestV2| {
+                run_diagnostics(
+                    protocol::Diagnostics::V4,
+                    binary,
+                    &identity,
+                    r,
+                    Some(cancel),
+                    Duration::from_secs(30),
+                )
+            };
+            let JobReplyV2::Analyzed { report, .. } = run(&probe)? else {
+                bail!("Engine did not withhold a damaged barcode");
+            };
+            ensure!(
+                report.damaged_barcodes() == 1
+                    && report.missing_barcodes() == 0
+                    && !probe.directory.try_exists()?,
+                "Invalid print quality capabilities"
+            );
+            probe.expected_report_id = Some(report.report_id);
+            ensure!(
+                matches!(run(&probe)?, JobReplyV2::Ready { .. }),
+                "Engine failed to render the accepted quality report"
+            );
         }
     }
     Ok(identity)

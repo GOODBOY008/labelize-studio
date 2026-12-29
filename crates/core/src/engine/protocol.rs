@@ -9,9 +9,12 @@ pub const PROTOCOL: u32 = 1;
 // for documents that have not opted into the new media policy.
 pub const JOB_CAPABILITIES: &[&str] = &["job_media_v1", "job_diagnostics_v1"];
 pub const DIAGNOSTICS_V2: &str = "job_diagnostics_v2";
+pub const DIAGNOSTICS_V4: &str = "job_diagnostics_v4";
 pub const DIAGNOSTICS_V3: &str = "job_diagnostics_v3";
 pub const DECLARED_COPIES: &str = "job_declared_copies_v1";
 pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
+mod quality;
+pub use quality::*;
 mod integrity;
 pub use integrity::*;
 pub mod job_v2;
@@ -51,6 +54,9 @@ impl Identity {
     pub fn supports_diagnostics_v2(&self) -> bool {
         self.supports_jobs() && self.capabilities.iter().any(|c| c == DIAGNOSTICS_V2)
     }
+    pub fn supports_diagnostics_v4(&self) -> bool {
+        self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == DIAGNOSTICS_V4)
+    }
     pub fn supports_diagnostics_v3(&self) -> bool {
         self.supports_diagnostics_v2() && self.capabilities.iter().any(|c| c == DIAGNOSTICS_V3)
     }
@@ -72,6 +78,11 @@ impl Identity {
             !self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
                 || self.supports_diagnostics_v3(),
             "Template binding requires version 3 diagnostics"
+        );
+        ensure!(
+            !self.capabilities.iter().any(|c| c == DIAGNOSTICS_V4)
+                || self.supports_diagnostics_v3(),
+            "Version 4 diagnostics require version 3 integrity checks"
         );
         ensure!(
             !self.capabilities.iter().any(|c| c == DIAGNOSTICS_V3)
@@ -145,6 +156,9 @@ pub enum Operation {
     BindTemplateV3 {
         request: PathBuf,
         directory: PathBuf,
+    },
+    RenderJobV4 {
+        request: Box<JobRequestV2>,
     },
     RenderJobV3 {
         request: Box<JobRequestV2>,

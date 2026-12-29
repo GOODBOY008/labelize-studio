@@ -249,6 +249,9 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     let mut broken = identity.clone();
     broken.capabilities.retain(|v| v != DIAGNOSTICS_V3);
     assert!(broken.validate().is_err());
+    assert!(identity.supports_diagnostics_v4());
+    identity.capabilities.retain(|v| v != DIAGNOSTICS_V4);
+    assert!(!identity.supports_diagnostics_v4());
     // A diagnostics-only v3 engine must still be usable without the new operation.
     identity.capabilities.retain(|v| v != BIND_TEMPLATE_V3);
     identity.validate()?;
