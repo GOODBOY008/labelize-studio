@@ -528,7 +528,21 @@ pub fn rollback(paths: &AppPaths) -> Result<Status> {
     let previous = state.previous.map(|p| p.identity.package_id());
     activate_if_current(paths, previous.as_deref(), Some(state.generation))
 }
-pub fn installation_lock(paths: &AppPaths) -> Result<fs::File> {
+/// Owns the update lock until the maintenance operation ends.
+#[derive(Debug)]
+#[must_use]
+pub struct InstallationLock(fs::File);
+
+impl Drop for InstallationLock {
+    fn drop(&mut self) {
+        // A concurrently spawned process can still have a duplicate file
+        // descriptor when we finish. Release the lock before closing ours
+        // so an immediate rollback can acquire it without a retry.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+pub fn installation_lock(paths: &AppPaths) -> Result<InstallationLock> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -537,7 +551,7 @@ pub fn installation_lock(paths: &AppPaths) -> Result<fs::File> {
         .open(paths.root.join("update.lock"))?;
     file.try_lock_exclusive()
         .context("Another Studio or engine update is in progress")?;
-    Ok(file)
+    Ok(InstallationLock(file))
 }
 fn invoke(
     binary: &Path,
@@ -1028,4 +1042,23 @@ mod artifact_tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn activation_releases_update_lock_even_with_inherited_descriptor() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let paths = AppPaths::new(home.path().join("data"))?;
+    let first = installation_lock(&paths)?;
+    // Another thread can be spawning a renderer. Model the duplicate
+    // descriptor without forking a multithreaded test process.
+    let inherited = first.0.try_clone()?;
+    assert!(installation_lock(&paths).is_err());
+    drop(first);
+    let second = installation_lock(&paths)?;
+    drop(inherited);
+    assert!(installation_lock(&paths).is_err());
+    drop(second);
+    assert!(installation_lock(&paths).is_ok());
+    Ok(())
 }
