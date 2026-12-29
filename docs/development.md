@@ -270,6 +270,9 @@ The test checks a new EPL file, a recent path without a draft and a restored v1 
 Linux CI runs this test under Xvfb/Openbox and nested Weston using software Vulkan.
 The separate X11 export check closes the last window during an accepted 20-page
 job and verifies a clean exit, one attempt, one complete PDF and no idle service.
+It also exercises cancellation and export in English and Simplified Chinese for
+missing barcodes, damaged barcodes and both risks together. The delivered
+report must identify the same changed dots as the preview.
 
 ### Installed-package CUPS test
 

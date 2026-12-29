@@ -93,7 +93,7 @@ def check_export(binary, work):
         subprocess.run([*cli, "stop"], capture_output=True, timeout=5)
 
 
-def check_review(binary, work, language, missing):
+def check_review(binary, work, language, missing, damaged):
     # Restore fixed paper so the first sheet has an informational difference
     # and the second has both an ignored declaration and a missing barcode.
     state = work / "profile"
@@ -108,6 +108,8 @@ def check_review(binary, work, language, missing):
     if missing:
         data += (b"N\nQ" + b"a" * 120 +
                  b',24\nQ320,24\nLO10,10,80,24\nB520,30,0,1,2,2,50,N,"A123"\nP1\n')
+    if damaged:
+        data += b'N\nq480\nQ320,24\nB60,60,0,1,2,4,40,N,"ABC123"\nLO80,60,20,20\nP1\n'
     source = work / "review.epl"
     source.write_bytes(data)
     fingerprint = hashlib.sha256(data).hexdigest()
@@ -130,9 +132,13 @@ def check_review(binary, work, language, missing):
         manifest = json.loads(eventually(preview)[0].read_bytes())
         assert manifest["pages"][0]["summary"]["info"] == 1
         assert manifest["summary"]["outside_barcodes"] == int(missing)
+        assert manifest["version"] == 4 and manifest["quality"]["damaged_barcodes"] == int(damaged)
+        if damaged:
+            hit, = manifest["quality"]["pages"][-1]["findings"]
+            assert hit["code"] == "barcode.occluded" and hit["changed_dots"] > 0
         time.sleep(1)
         shortcut("Control_L", "e")
-        if missing:
+        if missing or damaged:
             # Exercise the scrollable report and cancel before admission.
             time.sleep(4)
             press("Tab")
@@ -153,11 +159,21 @@ def check_review(binary, work, language, missing):
                 return jobs[0] if jobs[0]["state"] == "saved" else None
 
         job = eventually(saved)
-        expected = "missing_barcodes" if missing else "no_warnings"
+        expected = {
+            (False, False): "no_warnings", (True, False): "missing_barcodes",
+            (False, True): "damaged_barcodes", (True, True): "missing_and_damaged_barcodes",
+        }[missing, damaged]
         assert job["lifecycle"]["confirmation"]["consent"] == expected
-        assert job["page_count"] == len(job["output_files"]) == 1 + int(missing)
+        assert job["page_count"] == len(job["output_files"]) == 1 + int(missing) + int(damaged)
         images = [Path(file).read_bytes() for file in job["output_files"]]
-        assert images[0].startswith(b"\x89PNG") and images[0] == images[-1]
+        assert all(image.startswith(b"\x89PNG") for image in images)
+        if missing:
+            assert images[0] == images[1]
+        if damaged:
+            assert images[0] != images[-1]
+            report = json.loads(subprocess.check_output([*cli, "job", job["id"], "--report"], timeout=15))
+            assert report["report_id"] == job["lifecycle"]["confirmation"]["report_id"]
+            assert report["quality"] == manifest["quality"]
         assert source.read_bytes() == data
         print("PASS", language, expected, "one delivery of", len(images), "page(s)")
     finally:
@@ -181,6 +197,6 @@ if __name__ == "__main__":
         check_export(Path(sys.argv[1]).resolve(), Path(folder))
 
     for language in ("zh-CN", "en"):
-        for missing in (False, True):
+        for missing, damaged in ((False, False), (True, False), (False, True), (True, True)):
             with tempfile.TemporaryDirectory() as folder:
-                check_review(Path(sys.argv[1]).resolve(), Path(folder), language, missing)
+                check_review(Path(sys.argv[1]).resolve(), Path(folder), language, missing, damaged)
