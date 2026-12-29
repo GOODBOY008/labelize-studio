@@ -3,7 +3,15 @@ use super::Text;
 // Match complete diagnostic messages from the printer engine and document workers.
 pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
     Some(match message {
-        "This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine."
+        "This export requires version 4 diagnostics. Restore a compatible engine or retry with the current engine."
+        | "This export requires version 3 diagnostics. Restore a compatible engine or retry with the current engine."
+        | "This export requires version 4 diagnostics. Update or restore a compatible engine."
+        | "Update or restore an engine with version 4 diagnostics before exporting"
+        | "Retry with an engine supporting version 4 diagnostics"
+        | "Retry with an engine supporting version 3 diagnostics"
+        | "Review this job with the current Studio version"
+        | "Review this job with version 4 diagnostics"
+        | "This export requires version 3 diagnostics. Restore a compatible engine and retry with the current engine."
         | "Update or restore an engine with version 3 diagnostics before exporting"
         | "Retry with a current engine that supports version 3 diagnostics" => Text::JobDependency,
         "Printer registration could not be verified. Repair the printer in Settings."=> Text::PrinterRepairRequired,

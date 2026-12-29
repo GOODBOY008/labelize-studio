@@ -170,14 +170,14 @@ pub fn preflight(
     let digest = labelize_printer_core::engine::hash(&input)?;
     let report = if kind != DocumentKind::Design {
         anyhow::ensure!(
-            identity.supports_diagnostics_v3(),
-            "Update or restore an engine with version 3 diagnostics before exporting"
+            identity.supports_diagnostics_v4(),
+            "Update or restore an engine with version 4 diagnostics before exporting"
         );
         settings
             .job_policy
             .clock_unix_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
-        let result = engine.job_v3(
+        let result = engine.job_v4(
             &JobRequestV2 {
                 input,
                 kind,

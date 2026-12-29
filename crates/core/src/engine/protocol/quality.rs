@@ -262,3 +262,14 @@ impl QualityReport {
         Ok(())
     }
 }
+
+impl QualityFinding {
+    pub fn bytes(&self) -> Option<&Range<usize>> {
+        match self {
+            Self::Occluded(f) | Self::Caption(f) | Self::QuietZone(f) | Self::Uncertain(f) => {
+                f.bytes.as_ref()
+            }
+            Self::Approximate { bytes, .. } => Some(bytes),
+        }
+    }
+}

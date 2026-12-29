@@ -842,7 +842,7 @@ impl Studio {
         if kind != DocumentKind::Design
             && self
                 .fresh_preview()
-                .is_some_and(|p| !p.engine.supports_diagnostics_v3())
+                .is_some_and(|p| !p.engine.supports_diagnostics_v4())
         {
             self.notice = Some(Err(Text::ReportLegacy.into()));
             cx.notify();
@@ -2615,7 +2615,7 @@ impl Render for Studio {
                 details.push(self.t(Text::ReportLegacy).to_owned());
             }
             if missing || page.summary.affected_pages > 0 {
-                details.push(self.language.page_report(page, integrity));
+                details.push(self.language.page_report(page, integrity, None));
             }
             (!details.is_empty()).then(|| details.join("\n"))
         } else {
