@@ -128,10 +128,11 @@ pub struct PrinterApp {
 /// A shared scrollable confirmation keeps all affected pages and the
 /// destination visible, including on platforms with a fixed-width prompt.
 pub(crate) fn review_labels(consent: Consent) -> (Text, Text) {
-    if consent == Consent::MissingBarcodes {
-        (Text::MissingBarcodeTitle, Text::ConfirmMissingBarcodes)
-    } else {
-        (Text::ReviewPrint, Text::AcceptWarning)
+    match consent {
+        Consent::MissingBarcodes => (Text::MissingBarcodeTitle, Text::ConfirmMissingBarcodes),
+        Consent::DamagedBarcodes => (Text::DamagedBarcodeTitle, Text::ConfirmDamagedBarcodes),
+        Consent::MissingAndDamagedBarcodes => (Text::MixedBarcodeTitle, Text::ConfirmMixedBarcodes),
+        Consent::Warnings | Consent::NoWarnings => (Text::ReviewPrint, Text::AcceptWarning),
     }
 }
 
@@ -248,7 +249,10 @@ pub(crate) fn confirm_output(
 ) -> async_channel::Receiver<bool> {
     let (tx, rx) = async_channel::bounded(1);
     let scroll = ScrollHandle::default();
-    let high_risk = matches!(accept, Text::ConfirmMissingBarcodes);
+    let high_risk = matches!(
+        accept,
+        Text::ConfirmMissingBarcodes | Text::ConfirmDamagedBarcodes | Text::ConfirmMixedBarcodes
+    );
     window.open_dialog(cx, move |dialog, window, _| {
         let ok = tx.clone();
         let close = tx.clone();
@@ -1296,7 +1300,7 @@ impl PrinterApp {
                     cx.notify();
                     return None;
                 };
-                if reference.report_id != report.report_id || reference.summary != report.summary {
+                if reference != labelize_printer_core::approval::ReportRef::from(&report) {
                     s.modal = false;
                     s.notice = Some(Err(Text::JobReviewChanged.into()));
                     cx.notify();
@@ -1753,12 +1757,11 @@ impl PrinterApp {
                 }
             }
             if let Some(reference) = job.lifecycle.report.as_ref().filter(|r| {
-                r.summary.affected_pages > 0 || r.required_consent() == Consent::MissingBarcodes
+                r.summary.affected_pages > 0 || r.required_consent() != Consent::NoWarnings
             }) {
-                let counts = reference.summary;
-                let color = if reference.required_consent() == Consent::MissingBarcodes {
+                let color = if reference.required_consent().high_risk() {
                     0xa22a34
-                } else if counts.warnings > 0 {
+                } else if reference.required_consent() == Consent::Warnings {
                     0x734103
                 } else {
                     ACCENT

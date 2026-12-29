@@ -2,7 +2,7 @@
 use super::{Language, Text};
 use labelize_printer_core::approval::ReportRef;
 use labelize_printer_core::engine::protocol::{
-    ElementKind, IntegrityPage, JobPageV2, JobReportV2, Visibility,
+    ElementKind, IntegrityPage, JobPageV2, JobReportV2, QualityFinding, QualityPage, Visibility,
 };
 
 fn mm(v: f64) -> String {
@@ -105,6 +105,16 @@ impl Language {
         if s.partial_barcodes > 0 {
             items.push(self.counted(Text::PartialBarcodeCount, s.partial_barcodes));
         }
+        if let Some(q) = r.quality {
+            warnings = q.warnings;
+            affected = q.affected_pages;
+            if q.damaged_barcodes > 0 {
+                items.insert(
+                    0,
+                    self.counted(Text::DamagedBarcodeCount, q.damaged_barcodes),
+                );
+            }
+        }
         if s.info > 0 && warnings == 0 {
             items.push(self.text(Text::ReportInfoOnly).into());
         }
@@ -118,13 +128,120 @@ impl Language {
         ));
         items.join("\n")
     }
-    pub fn page_report(self, p: &JobPageV2, integrity: Option<&IntegrityPage>) -> String {
+    fn quality_finding(self, finding: &QualityFinding) -> String {
+        use QualityFinding::*;
+        let mut lines = Vec::new();
+        match finding {
+            Approximate {
+                element, reason, ..
+            } => {
+                let kind = match reason.as_str() {
+                    "qr.model" => Text::ApproximateQr,
+                    "datamatrix.inverse" => Text::ApproximateInverse,
+                    "pdf417.caption" => Text::ApproximateCaption,
+                    "pdf417.center" => Text::ApproximateCenter,
+                    "pdf417.print_box" => Text::ApproximateBox,
+                    "pdf417.auto_size" => Text::ApproximateSize,
+                    _ => Text::ReportUnavailable,
+                };
+                lines.push(self.format(
+                    Text::QualityApproximation,
+                    &[
+                        ("element", &element.to_string()),
+                        ("reason", self.text(kind)),
+                    ],
+                ));
+            }
+            Occluded(b) | QuietZone(b) | Caption(b) | Uncertain(b) => {
+                let kind = match finding {
+                    Occluded(_) => Text::QualityOccluded,
+                    QuietZone(_) => Text::QualityQuiet,
+                    Caption(_) => Text::QualityCaption,
+                    _ => Text::QualityUncertain,
+                };
+                let symbol = match b.symbology.as_str() {
+                    "code128" => "Code 128",
+                    "code39" => "Code 39",
+                    "itf" => "ITF",
+                    "ean13" => "EAN-13",
+                    "ean8" => "EAN-8",
+                    "upca" => "UPC-A",
+                    "upce" => "UPC-E",
+                    "qr" => "QR",
+                    "datamatrix" => "Data Matrix",
+                    "pdf417" => "PDF417",
+                    "micro_pdf417" => "MicroPDF417",
+                    "aztec" => "Aztec",
+                    "maxicode" => "MaxiCode",
+                    _ => self.text(Text::ReportBarcode),
+                };
+                lines.push(self.format(
+                    kind,
+                    &[("symbol", symbol), ("element", &b.element.to_string())],
+                ));
+                if let (Some(n), Some([l, t, r, bottom])) = (b.other_element, b.intersection_dots) {
+                    lines.push(format!(
+                        "{} · {}",
+                        self.format(Text::QualityOther, &[("number", &n.to_string())]),
+                        self.format(
+                            Text::QualityIntersection,
+                            &[
+                                ("width", &r.saturating_sub(l).to_string()),
+                                ("height", &bottom.saturating_sub(t).to_string())
+                            ]
+                        )
+                    ));
+                }
+                let [x, y, right, bottom] = b.affected_dots;
+                lines.push(self.format(
+                    Text::QualityArea,
+                    &[
+                        ("x", &x.to_string()),
+                        ("y", &y.to_string()),
+                        ("right", &right.to_string()),
+                        ("bottom", &bottom.to_string()),
+                        ("count", &b.changed_dots.to_string()),
+                    ],
+                ));
+            }
+        }
+        if let Some(span) = finding.bytes() {
+            lines.push(self.format(
+                Text::ReportBytes,
+                &[
+                    ("start", &span.start.to_string()),
+                    ("end", &span.end.to_string()),
+                ],
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn page_report(
+        self,
+        p: &JobPageV2,
+        integrity: Option<&IntegrityPage>,
+        quality: Option<&QualityPage>,
+    ) -> String {
         let g = &p.geometry;
         let size = format!("{} × {}", mm(g.width_mm), mm(g.height_mm));
         let mut items = vec![self.format(
             Text::ReportPage,
             &[("number", &p.number.to_string()), ("size", &size)],
         )];
+        if let Some(q) = quality.filter(|q| q.layout_warnings > 0 || !q.findings.is_empty()) {
+            items.push(self.format(
+                Text::QualityCopy,
+                &[
+                    ("format", &q.format.to_string()),
+                    ("copy", &q.copy.to_string()),
+                    ("copies", &q.copies.to_string()),
+                ],
+            ));
+            let mut facts = q.findings.iter().collect::<Vec<_>>();
+            facts.sort_by_key(|f| !matches!(f, QualityFinding::Occluded(_)));
+            items.extend(facts.into_iter().map(|f| self.quality_finding(f)));
+        }
         if let Some(i) = integrity.filter(|i| !i.omissions.is_empty()) {
             items.push(self.format(
                 Text::CapacityPage,
@@ -211,8 +328,10 @@ impl Language {
     }
     pub fn job_report(self, report: &JobReportV2) -> String {
         let mut body = vec![self.report_summary(&ReportRef::from(report))];
-        // Put the highest-impact pages first. Keep the printed page numbers
-        // and every ignored media declaration, even when examples are capped.
+        if report.damaged_barcodes() > 0 {
+            body.push(self.text(Text::QualityClarity).into());
+        }
+        // Keep page and copy numbers in print order within each risk level.
         let mut pages = report
             .pages
             .iter()
@@ -221,19 +340,24 @@ impl Language {
                 (
                     p,
                     report.integrity.as_ref().and_then(|i| i.pages.get(index)),
+                    report.quality.as_ref().and_then(|q| q.pages.get(index)),
                 )
             })
-            .filter(|(p, i)| {
-                p.summary.affected_pages != 0 || i.is_some_and(|v| !v.omissions.is_empty())
+            .filter(|(p, i, q)| {
+                p.summary.affected_pages != 0
+                    || i.is_some_and(|v| !v.omissions.is_empty())
+                    || q.is_some_and(|v| !v.findings.is_empty())
             })
             .collect::<Vec<_>>();
-        pages.sort_by_key(|(p, i)| {
+        pages.sort_by_key(|(p, i, q)| {
             (
-                p.summary.outside_barcodes == 0 && i.is_none_or(|v| v.omissions.is_empty()),
-                p.summary.warnings == 0,
+                p.summary.outside_barcodes == 0
+                    && i.is_none_or(|v| v.omissions.is_empty())
+                    && q.is_none_or(|v| v.damaged_barcodes == 0),
+                p.summary.warnings == 0 && q.is_none_or(|v| v.findings.is_empty()),
             )
         });
-        body.extend(pages.into_iter().map(|(p, i)| self.page_report(p, i)));
+        body.extend(pages.into_iter().map(|(p, i, q)| self.page_report(p, i, q)));
         body.join("\n\n")
     }
 }

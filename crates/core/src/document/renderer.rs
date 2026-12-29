@@ -262,7 +262,9 @@ pub fn preview_detailed(
             output: JobOutput::Preview,
             expected_report_id: None,
         };
-        let reply = if client.identity.supports_diagnostics_v3() {
+        let reply = if client.identity.supports_diagnostics_v4() {
+            client.job_v4(&request, cancel)?
+        } else if client.identity.supports_diagnostics_v3() {
             client.job_v3(&request, cancel)?
         } else {
             client.job_v2(&request, cancel)?
