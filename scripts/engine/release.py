@@ -113,7 +113,7 @@ def package(args):
     if identity['protocol'] != 1 or not all(v in identity['design_versions'] for v in range(1, 6)):
         raise ValueError('Incompatible runtime metadata')
     required = {'detect', 'render', 'vector_pdf', 'preview', 'design_zpl', 'export_template',
-                'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2', 'job_diagnostics_v3',
+                'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2', 'job_diagnostics_v3', 'job_diagnostics_v4',
                 'bind_template_v3', 'job_declared_copies_v1'}
     if not required.issubset(identity['capabilities']):
         raise ValueError('Engine does not implement the job protocol')

@@ -71,6 +71,45 @@ pub(super) fn failure(error: job::JobError) -> JobFailure {
     }
 }
 
+pub(super) fn target(settings: &Settings) -> job::AnalysisTarget {
+    job::AnalysisTarget {
+        output: labelize::OutputOptions {
+            mode: match settings.render_mode {
+                RenderMode::Vector => labelize::OutputMode::Vector,
+                RenderMode::Raster => labelize::OutputMode::Raster,
+            },
+            scale: settings.output_scale().into(),
+            ..Default::default()
+        },
+        pdf: settings.format == OutputFormat::Pdf,
+        antialias: settings.antialias,
+        ..Default::default()
+    }
+}
+
+pub(super) fn requires_quality(
+    page: usize,
+    quality: Option<(&job::QualityPage, usize)>,
+) -> JobFailure {
+    let message=format!("Page {page} requires barcode or command review. Update Studio to review this job, or correct the original label.");
+    JobFailure {
+        code: "job.invalid".into(),
+        page: Some(page),
+        bytes: quality.map(|(p, _)| p.source_bytes.clone()),
+        message,
+        integrity: quality.map(|(p, total)| {
+            Box::new(crate::engine::protocol::FailureContext {
+                input_complete: true,
+                expected_pages: Some(total),
+                source_format: Some(p.format),
+                format_start: Some(p.source_bytes.start),
+                format_bytes: Some(p.source_bytes.clone()),
+                ..Default::default()
+            })
+        }),
+    }
+}
+
 pub(super) fn prepare(
     bytes: &[u8],
     kind: DocumentKind,
@@ -84,7 +123,15 @@ pub(super) fn prepare(
         (_, false) => Framing::Complete,
     };
     let options = options(bytes, kind, settings, policy, framing)?;
-    let prepared = job::prepare(bytes, &options).map_err(failure)?;
+    let (prepared, layout) =
+        job::prepare_with_layout_guard(bytes, &options, &target(settings)).map_err(failure)?;
+    if let Some(page) = layout
+        .pages
+        .iter()
+        .find(|p| p.summary.outside_barcodes > 0 || p.summary.partial_barcodes > 0)
+    {
+        return Err(requires_quality(page.number, None).into());
+    }
     for page in prepared.pages() {
         validate_media(page.geometry().width_mm, page.geometry().height_mm)?;
         page.output_size(f64::from(settings.output_scale()))

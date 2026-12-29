@@ -179,7 +179,10 @@ pub struct JobPageV2 {
 #[serde(deny_unknown_fields)]
 pub struct JobReportV2 {
     pub version: u32,
-    /// Only present on render_job_v3. V2 serialization and digest remain unchanged.
+    /// Optional on the wire so older report digests remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Box<super::QualityReport>>,
+    /// Only present on versions 3 and 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<Box<IntegrityReport>>,
     pub report_id: String,
@@ -437,10 +440,17 @@ impl JobReportV2 {
             page.findings
                 .sort_by_cached_key(|f| serde_json::to_vec(f).unwrap_or_default());
         }
+        if let Some(quality) = canonical.quality.as_mut() {
+            for p in &mut quality.pages {
+                p.findings
+                    .sort_by_cached_key(|f| serde_json::to_vec(f).unwrap_or_default());
+            }
+        }
         let mut hash = Sha256::new();
         hash.update(match self.version {
             2 => b"labelize-studio.job-report.v2\0",
             3 => b"labelize-studio.job-report.v3\0",
+            4 => b"labelize-studio.job-report.v4\0",
             _ => bail!("Unsupported job report version"),
         });
         hash.update(serde_json::to_vec(&canonical)?);
@@ -452,15 +462,23 @@ impl JobReportV2 {
             .map_or(self.summary.outside_barcodes, |p| p.missing_barcodes)
     }
 
+    pub fn damaged_barcodes(&self) -> usize {
+        self.quality.as_ref().map_or(0, |q| q.damaged_barcodes)
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.summary.warnings > 0
+            || self.missing_barcodes() > 0
+            || self.quality.as_ref().is_some_and(|q| q.warnings > 0)
+    }
+
     pub fn analysis_reason(&self, request: &JobRequestV2) -> Option<AnalysisReason> {
         match request.output {
             JobOutput::Inspect => Some(AnalysisReason::Inspect),
             JobOutput::Preview => None,
             _ => match &request.expected_report_id {
                 Some(expected) if expected != &self.report_id => Some(AnalysisReason::Changed),
-                None if self.summary.warnings > 0 || self.missing_barcodes() > 0 => {
-                    Some(AnalysisReason::Findings)
-                }
+                None if self.has_warnings() => Some(AnalysisReason::Findings),
                 _ => None,
             },
         }
@@ -492,13 +510,19 @@ impl JobReportV2 {
         ensure!(
             engine.supports_diagnostics_v2()
                 && (!request.settings.job_policy.declared_copies
-                    || (operation == Diagnostics::V3 && engine.supports_declared_copies()))
+                    || (operation != Diagnostics::V2 && engine.supports_declared_copies()))
                 && &self.engine == engine
+                && self.quality.is_some() == (operation == Diagnostics::V4)
                 && match operation {
                     Diagnostics::V2 =>
                         self.version == 2
                             && self.integrity.is_none()
                             && self.complete == (request.output != JobOutput::Preview),
+                    Diagnostics::V4 =>
+                        engine.supports_diagnostics_v4()
+                            && self.version == 4
+                            && self.integrity.is_some()
+                            && self.complete,
                     Diagnostics::V3 =>
                         engine.supports_diagnostics_v3()
                             && self.version == 3
@@ -531,6 +555,9 @@ impl JobReportV2 {
         let mut detail_bytes = 0;
         if let Some(integrity) = &self.integrity {
             integrity.validate(self, input.len(), &mut detail_bytes)?;
+        }
+        if let Some(quality) = &self.quality {
+            quality.validate(self, &mut detail_bytes)?;
         }
         for (index, p) in self.pages.iter().enumerate() {
             let g = &p.geometry;
@@ -598,6 +625,9 @@ impl JobReplyV2 {
             Self::Rejected { failure: f } => {
                 match (operation, f.integrity.as_deref()) {
                     (Diagnostics::V2, None) if engine.supports_diagnostics_v2() => (),
+                    (Diagnostics::V4, Some(c)) if engine.supports_diagnostics_v4() => {
+                        c.validate(f, input.len())?
+                    }
                     (Diagnostics::V3, Some(c)) if engine.supports_diagnostics_v3() => {
                         c.validate(f, input.len())?
                     }
@@ -614,7 +644,7 @@ impl JobReplyV2 {
                             | "layout.invalid"
                             | "options.invalid"
                             | "limit.exceeded"
-                    ) || (operation == Diagnostics::V3 && f.code == "job.page_loss"))
+                    ) || (operation != Diagnostics::V2 && f.code == "job.page_loss"))
                         && f.page.is_none_or(|n| (1..=MAX_PAGES + 1).contains(&n))
                         && f.bytes
                             .as_ref()

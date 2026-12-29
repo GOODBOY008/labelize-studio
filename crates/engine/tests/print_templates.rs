@@ -48,27 +48,92 @@ fn load_template(lang: TemplateLanguage, bytes: &[u8]) -> PrintTemplate {
     let language = Language::from_name(lang.extension()).unwrap();
     PrintTemplate::load(language, bytes).unwrap_or_else(|e| panic!("{lang:?}: {e}"))
 }
-fn printed(bytes: &[u8], lang: TemplateLanguage, dpmm: i32, width: f64, height: f64) -> GrayImage {
-    let kind = lang.document_kind();
-    let mut page = None;
-    document::render(
-        bytes,
-        kind,
-        &Settings {
-            dpmm,
-            width_mm: width,
-            height_mm: height,
-            output_dir: std::env::temp_dir(),
-            ..Default::default()
-        },
-        |p| {
-            assert!(page.is_none(), "one job must yield one label");
-            page = Some(p.pixels);
-            Ok(())
-        },
+fn checked_preview(
+    bytes: &[u8],
+    lang: TemplateLanguage,
+    mut settings: Settings,
+) -> (GrayImage, bool) {
+    use labelize_printer_core::engine::protocol::{
+        JobOutput, JobReplyV2, JobRequestV2, QualityFinding,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("filled");
+    fs::write(&input, bytes).unwrap();
+    let directory = root.path().join("pages");
+    settings.job_policy.clock_unix_ms = Some(0);
+    let request = JobRequestV2 {
+        input,
+        directory: directory.clone(),
+        kind: lang.document_kind(),
+        settings,
+        output: JobOutput::Preview,
+        expected_report_id: None,
+    };
+    let reply = document::render_job_v4(&request).unwrap();
+    let JobReplyV2::Ready { report, artifacts } = reply else {
+        panic!("{lang:?}: {reply:?}")
+    };
+    let quality = report.quality.as_ref().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    let page = &quality.pages[0];
+    // The literal interpolation test deliberately puts the final glyphs
+    // in the QR symbol. Error correction can still decode the order number.
+    let literal = b"Return {{product}}";
+    let overlaps =
+        lang == TemplateLanguage::Cpcl && bytes.windows(literal.len()).any(|s| s == literal);
+    assert_eq!(
+        quality.damaged_barcodes,
+        usize::from(overlaps),
+        "{lang:?}: {quality:?}"
+    );
+    for warning in &page.findings {
+        match warning {
+            QualityFinding::Occluded(f) if overlaps && f.symbology == "qr" => {
+                assert_eq!(f.changed_dots, 87);
+                assert_eq!(f.intersection_dots, Some([584, 112, 602, 146]));
+            }
+            QualityFinding::QuietZone(f)
+                if lang == TemplateLanguage::Cpcl && f.symbology == "qr" => {}
+            QualityFinding::Approximate { reason, .. }
+                if lang == TemplateLanguage::Epl && reason.starts_with("pdf417.") => {}
+            f => panic!("Unexpected {lang:?} print issue {f:?}"),
+        }
+    }
+    (
+        image::open(directory.join(&artifacts[0]))
+            .unwrap()
+            .to_luma8(),
+        !page.findings.is_empty(),
     )
-    .unwrap_or_else(|e| panic!("{lang:?}: {e:#}"));
-    page.expect("one printable label")
+}
+
+fn printed(bytes: &[u8], lang: TemplateLanguage, dpmm: i32, width: f64, height: f64) -> GrayImage {
+    let settings = Settings {
+        dpmm,
+        width_mm: width,
+        height_mm: height,
+        output_dir: std::env::temp_dir(),
+        ..Default::default()
+    };
+    let (page, warning) = checked_preview(bytes, lang, settings.clone());
+    // Old hosts use direct rendering, so the same examples also exercise
+    // refusal of previously invisible risks and clean output parity.
+    let mut legacy = None;
+    let result = document::render(bytes, lang.document_kind(), &settings, |p| {
+        assert!(legacy.is_none());
+        legacy = Some(p.pixels);
+        Ok(())
+    });
+    if warning {
+        assert!(result.is_err() && legacy.is_none(), "{lang:?}");
+    } else {
+        result.unwrap();
+        assert!(
+            legacy.as_ref() == Some(&page),
+            "{lang:?}: different clean output"
+        );
+    }
+    page
 }
 #[test]
 fn language_profiles_round_trip_at_the_lowest_portable_version() {
@@ -406,7 +471,10 @@ fn check_print_order(lang: TemplateLanguage) {
     for (order, product) in [("SO-00042", "Thermal labels"), ("SO-00043", literal)] {
         let bytes = fill_order(lang, &template, order, product);
         let page = printed(&bytes, lang, 8, d.width_mm, d.height_mm);
-        let parsed = document::parse(&bytes, lang.document_kind(), &Settings::default()).unwrap();
+        // Read the original text fields even when unattended render is blocked.
+        let parsed =
+            labelize::parse_labels(Language::from_name(lang.extension()).unwrap(), &bytes, 8)
+                .unwrap();
         let lines: Vec<_> = parsed[0]
             .elements
             .iter()
@@ -844,14 +912,22 @@ fn template_previews_match_native_jobs_and_scan() {
                         }),
                     };
                     let dir = tempfile::tempdir_in(temp.path()).unwrap();
-                    let result = document::preview(&request, dir.path()).unwrap();
-                    assert_eq!(result.len(), 1);
-                    jobs.push(fs::read(dir.path().join(FILLED_JOB)).unwrap());
-                    pages.push(
-                        image::open(dir.path().join(&result[0].file))
-                            .unwrap()
-                            .to_luma8(),
-                    );
+                    assert!(document::bind_template(&request, dir.path()).unwrap());
+                    let data = fs::read(dir.path().join(FILLED_JOB)).unwrap();
+                    let (page, warning) = checked_preview(&data, lang, settings.clone());
+                    let legacy = dir.path().join("legacy");
+                    let preview = document::preview(&request, &legacy);
+                    if warning {
+                        assert!(preview.is_err() && !legacy.join("page-1.png").exists());
+                    } else {
+                        let files = preview.unwrap();
+                        assert_eq!(files.len(), 1);
+                        assert!(
+                            page == image::open(legacy.join(&files[0].file)).unwrap().to_luma8()
+                        );
+                    }
+                    jobs.push(data);
+                    pages.push(page);
                 }
                 assert_eq!(jobs[0], jobs[1]);
                 if dpmm == 8 {

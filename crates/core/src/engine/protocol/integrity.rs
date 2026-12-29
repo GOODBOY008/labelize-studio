@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, ops::Range};
 pub enum Diagnostics {
     V2,
     V3,
+    V4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +143,7 @@ impl IntegrityReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FailureContext {
     pub input_complete: bool,

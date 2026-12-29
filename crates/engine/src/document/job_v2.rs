@@ -3,16 +3,17 @@ use super::{job, read_input};
 use crate::{
     engine::protocol::{Diagnostics, JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
     paths::atomic_write,
-    OutputFormat, RenderMode,
 };
 use anyhow::{ensure, Result};
-use labelize::job::{
-    prepare_with_integrity_and_copies, prepare_with_report, AnalysisTarget, CopyPolicy, Framing,
-};
+use labelize::job::{prepare_with_layout_guard, prepare_with_quality, CopyPolicy, Framing};
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
     run(request, Diagnostics::V2)
+}
+
+pub fn render_job_v4(request: &JobRequestV2) -> Result<JobReplyV2> {
+    run(request, Diagnostics::V4)
 }
 
 pub fn render_job_v3(request: &JobRequestV2) -> Result<JobReplyV2> {
@@ -24,7 +25,7 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
     let input = read_input(&request.input)?;
     let settings = &request.settings;
     ensure!(
-        operation == Diagnostics::V3 || !settings.job_policy.declared_copies,
+        operation != Diagnostics::V2 || !settings.job_policy.declared_copies,
         "Declared copies require version 3 diagnostics"
     );
     let preview = request.output == JobOutput::Preview;
@@ -39,24 +40,16 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
             Framing::Complete
         },
     )?;
-    let target = AnalysisTarget {
-        output: labelize::OutputOptions {
-            mode: match settings.render_mode {
-                RenderMode::Vector => labelize::OutputMode::Vector,
-                RenderMode::Raster => labelize::OutputMode::Raster,
-            },
-            scale: settings.output_scale().into(),
-            ..Default::default()
-        },
-        pdf: settings.format == OutputFormat::Pdf,
-        antialias: settings.antialias,
-        ..Default::default()
-    };
-    let (prepared, analysis, integrity) = match operation {
-        Diagnostics::V2 => match prepare_with_report(&input, &options, &target) {
-            Ok(checked) => {
-                let (job, layout) = checked.into_parts();
-                (job, layout, None)
+    let target = job::target(settings);
+    let (prepared, analysis, integrity, quality) = match operation {
+        Diagnostics::V2 => match prepare_with_layout_guard(&input, &options, &target) {
+            Ok((prepared, layout)) => {
+                if let Some(page) = layout.pages.iter().find(|p| p.summary.partial_barcodes > 0) {
+                    return Ok(JobReplyV2::Rejected {
+                        failure: job::requires_quality(page.number, None),
+                    });
+                }
+                (prepared, layout, None, None)
             }
             Err(e) => {
                 return Ok(JobReplyV2::Rejected {
@@ -64,30 +57,48 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
                 })
             }
         },
-        Diagnostics::V3 => match prepare_with_integrity_and_copies(
-            &input,
-            &options,
-            &target,
-            if settings.job_policy.declared_copies {
+        Diagnostics::V3 | Diagnostics::V4 => {
+            let copies = if settings.job_policy.declared_copies {
                 CopyPolicy::Declared
             } else {
                 CopyPolicy::Compatible
-            },
-        ) {
-            Ok(checked) => {
-                let (job, layout, evidence) = checked.into_parts();
-                (
-                    job,
-                    layout,
-                    Some(serde_json::from_value(serde_json::to_value(evidence)?)?),
-                )
+            };
+            let checked = match prepare_with_quality(&input, &options, &target, copies) {
+                Ok(checked) => checked,
+                Err(e) => {
+                    let mut failure = job::failure(e.error);
+                    failure.integrity =
+                        Some(serde_json::from_value(serde_json::to_value(e.context)?)?);
+                    return Ok(JobReplyV2::Rejected { failure });
+                }
+            };
+            let (verified, quality) = checked.into_parts();
+            // A host that can only confirm layout warnings or whole missing
+            // barcodes cannot express consent for damaged modules.
+            if operation == Diagnostics::V3 {
+                if let Some(p) = quality
+                    .pages
+                    .iter()
+                    .find(|p| p.damaged_barcodes > 0 || !p.findings.is_empty())
+                {
+                    return Ok(JobReplyV2::Rejected {
+                        failure: job::requires_quality(p.page, Some((p, quality.pages.len()))),
+                    });
+                }
             }
-            Err(e) => {
-                let mut failure = job::failure(e.error);
-                failure.integrity = Some(serde_json::from_value(serde_json::to_value(e.context)?)?);
-                return Ok(JobReplyV2::Rejected { failure });
-            }
-        },
+            let (prepared, layout, evidence) = verified.into_parts();
+            let extra = if operation == Diagnostics::V4 {
+                Some(serde_json::from_value(serde_json::to_value(quality)?)?)
+            } else {
+                None
+            };
+            (
+                prepared,
+                layout,
+                Some(serde_json::from_value(serde_json::to_value(evidence)?)?),
+                extra,
+            )
+        }
     };
     ensure!(analysis.version == 2, "Unsupported layout report");
     let engine = crate::identity();
@@ -98,7 +109,12 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
     // Use the SDK's typed wire fields directly. A new, unrecognized safety
     // fact must fail validation rather than disappear during conversion.
     let mut report = JobReportV2 {
-        version: if integrity.is_some() { 3 } else { 2 },
+        version: match operation {
+            Diagnostics::V2 => 2,
+            Diagnostics::V3 => 3,
+            Diagnostics::V4 => 4,
+        },
+        quality,
         integrity,
         engine: engine.clone(),
         report_id: String::new(),
