@@ -177,6 +177,7 @@ cargo build -p labelize-studio-engine --locked
 cargo test -p labelize-printer-updater --locked
 cargo test -p labelize-printer-core --no-default-features --locked
 cargo test -p labelize-printer-core --locked
+cargo test -p labelize-printer-daemon --locked
 cargo test -p labelize-studio-engine --locked
 cargo test -p labelize-printer --lib --bins --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
