@@ -74,6 +74,15 @@ enum Action {
         output: PathBuf,
         #[arg(long)]
         dpmm: i32,
+        /// Confirm this exact template, destination and sample review.
+        #[arg(long)]
+        review_id: Option<String>,
+        #[arg(long, requires = "review_id")]
+        accept_warnings: bool,
+        #[arg(long, requires = "review_id")]
+        accept_missing_barcodes: bool,
+        #[arg(long, requires = "review_id")]
+        accept_damaged_barcodes: bool,
     },
     Status,
     /// Inspect recent jobs and settings even if no background service is running.
@@ -306,14 +315,100 @@ fn run() -> Result<()> {
             language,
             output,
             dpmm,
+            review_id,
+            accept_warnings,
+            accept_missing_barcodes,
+            accept_damaged_barcodes,
         } => {
-            let design: design::DesignDocument =
-                serde_json::from_slice(&document::read_input(&input)?)?;
-            if output.exists() && fs::canonicalize(&output)? == fs::canonicalize(&input)? {
-                bail!("Choose a different path from the editable design");
+            use approval::Consent;
+            let bytes = document::read_input(&input)?;
+            let review = engine::Client::new(&paths)?
+                .prepare_template(&bytes, language, dpmm)?
+                .select(&output, Some(&input))?;
+            let needed = review.required_consent();
+            eprintln!("Fixed content and available samples checked. Check each actual record from the original design. Background images in a standalone template cannot be verified.");
+            for (label, part) in [
+                ("Fixed layer", review.fixed()),
+                ("Sample record", review.sample()),
+            ] {
+                if let Some(r) = part {
+                    eprintln!(
+                        "{label}: {} missing, {} damaged, {} warnings",
+                        r.missing_barcodes(),
+                        r.damaged_barcodes(),
+                        r.quality.as_ref().map_or(0, |q| q.warnings)
+                    );
+                    for symbols in r.coverage.iter().flat_map(|c| &c.pages) {
+                        for item in symbols
+                            .iter()
+                            .filter(|v| v.body != engine::protocol::BodyStatus::Intact)
+                        {
+                            eprintln!(
+                                "  object {} · {} · {:?}",
+                                item.source.object, item.source.kind, item.body
+                            );
+                        }
+                    }
+                    for (i, page) in r.pages.iter().enumerate() {
+                        for entry in &page.findings {
+                            eprintln!(
+                                "  page {} · {} · {}",
+                                page.number, entry.code, entry.message
+                            );
+                        }
+                        if let Some(quality) = r.quality.as_ref().and_then(|q| q.pages.get(i)) {
+                            use engine::protocol::QualityFinding::*;
+                            for finding in &quality.findings {
+                                let (element, reason) = match finding {
+                                    QuietZone(v) => (v.element, "ink in the quiet zone"),
+                                    QuietClipped(v) => {
+                                        (v.element, "quiet zone extends beyond the paper")
+                                    }
+                                    Caption(v) => (v.element, "caption changed"),
+                                    Occluded(v) => (v.element, "barcode may not scan"),
+                                    Uncertain(v) => (v.element, "check barcode contrast"),
+                                    Approximate {
+                                        element, reason, ..
+                                    } => (*element, reason.as_str()),
+                                };
+                                if let Some(object) = r.design_object(i, element) {
+                                    eprintln!("  object {object} · {reason}");
+                                } else {
+                                    eprintln!("  page {} · {reason}", page.number);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            return engine::Client::new(&paths)?
-                .scope(|| atomic_write(&output, &design.to_print_template(language, dpmm)?));
+            let given = match (
+                accept_warnings,
+                accept_missing_barcodes,
+                accept_damaged_barcodes,
+            ) {
+                (true, false, false) => Consent::Warnings,
+                (false, true, true) => Consent::MissingAndDamagedBarcodes,
+                (false, true, false) => Consent::MissingBarcodes,
+                (false, false, true) => Consent::DamagedBarcodes,
+                (false, false, false) => Consent::NoWarnings,
+                _ => bail!("Choose the specific barcode risk instead of general warnings"),
+            };
+            let id = review.review_id().to_string();
+            if given != needed || (needed != Consent::NoWarnings && review_id.as_ref() != Some(&id))
+            {
+                let flag = match needed {
+                    Consent::Warnings => "--accept-warnings",
+                    Consent::MissingAndDamagedBarcodes => {
+                        "--accept-missing-barcodes --accept-damaged-barcodes"
+                    }
+                    Consent::MissingBarcodes => "--accept-missing-barcodes",
+                    Consent::DamagedBarcodes => "--accept-damaged-barcodes",
+                    Consent::NoWarnings => bail!("The template review changed"),
+                };
+                bail!("Template was not saved. Review {} before repeating this command with --review-id {id} {flag}",review.path().display());
+            }
+            review.save(&paths, review_id.as_deref().unwrap_or(&id), given)?;
+            return Ok(());
         }
         Action::Preview { request, output } => {
             let request: document::PreviewRequest =

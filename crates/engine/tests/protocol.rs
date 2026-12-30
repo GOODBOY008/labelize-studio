@@ -352,10 +352,25 @@ fn host_facades_preserve_native_scaling_templates_and_empty_file_detection() -> 
             );
         }
         for language in host::TemplateLanguage::ALL {
-            assert_eq!(
-                host.to_print_template(language, 8)?,
-                native.to_print_template(language.extension().parse()?, 8)?
-            );
+            let expected = native.to_print_template(language.extension().parse()?, 8)?;
+            // The historical EPL fixture uses continuous stock, a reviewable
+            // approximation. A legacy save cannot authorize that warning.
+            if language == host::TemplateLanguage::Epl {
+                use labelize_printer_core::approval::Consent;
+                assert!(host.to_print_template(language, 8).is_err());
+                let path = temporary.path().join("checked.tpl.epl");
+                let save = client
+                    .prepare_template(bytes, language, 8)?
+                    .select(&path, None)?;
+                assert_eq!(save.required_consent(), Consent::Warnings);
+                assert_eq!(save.sample().unwrap().summary.warnings, 1);
+                assert!(!path.exists());
+                let id = save.review_id().to_string();
+                save.save(&paths, &id, Consent::Warnings)?;
+                assert_eq!(fs::read(path)?, expected);
+            } else {
+                assert_eq!(host.to_print_template(language, 8)?, expected);
+            }
         }
         Ok(())
     })

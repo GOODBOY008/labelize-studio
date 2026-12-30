@@ -208,6 +208,12 @@ pub enum Operation {
         request: PathBuf,
         directory: PathBuf,
     },
+    PrepareTemplateV1 {
+        input: PathBuf,
+        language: String,
+        dpmm: i32,
+        directory: PathBuf,
+    },
     BindDesignV1 {
         request: PathBuf,
         directory: PathBuf,

@@ -148,8 +148,8 @@ pub fn export_template(
     bytes: Vec<u8>,
     language: labelize_printer_core::design::TemplateLanguage,
     dpmm: i32,
-) -> Result<Vec<u8>> {
-    labelize_printer_core::engine::Client::new(paths)?.export_template(&bytes, language, dpmm)
+) -> Result<labelize_printer_core::engine::TemplateCandidate> {
+    labelize_printer_core::engine::Client::new(paths)?.prepare_template(&bytes, language, dpmm)
 }
 
 pub enum ExportInput {

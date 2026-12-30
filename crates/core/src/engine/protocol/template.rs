@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, ops::Range, path::Path};
 
 pub const BIND_TEMPLATE_V4: &str = "bind_template_v4";
+/// Inspect-only. A fixed layer can never stand in for a filled template.
+pub const FIXED_MAP_VERSION: u32 = 3;
 pub const TEMPLATE_MAP: &str = "template-map.json";
 pub const TEMPLATE_LAYOUT_VERSION: u32 = 1;
 
@@ -102,9 +104,16 @@ impl TemplateMap {
         ensure!(
             matches!(
                 (self.version, self.symbols.is_some()),
-                (super::SYMBOL_MAP_VERSION, true) | (TEMPLATE_LAYOUT_VERSION, false)
+                (super::SYMBOL_MAP_VERSION | FIXED_MAP_VERSION, true)
+                    | (TEMPLATE_LAYOUT_VERSION, false)
             ) && self.kind != DocumentKind::Design
-                && !self.fields.is_empty()
+                && self.fields.is_empty() == (self.version == FIXED_MAP_VERSION)
+                && (self.version != FIXED_MAP_VERSION
+                    || (self.values_sha256 == JobReportV2::input_digest(&[])
+                        && self
+                            .symbols
+                            .as_ref()
+                            .is_some_and(|s| s.inventory.iter().all(|i| !i.variable))))
                 && self.dpmm > 0
                 && self.template_len > 0
                 && (1..=crate::MAX_INPUT_BYTES).contains(&(self.input_len as u64))
@@ -153,7 +162,8 @@ impl TemplateMap {
 
     pub fn check_job(&self, request: &JobRequestV2, bytes: &[u8]) -> Result<()> {
         ensure!(
-            self.kind == request.kind
+            (self.version != FIXED_MAP_VERSION || request.output == super::JobOutput::Inspect)
+                && self.kind == request.kind
                 && self.dpmm == request.settings.dpmm
                 && self.input_len == bytes.len()
                 && self.input_sha256 == JobReportV2::input_digest(bytes),
@@ -226,5 +236,21 @@ impl JobReportV2 {
             .template
             .as_ref()
             .map(|t| t.map_sha256.as_str())
+    }
+}
+
+pub fn proof_settings(width_mm: f64, height_mm: f64, dpmm: i32) -> crate::Settings {
+    crate::Settings {
+        width_mm,
+        height_mm,
+        dpmm,
+        output_dir: std::env::temp_dir(),
+        format: crate::OutputFormat::Png,
+        job_policy: super::JobPolicy {
+            paper: super::PaperMode::Fixed,
+            clock_unix_ms: Some(0),
+            declared_copies: false,
+        },
+        ..Default::default()
     }
 }

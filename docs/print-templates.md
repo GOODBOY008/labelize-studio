@@ -39,6 +39,33 @@ labelize template render shipping.tpl.tspl --data first.json --dpmm 8 --width 10
 labelize template render shipping-logo.tpl.dpl --data second.json --dpmm 8 --width 100 --height 50 -o order.pdf
 ```
 
+### Check the original design in Studio
+
+Keep the editable `.labelize.json` alongside your records. Studio checks each
+visible barcode before saving a design as PNG, PDF or bitmap ZPL. Locked
+objects still print. Hidden objects are excluded. When saving a template,
+Studio checks the fixed layer separately from the sample record. Accepting
+a warning for that file cannot authorize a later print.
+
+From the `examples/print-templates` directory, use the Studio daemon to
+submit a record with the original design. Use an installed engine that
+supports design and bound-output checks.
+
+```sh
+labelize-printer-daemon submit shipping.labelize.json --template-language zpl --values first.json --format png --wait
+labelize-printer-daemon export-template shipping.labelize.json --language zpl --dpmm 8 --output order.tpl.zpl
+```
+
+A background submission with a warning waits for review while the queue
+continues. Check the report and use the matching risk decision. For a
+standalone template, review the affected objects and repeat the save with
+the printed review ID and matching flags. Changing the source, engine,
+destination or existing file invalidates that review.
+
+A reopened `.tpl.*` retains its original format. Only recognizable native
+symbols can be checked. Background images have no inventory of barcodes.
+Keep using the original design to recheck those symbols for each order.
+
 ### Checking filled jobs in Studio
 
 Engines with `bind_template_v4` keep the field order separate from the

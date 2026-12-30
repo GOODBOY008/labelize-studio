@@ -449,3 +449,147 @@ fn a_design_hold_never_blocks_the_next_job_or_reuses_old_consent() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn old_operations_cannot_turn_a_damaged_design_into_reusable_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("app"))?;
+    let engine = Client::new(&paths)?;
+    let req = request(tmp.path(), OutputFormat::Png, RenderMode::Raster);
+    let mut data = design("gone");
+    fs::write(&req.input, serde_json::to_vec(&data)?)?;
+    let output = tmp.path().join("existing");
+    fs::write(&output, b"original")?;
+    for action in [
+        Operation::Render {
+            input: req.input.clone(),
+            kind: req.kind,
+            settings: req.settings.clone(),
+            directory: req.directory.clone(),
+        },
+        Operation::VectorPdf {
+            input: req.input.clone(),
+            kind: req.kind,
+            settings: Settings {
+                format: OutputFormat::Pdf,
+                render_mode: RenderMode::Vector,
+                ..req.settings.clone()
+            },
+            output: output.clone(),
+        },
+        Operation::DesignZpl {
+            input: req.input.clone(),
+            dpmm: 8,
+            output: output.clone(),
+        },
+    ] {
+        assert!(engine.call(action, None).is_err());
+        assert_eq!(fs::read(&output)?, b"original");
+        assert!(!req.directory.exists());
+    }
+    let mut field = data.objects[0].clone();
+    field.x = 57.;
+    field.variable = true;
+    field.text = "{{order}}".into();
+    data.objects.push(field);
+    data.samples.insert("order".into(), "D56789".into());
+    let bytes = serde_json::to_vec(&data)?;
+    fs::write(&req.input, &bytes)?;
+    let request = tmp.path().join("binding.json");
+    let binding = serde_json::json!({"input":req.input,"kind":"design","settings":Settings{width_mm:100.,..req.settings.clone()},
+        "template":{"language":"zpl","values":{"order":"D56789"}}});
+    fs::write(&request, serde_json::to_vec(&binding)?)?;
+    for action in [
+        Operation::BindTemplateV3 {
+            request: request.clone(),
+            directory: req.directory.clone(),
+        },
+        Operation::BindTemplateV4 {
+            request: request.clone(),
+            directory: req.directory.clone(),
+        },
+        Operation::Preview {
+            request,
+            directory: req.directory.clone(),
+        },
+        Operation::ExportTemplate {
+            input: req.input,
+            language: "zpl".into(),
+            dpmm: 8,
+            output: output.clone(),
+        },
+    ] {
+        assert!(engine.call(action, None).is_err());
+        assert_eq!(fs::read(&output)?, b"original");
+        assert!(!req.directory.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn save_permission_is_specific_to_one_template_and_not_an_order() -> Result<()> {
+    use labelize_printer_core::{approval::Consent, design::TemplateLanguage, Store};
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("app"))?;
+    let engine = Client::new(&paths)?;
+    let output = tmp.path().join("order.tpl.zpl");
+    let mut doc = design("gone");
+    let mut var = doc.objects[0].clone();
+    var.variable = true;
+    var.x = 57.;
+    var.text = "{{id}}".into();
+    doc.objects.push(var);
+    doc.samples.insert("id".into(), "XYZ".into());
+    let candidate = |doc: &DesignDocument| {
+        engine.prepare_template(&serde_json::to_vec(doc)?, TemplateLanguage::Zpl, 8)
+    };
+    fs::write(&output, b"existing")?;
+    let canceled = candidate(&doc)?.select(&output, None)?;
+    assert_eq!(canceled.required_consent(), Consent::DamagedBarcodes);
+    assert_eq!(canceled.fixed().unwrap().damaged_barcodes(), 1);
+    assert_eq!(canceled.sample().unwrap().damaged_barcodes(), 1);
+    let token = canceled.review_id().to_owned();
+    drop(canceled);
+    assert_eq!(fs::read(&output)?, b"existing");
+    let save = candidate(&doc)?.select(&output, None)?;
+    assert!(save.save(&paths, &token, Consent::Warnings).is_err());
+    assert!(candidate(&doc)?.select(&output, Some(&output)).is_err());
+    let mut changed = doc.clone();
+    changed.samples.insert("id".into(), "ABC".into());
+    assert!(candidate(&changed)?
+        .select(&output, None)?
+        .save(&paths, &token, Consent::DamagedBarcodes)
+        .is_err());
+    assert_eq!(fs::read(&output)?, b"existing");
+    let stale = candidate(&doc)?.select(&output, None)?;
+    fs::write(&output, b"new content")?;
+    assert!(stale
+        .save(&paths, &token, Consent::DamagedBarcodes)
+        .is_err());
+    assert_eq!(fs::read(&output)?, b"new content");
+    let current = candidate(&doc)?.select(&output, None)?;
+    let token = current.review_id().to_owned();
+    current.save(&paths, &token, Consent::DamagedBarcodes)?;
+    assert!(fs::read(&output)?.windows(6).any(|w| w == b"{{id}}"));
+    assert!(Store::open(paths.clone())?.jobs(1)?.is_empty());
+    // An order still requires its own check, even with the exact sample.
+    let submission = labelize_printer_core::DocumentSubmission::bind_design(
+        &paths,
+        &serde_json::to_vec(&doc)?,
+        labelize_printer_core::document::TemplateRecord {
+            language: TemplateLanguage::Zpl,
+            values: doc.samples,
+        },
+        proof_settings(100., 40., 8),
+        "order".into(),
+    )?;
+    let store = Store::open(paths.clone())?;
+    let job = store.accept_v5(&submission)?;
+    assert!(job.lifecycle.confirmation.is_none());
+    assert!(labelize_printer_core::output::render_job(&paths, &job).is_err());
+    assert_eq!(
+        store.job(&job.id)?.lifecycle.hold,
+        Some(labelize_printer_core::HoldReason::Approval)
+    );
+    Ok(())
+}

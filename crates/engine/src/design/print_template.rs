@@ -53,7 +53,7 @@ impl DesignDocument {
     }
 
     pub fn to_print_template(&self, language: TemplateLanguage, dpmm: i32) -> Result<Vec<u8>> {
-        let (writer, media, background) = self.template_layers_for(language, dpmm)?;
+        let (writer, media, background) = self.template_layers_for(language, dpmm, false)?;
         Ok(writer.finish(media, &background)?)
     }
 
@@ -62,14 +62,26 @@ impl DesignDocument {
         language: TemplateLanguage,
         dpmm: i32,
     ) -> Result<labelize::PrintTemplate> {
-        let (writer, media, background) = self.template_layers_for(language, dpmm)?;
+        let (writer, media, background) = self.template_layers_for(language, dpmm, false)?;
         Ok(writer.finish_with_origins(media, &background)?)
+    }
+
+    /// Exercise the same background choice as the actual writer. Retain
+    /// opaque field backgrounds but defer variable ink to its own proof.
+    pub(crate) fn fixed_program(
+        &self,
+        language: TemplateLanguage,
+        dpmm: i32,
+    ) -> Result<(Vec<u8>, Vec<labelize::template::NativeBarcode>)> {
+        let (writer, media, background) = self.template_layers_for(language, dpmm, true)?;
+        Ok(writer.finish_fixed(media, &background)?)
     }
 
     fn template_layers_for(
         &self,
         language: TemplateLanguage,
         dpmm: i32,
+        fixed_only: bool,
     ) -> Result<(NativeJob, Media, GrayImage)> {
         self.validate(dpmm)?;
         let profile = self.printer_profile(language);
@@ -91,7 +103,11 @@ impl DesignDocument {
             None => writer()?,
         };
         let background = self.template_layers(dpmm, language, native_background, |i, o| {
-            native::object(&mut job, language, &profile, self, i, o, dpmm)
+            if fixed_only {
+                Ok(())
+            } else {
+                native::object(&mut job, language, &profile, self, i, o, dpmm)
+            }
         })?;
         let media = match (language, profile.epl_gap_dots) {
             (TemplateLanguage::Epl, 0) => Media::EplContinuous,

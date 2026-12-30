@@ -95,6 +95,24 @@ impl DesignDocument {
         }
     }
 
+    /// Samples supplied to the native template contain only the fields
+    /// actually emitted by visible objects. Hidden fields remain editable.
+    pub fn print_samples(&self) -> Result<BTreeMap<String, String>> {
+        let mut visible = BTreeMap::new();
+        for o in self
+            .objects
+            .iter()
+            .filter(|o| o.variable && o.style.visible)
+        {
+            for name in o.variable_names()? {
+                if let Some(value) = self.samples.get(&name) {
+                    visible.insert(name, value.clone());
+                }
+            }
+        }
+        Ok(visible)
+    }
+
     pub fn variable_names(&self) -> Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
         for (i, o) in self.objects.iter().enumerate().filter(|(_, o)| o.variable) {
