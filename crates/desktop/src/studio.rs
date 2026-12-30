@@ -825,6 +825,7 @@ impl Studio {
                     preview.directory.clone(),
                     preview.engine.clone(),
                     binding,
+                    self.kind,
                 ),
                 self.template_language.document_kind(),
             )

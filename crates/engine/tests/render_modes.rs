@@ -311,7 +311,8 @@ fn zpl_preview_and_export_reject_widths_below_two_dots() -> anyhow::Result<()> {
     fs::write(&input, bytes)?;
     let job = store.import_document(&input, "Narrow", DocumentKind::Design, settings)?;
     assert!(output::render_job(&paths, &job).is_err());
-    assert_eq!(fs::read_dir(&job.settings.output_dir)?.count(), 0);
+    // Refusal precedes the first write, even creation of the target itself.
+    assert!(!job.settings.output_dir.exists());
     Ok(())
 }
 
