@@ -552,19 +552,32 @@ fn save_permission_is_specific_to_one_template_and_not_an_order() -> Result<()> 
     drop(canceled);
     assert_eq!(fs::read(&output)?, b"existing");
     let save = candidate(&doc)?.select(&output, None)?;
-    assert!(save.save(&paths, &token, Consent::Warnings).is_err());
+    assert_ne!(save.review_id(), token);
+    let wrong = save.review_id().to_owned();
+    assert!(save.save(&paths, &wrong, Consent::Warnings).is_err());
+    assert!(candidate(&doc)?
+        .select(&output, None)?
+        .save(&paths, &token, Consent::DamagedBarcodes)
+        .is_err());
     assert!(candidate(&doc)?.select(&output, Some(&output)).is_err());
+    let ticket = candidate(&doc)?.select(&output, None)?.defer(&paths)?;
     let mut changed = doc.clone();
     changed.samples.insert("id".into(), "ABC".into());
     assert!(candidate(&changed)?
         .select(&output, None)?
-        .save(&paths, &token, Consent::DamagedBarcodes)
+        .resume(&paths, &ticket)
         .is_err());
     assert_eq!(fs::read(&output)?, b"existing");
-    let stale = candidate(&doc)?.select(&output, None)?;
+    let stale = candidate(&doc)?
+        .select(&output, None)?
+        .resume(&paths, &ticket)?;
+    assert!(candidate(&doc)?
+        .select(&output, None)?
+        .resume(&paths, &ticket)
+        .is_err());
     fs::write(&output, b"new content")?;
     assert!(stale
-        .save(&paths, &token, Consent::DamagedBarcodes)
+        .save(&paths, &ticket, Consent::DamagedBarcodes)
         .is_err());
     assert_eq!(fs::read(&output)?, b"new content");
     let current = candidate(&doc)?.select(&output, None)?;

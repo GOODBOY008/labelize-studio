@@ -6,6 +6,7 @@ daemon. Its outcomes are observations, never the oracle for a new host.
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import itertools
 import json
@@ -121,6 +122,27 @@ def export_template(host, folder, data, language, *, damage=False):
             result = host.run(*opts, *approval, "--accept-damaged-barcodes")
             assert result.returncode == 0, result.stderr
             assert host.run(*opts, *approval, "--accept-damaged-barcodes").returncode != 0
+            if language == "zpl":
+                # The same bytes are already at the selected destination.
+                # A content digest alone would let all concurrent saves pass.
+                identical = dst.read_bytes()
+                again = host.run(*opts)
+                token = re.search(rb"--review-id ([0-9a-f]{64}) ", again.stderr)
+                assert again.returncode != 0 and token
+                command = [*opts, "--review-id", token.group(1).decode(), "--accept-damaged-barcodes"]
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    attempts = list(pool.map(lambda _: host.run(*command).returncode, range(3)))
+                assert attempts.count(0) == 1 and dst.read_bytes() == identical, attempts
+                dst.unlink()
+                pending = host.run(*opts)
+                token = re.search(rb"--review-id ([0-9a-f]{64}) ", pending.stderr)
+                assert pending.returncode != 0 and token and not dst.exists()
+                command = [*opts, "--review-id", token.group(1).decode(), "--accept-damaged-barcodes"]
+                assert host.run(*command).returncode == 0 and dst.read_bytes() == identical
+                dst.unlink()
+                assert host.run(*command).returncode != 0 and not dst.exists()
+                assert not host.read("history")["jobs"]
+                return identical
         assert result.returncode == 0, result.stderr
         assert not host.read("history")["jobs"]
         return dst.read_bytes()

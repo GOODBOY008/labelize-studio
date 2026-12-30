@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::VecDeque,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -28,6 +29,7 @@ pub struct TemplateSave {
     candidate: TemplateCandidate,
     path: PathBuf,
     previous: Option<String>,
+    nonce: String,
     review_id: String,
 }
 
@@ -176,6 +178,7 @@ impl TemplateCandidate {
             candidate: self,
             path,
             previous,
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
             review_id: String::new(),
         };
         review.review_id = review.digest()?;
@@ -183,7 +186,77 @@ impl TemplateCandidate {
     }
 }
 
+// Only the CLI crosses a process boundary between review and approval.
+// Keep a bounded list of opaque challenges in the private profile. It never
+// contains a path, label, order value or permission to deliver a print job.
+type Pending = VecDeque<(String, String)>;
+const MAX_PENDING: usize = 64;
+
+fn update_pending(paths: &AppPaths, change: impl FnOnce(&mut Pending) -> Result<()>) -> Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(paths.root.join("template-reviews.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let path = paths.root.join("template-reviews.json");
+    let mut entries = if path.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "Invalid pending reviews"
+        );
+        let data = super::read_bounded_metadata(&path, 16 * 1024)?;
+        let entries: Pending = serde_json::from_slice(&data)?;
+        ensure!(
+            entries.len() <= MAX_PENDING
+                && entries
+                    .iter()
+                    .all(|(id, nonce)| id.len() == 64 && nonce.len() == 32),
+            "Invalid pending reviews"
+        );
+        entries
+    } else {
+        Pending::new()
+    };
+    change(&mut entries)?;
+    atomic_write(&path, &serde_json::to_vec(&entries)?)
+}
+
 impl TemplateSave {
+    /// Hand one review to a later CLI invocation. No output is created.
+    pub fn defer(self, paths: &AppPaths) -> Result<String> {
+        ensure!(
+            self.required_consent() != Consent::NoWarnings,
+            "No review required"
+        );
+        update_pending(paths, |pending| {
+            if pending.len() == MAX_PENDING {
+                pending.pop_front();
+            }
+            pending.push_back((self.review_id.clone(), self.nonce));
+            Ok(())
+        })?;
+        Ok(self.review_id)
+    }
+
+    /// Rebuild and check the candidate before consuming the matching challenge.
+    /// Removal is durable before writing, so a retry after failure needs review.
+    pub fn resume(mut self, paths: &AppPaths, id: &str) -> Result<Self> {
+        update_pending(paths, |pending| {
+            let at = pending
+                .iter()
+                .position(|(key, _)| key == id)
+                .context("Template review expired or already used. Review the template again")?;
+            let (key, nonce) = pending.remove(at).context("Missing template review")?;
+            self.nonce = nonce;
+            ensure!(self.digest()? == key, "The template review changed");
+            self.review_id = key;
+            Ok(())
+        })?;
+        Ok(self)
+    }
+
     pub fn fixed(&self) -> Option<&JobReportV2> {
         self.candidate.fixed.as_ref()
     }
@@ -218,6 +291,7 @@ impl TemplateSave {
         let c = &self.candidate;
         Ok(JobReportV2::input_digest(&serde_json::to_vec(&(
             "studio-template-save-v1",
+            &self.nonce,
             &c.source,
             c.language,
             c.dpmm,

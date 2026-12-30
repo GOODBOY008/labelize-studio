@@ -60,7 +60,10 @@ A background submission with a warning waits for review while the queue
 continues. Check the report and use the matching risk decision. For a
 standalone template, review the affected objects and repeat the save with
 the printed review ID and matching flags. Changing the source, engine,
-destination or existing file invalidates that review.
+destination or existing file invalidates that review. Each CLI review ID
+can be used once, even if you delete the file or replace it with the same
+bytes. Studio keeps up to 64 pending IDs per profile. If a save fails after
+confirmation or an ID expires, rerun the original command for a fresh review.
 
 A reopened `.tpl.*` retains its original format. Only recognizable native
 symbols can be checked. Background images have no inventory of barcodes.
