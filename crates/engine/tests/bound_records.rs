@@ -16,6 +16,8 @@ fn a_new_record_is_checked_against_the_actual_final_ink() -> Result<()> {
     let engine = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
     for (lang, kind, ellipse) in [
         ("zpl", DocumentKind::Zpl, false),
+        ("epl", DocumentKind::Epl, false),
+        ("cpcl", DocumentKind::Cpcl, false),
         ("tspl", DocumentKind::Tspl, false),
         ("dpl", DocumentKind::Dpl, false),
         ("dpl", DocumentKind::Dpl, true),
@@ -26,16 +28,24 @@ fn a_new_record_is_checked_against_the_actual_final_ink() -> Result<()> {
             json!({"kind":"text","x":5,"y":3,"width":35,"height":16,"text":"{{side}}",
                 "font_mm":12,"stroke_mm":0.5,"variable":true}),
         ];
+        // Fit the sample in each printer's resident font. Once chosen,
+        // the same font and placement apply to both records.
+        if matches!(lang, "epl" | "cpcl") {
+            objects[1]["font_mm"] = json!(8);
+        }
         if ellipse {
             objects.push(json!({"kind":"ellipse","x":86,"y":30,"width":4,"height":5,
                 "font_mm":4,"text":"","stroke_mm":0.5,"style":{"filled":true}}));
         }
         let source = root.path().join("source");
-        fs::write(
-            &source,
-            serde_json::to_vec(&json!({"version":3,"width_mm":100,"height_mm":40,
-            "objects":objects,"samples":{"side":"AB12"}}))?,
-        )?;
+        let mut design = json!({"version":3,"width_mm":100,"height_mm":40,
+            "objects":objects,"samples":{"side":"AB12"}});
+        if lang == "epl" {
+            design["version"] = json!(5);
+            design["printer_profiles"] =
+                json!({"epl":{"encoding":"ascii","font":"","epl_gap_dots":24}});
+        }
+        fs::write(&source, serde_json::to_vec(&design)?)?;
         let mut template = None;
         let mut prior = None;
         for (value, damaged) in [("AB12", false), ("ABCD1234567", true)] {
