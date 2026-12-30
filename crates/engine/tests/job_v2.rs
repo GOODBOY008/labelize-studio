@@ -252,6 +252,7 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     assert!(identity.supports_diagnostics_v4());
     assert!(identity.supports_field_origins());
     assert!(identity.supports_design_output());
+    assert!(identity.supports_bound_output());
     identity
         .capabilities
         .retain(|v| !matches!(v.as_str(), DESIGN_OUTPUT | BOUND_OUTPUT | TEMPLATE_EXPORT));

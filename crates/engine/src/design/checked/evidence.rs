@@ -142,7 +142,7 @@ pub(crate) fn apply(
                 .context("Missing design artwork evidence")?;
             // The engine emits at most 100 design objects. Keep their private
             // placement ids out of the range of generated printer elements.
-            let element = 1_000_000 + id.source;
+            let element = crate::engine::protocol::ARTWORK_BASE + id.source;
             add(report, item, element, &object.kind)?;
             Some(element)
         };

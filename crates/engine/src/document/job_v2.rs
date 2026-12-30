@@ -27,6 +27,11 @@ pub(crate) fn render_bound(request: &JobRequestV2, digest: &str) -> Result<JobRe
     run(request, Diagnostics::V4, Some((&map, digest)), false)
 }
 
+pub(crate) fn render_bound_design(request: &JobRequestV2, digest: &str) -> Result<JobReplyV2> {
+    let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
+    run(request, Diagnostics::V5, Some((&map, digest)), true)
+}
+
 pub(crate) fn render_explained(request: &JobRequestV2, digest: Option<&str>) -> Result<JobReplyV2> {
     match digest {
         Some(digest) => {
@@ -44,6 +49,7 @@ fn run(
     explain: bool,
 ) -> Result<JobReplyV2> {
     let mut placements: Vec<FieldPlacement> = Vec::new();
+    let mut coverage = None;
     request.validate()?;
     let input = read_input(&request.input)?;
     let settings = &request.settings;
@@ -88,7 +94,7 @@ fn run(
             };
             let result = if let Some((map, _)) = binding {
                 ensure!(
-                    map.symbols.is_none(),
+                    map.symbols.is_some() == (operation == Diagnostics::V5),
                     "This design requires a coverage-aware engine operation"
                 );
                 map.check_job(request, &input)?;
@@ -107,12 +113,52 @@ fn run(
                         }),
                     })
                     .collect();
-                match prepare_with_field_layout(&input, &options, &target, copies, &constraints) {
-                    Ok((checked, measured)) => {
-                        placements = serde_json::from_value(serde_json::to_value(measured)?)?;
-                        Ok(checked)
+                if let Some(symbols) = &map.symbols {
+                    use labelize::job::coverage::{prepare_with_intents, IntentMap, SymbolId};
+                    let artwork = super::masks::decode(&symbols.read_masks(&request.input)?)?;
+                    let inventory: Vec<_> = symbols
+                        .inventory
+                        .iter()
+                        .map(|s| SymbolId::single(s.object))
+                        .collect();
+                    let native: Vec<_> =
+                        serde_json::from_value(serde_json::to_value(&symbols.native)?)?;
+                    let sources = IntentMap {
+                        inventory: &inventory,
+                        native: &native,
+                        artwork: &artwork,
+                    };
+                    match prepare_with_intents(
+                        &input,
+                        &options,
+                        &target,
+                        copies,
+                        &constraints,
+                        sources,
+                    ) {
+                        Ok(job) => {
+                            placements =
+                                serde_json::from_value(serde_json::to_value(job.placements)?)?;
+                            coverage = Some((
+                                &map.source_sha256,
+                                &symbols.inventory,
+                                job.coverage,
+                                job.native,
+                                job.artwork,
+                            ));
+                            Ok(job.checked)
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
+                } else {
+                    match prepare_with_field_layout(&input, &options, &target, copies, &constraints)
+                    {
+                        Ok((checked, measured)) => {
+                            placements = serde_json::from_value(serde_json::to_value(measured)?)?;
+                            Ok(checked)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             } else {
                 prepare_with_quality(&input, &options, &target, copies)
@@ -141,7 +187,7 @@ fn run(
                 }
             }
             let (prepared, layout, evidence) = verified.into_parts();
-            let extra = if operation == Diagnostics::V4 {
+            let extra = if operation != Diagnostics::V3 {
                 Some(serde_json::from_value(serde_json::to_value(quality)?)?)
             } else {
                 None
@@ -217,6 +263,12 @@ fn run(
                 .placements
                 .push(p);
         }
+    }
+    if let Some((hash, inventory, coverage, native, artwork)) = coverage {
+        crate::design::checked::apply(&mut report, hash, inventory, &coverage, &native, &artwork)?;
+    }
+    if let (Some((map, _)), Some(coverage)) = (binding, report.coverage.as_ref()) {
+        coverage.check_bound(map, &report)?;
     }
     report.report_id = report.semantic_id()?;
     report.validate_for(operation, request, &engine, &input)?;

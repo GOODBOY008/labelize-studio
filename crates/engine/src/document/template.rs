@@ -82,8 +82,30 @@ pub(crate) fn bind_template_v4(
     request: &super::PreviewRequest,
     directory: &std::path::Path,
 ) -> Result<bool> {
+    bind(request, directory, false)
+}
+
+pub(crate) fn bind_design(
+    request: &super::PreviewRequest,
+    directory: &std::path::Path,
+) -> Result<bool> {
+    ensure!(
+        request.kind == DocumentKind::Design,
+        "Expected an original design"
+    );
+    bind(request, directory, true)
+}
+
+fn bind(
+    request: &super::PreviewRequest,
+    directory: &std::path::Path,
+    checked: bool,
+) -> Result<bool> {
     use crate::{
-        engine::protocol::{JobReportV2, TemplateMap, TEMPLATE_LAYOUT_VERSION, TEMPLATE_MAP},
+        engine::protocol::{
+            JobReportV2, SourceSymbol, SymbolMap, TemplateMap, SYMBOL_MAP_VERSION, SYMBOL_MASKS,
+            TEMPLATE_LAYOUT_VERSION, TEMPLATE_MAP,
+        },
         paths::atomic_write,
     };
     use labelize::template::Binding;
@@ -92,6 +114,18 @@ pub(crate) fn bind_template_v4(
         .template
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Expected a template record"))?;
+    // Capture the expected objects before authoring a printer template. The
+    // writer alone knows which fixed objects actually became native records.
+    let intended = if checked {
+        let design: DesignDocument = serde_json::from_slice(&bytes)?;
+        design.validate(request.settings.dpmm)?;
+        Some((
+            SourceSymbol::inventory(&bytes)?,
+            crate::design::checked::intents(&design, request.settings.dpmm, true, false, 1, false)?,
+        ))
+    } else {
+        None
+    };
     let template = record.compile(&bytes, request.kind, request.settings.dpmm)?;
     let names: Vec<_> = template.fields().iter().map(|f| &f.name).collect();
     let write_report = |problems: Vec<serde_json::Value>| -> Result<()> {
@@ -112,9 +146,29 @@ pub(crate) fn bind_template_v4(
             Ok(false)
         }
         Binding::Bound { bytes: job, fields } => {
+            let mut packed = None;
+            let symbols = if let Some((inventory, mut masks)) = intended {
+                let native = template.bound_barcodes(&fields)?;
+                masks.retain(|m| !native.iter().any(|n| n.object == m.id.source));
+                let data = super::masks::encode(&masks)?;
+                let symbols = SymbolMap {
+                    inventory,
+                    native: serde_json::from_value(serde_json::to_value(&native)?)?,
+                    masks_len: data.len(),
+                    masks_sha256: JobReportV2::input_digest(&data),
+                };
+                packed = Some(data);
+                Some(symbols)
+            } else {
+                None
+            };
             let map = TemplateMap {
-                version: TEMPLATE_LAYOUT_VERSION,
-                symbols: None,
+                version: if checked {
+                    SYMBOL_MAP_VERSION
+                } else {
+                    TEMPLATE_LAYOUT_VERSION
+                },
+                symbols,
                 dpmm: request.settings.dpmm,
                 design: request.kind == DocumentKind::Design,
                 kind: record.language.document_kind(),
@@ -132,6 +186,9 @@ pub(crate) fn bind_template_v4(
                 metadata.len() <= 1024 * 1024,
                 "Template field map exceeds size limit"
             );
+            if let Some(data) = packed {
+                atomic_write(&directory.join(SYMBOL_MASKS), &data)?;
+            }
             write_report(Vec::new())?;
             atomic_write(&directory.join(TEMPLATE_MAP), &metadata)?;
             atomic_write(&directory.join(FILLED_JOB), &job)?;

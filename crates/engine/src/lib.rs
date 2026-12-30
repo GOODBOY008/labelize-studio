@@ -28,6 +28,7 @@ pub fn identity() -> Identity {
                 &engine::protocol::DEVICE_CAPABILITIES_V1,
                 &engine::protocol::JOB_REASONS_V1,
                 &engine::protocol::DESIGN_OUTPUT,
+                &engine::protocol::BOUND_OUTPUT,
                 &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
@@ -45,6 +46,18 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
             let target = labelize::native::Target::new(language, query.dpmm, query.page_height)?;
             Ok(serde_json::to_value(target.capabilities())?)
         }
+        Operation::BindDesignV1 { request, directory } => {
+            let request: document::PreviewRequest =
+                serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
+            Ok(json!(document::bind_design(&request, &directory)?))
+        }
+        Operation::RenderBoundV1 {
+            request,
+            map_sha256,
+        } => Ok(serde_json::to_value(document::render_bound_design(
+            &request,
+            &map_sha256,
+        )?)?),
         Operation::RenderDesignV1 { request } => {
             Ok(serde_json::to_value(design::checked::run(&request)?)?)
         }
