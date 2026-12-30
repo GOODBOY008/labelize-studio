@@ -158,6 +158,35 @@ pub(crate) fn run(request: &JobRequestV2) -> Result<JobReplyV2> {
         &[],
         &observations,
     )?;
+    // Direct designs have one physical page. Refuse an incomplete review
+    // before it can look like a malformed reply or be used to write a file.
+    let page = report
+        .quality
+        .as_ref()
+        .and_then(|q| q.pages.first())
+        .context("Missing design quality page")?;
+    if report.pages[0].findings.len() + page.omitted_barcodes + page.findings.len()
+        > MAX_PAGE_FINDINGS
+    {
+        return Ok(JobReplyV2::Rejected {
+            failure: JobFailure {
+                code: "limit.exceeded".into(),
+                page: Some(1),
+                bytes: None,
+                message: format!(
+                    "The design exceeds the limit of {MAX_PAGE_FINDINGS} findings per page"
+                ),
+                integrity: Some(Box::new(FailureContext {
+                    input_complete: true,
+                    expected_pages: Some(1),
+                    source_format: Some(1),
+                    format_start: Some(0),
+                    format_bytes: Some(0..bytes.len()),
+                    ..Default::default()
+                })),
+            },
+        });
+    }
     report.report_id = report.semantic_id()?;
     report.validate_for(Diagnostics::V5, request, &crate::identity(), &bytes)?;
     if let Some(reason) = report.analysis_reason(request) {

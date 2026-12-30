@@ -221,6 +221,38 @@ fn overprinting_only_the_readable_caption_needs_an_ordinary_review() -> Result<(
 }
 
 #[test]
+fn a_dense_design_stops_at_the_detail_limit_then_accepts_a_clean_job() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
+    let req = request(temp.path(), OutputFormat::Png, RenderMode::Raster);
+    let layers = design("cover");
+    for count in [64, 65, 1] {
+        let mut doc = layers.clone();
+        doc.objects = vec![layers.objects[0].clone(); count];
+        if count != 1 {
+            doc.objects.push(layers.objects[1].clone());
+        }
+        fs::write(&req.input, serde_json::to_vec(&doc)?)?;
+        let reply = engine.design_output(&req, None)?;
+        if count == 65 {
+            let JobReplyV2::Rejected { failure } = reply else {
+                panic!("truncated or missing review");
+            };
+            assert_eq!(failure.code, "limit.exceeded");
+            assert_eq!(failure.page, Some(1));
+            assert!(!req.directory.exists());
+        } else if count == 64 {
+            assert_eq!(reply.report()?.damaged_barcodes(), 64);
+            assert!(!req.directory.exists());
+        } else {
+            assert!(matches!(reply, JobReplyV2::Ready { .. }));
+            assert_eq!(fs::read_dir(&req.directory)?.count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn every_design_symbology_is_checked_before_a_full_cover() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
