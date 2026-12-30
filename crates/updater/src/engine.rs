@@ -111,6 +111,10 @@ fn validate_offer(identity: &Identity) -> Result<()> {
         identity.supports_field_origins(),
         "This engine update cannot retain template field origins"
     );
+    ensure!(
+        identity.supports_device_capabilities() && identity.supports_job_reasons(),
+        "This engine update cannot report printer constraints and media reasons"
+    );
     Ok(())
 }
 
@@ -386,6 +390,14 @@ mod tests {
         identity
             .capabilities
             .push(runtime::protocol::BIND_TEMPLATE_V4.into());
+        assert!(validate_offer(&identity).is_err());
+        identity
+            .capabilities
+            .push(runtime::protocol::DEVICE_CAPABILITIES_V1.into());
+        assert!(validate_offer(&identity).is_err());
+        identity
+            .capabilities
+            .push(runtime::protocol::JOB_REASONS_V1.into());
         validate_offer(&identity).unwrap();
         identity.protocol += 1;
         assert!(validate_offer(&identity).is_err());

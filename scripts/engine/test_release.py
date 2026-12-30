@@ -8,10 +8,10 @@ class AdapterRevisionTests(unittest.TestCase):
         self.assertEqual(adapter_revision('1.15.0', None), 2)
         self.assertEqual(adapter_revision('1.15.0', 3), 3)
         self.assertEqual(adapter_revision('1.16.0', None), 3)
-        self.assertEqual(adapter_revision('1.16.6', None), 2)
+        self.assertEqual(adapter_revision('1.16.6', None), 3)
         self.assertEqual(adapter_revision('9.0.0', None), 1)
 
     def test_disallow_aliases_and_invalid_revisions(self):
-        for version, requested in [('1.15.0', 1), ('1.16.0', 2), ('1.16.6', 1), ('9.0.0', 0), ('9.0.0', 100000)]:
+        for version, requested in [('1.15.0', 1), ('1.16.0', 2), ('1.16.6', 1), ('1.16.6', 2), ('9.0.0', 0), ('9.0.0', 100000)]:
             with self.assertRaises(ValueError):
                 adapter_revision(version, requested)

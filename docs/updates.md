@@ -81,8 +81,21 @@ and delivery generation, including the template, values, destination and
 engine. Activation must withhold a real barcode conflict before accepting
 a matching report. A failed v4 check cannot fall back to an older operation.
 
-New update offers must support v4 diagnostics, template origins and the prerequisite
-operations. A previously installed engine can still be selected for
+When an engine advertises `device_capabilities_v1`, Studio asks for the
+printer's limits at the selected language, dot density and page height.
+It caches a bounded number of responses for that engine identity and
+selection generation. Activation and rollback invalidate the cached hints.
+An older engine can still open a design without these hints. The document
+keeps saved values even when the current printer cannot use them.
+
+The `job_reasons_v1` extension selects `render_explained_job_v4` for new
+host requests. Media explanations carry a reason code and parameters.
+The language of the interface and fallback message can change without
+changing approval. Earlier operations continue to use their existing wire
+format. Studio uses a generic media warning for an older engine.
+
+New update offers must support v4 diagnostics, template origins, printer
+constraints, media reasons and their prerequisite operations. A previously installed engine can still be selected for
 rollback. If it lacks v4, the host can show supported previews. It pauses
 new printer-language exports, including documents with legacy paper settings.
 After restoring a compatible engine, explicitly retry with that engine to
@@ -110,8 +123,9 @@ The bundled engine and release discovery share the minimum revision in
 1.15.0 the job protocol starts at revision 2. Revision 1 is reserved for
 scheduled builds using the earlier adapter. Labelize 1.16.0 starts at
 revision 3 with v2 diagnostics. Labelize 1.16.6 revision 1 shipped with
-the previous adapter. Revision 2 adds template field origins. A saved
-revision 1 package remains available for rollback. Other SDK versions start at
+the previous adapter. Revision 2 identifies the field mapping adapter.
+Revision 3 adds device queries and structured media reasons. Older packages
+remain available for rollback. Other SDK versions start at
 revision 1 unless listed. An explicit rebuild can use a higher revision.
 
 Packages use `engine-p1-vX.Y.Z-rN` tags and contain the executable, `engine.json`, the build lockfile and dependency notices. Per-target manifests and `SHA256SUMS` accompany the archives. Every engine release is explicitly non-latest, keeping `/releases/latest` on the Studio installer channel. Studio's application updater ignores engine tags; engine discovery requires protocol 1, the running architecture, existing design versions and all required operations. An incompatible upstream change blocks engine publication until the adapter is fixed; it does not force an application release.
