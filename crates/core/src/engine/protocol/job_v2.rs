@@ -23,7 +23,7 @@ pub struct JobRequestV2 {
     pub expected_report_id: Option<String>,
 }
 
-fn digest(s: &str) -> bool {
+pub(super) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -164,6 +164,8 @@ pub struct FindingSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobPageV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<super::TemplatePage>,
     pub number: usize,
     pub format: usize,
     pub copy: usize,
@@ -560,6 +562,20 @@ impl JobReportV2 {
             quality.validate(self, &mut detail_bytes)?;
         }
         for (index, p) in self.pages.iter().enumerate() {
+            ensure!(
+                p.template.as_ref().map(|t| t.map_sha256.as_str()) == self.template_digest(),
+                "Template evidence differs between pages"
+            );
+            if let Some(layout) = &p.template {
+                detail_bytes += serde_json::to_vec(layout)?.len();
+                ensure!(
+                    operation == Diagnostics::V4
+                        && engine.supports_field_origins()
+                        && digest(&layout.map_sha256)
+                        && detail_bytes <= 1024 * 1024,
+                    "Invalid or excessive template evidence"
+                );
+            }
             let g = &p.geometry;
             ensure!(
                 g.dpmm == self.profile.dpmm

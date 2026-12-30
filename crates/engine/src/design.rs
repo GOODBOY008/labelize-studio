@@ -15,7 +15,6 @@ mod scene;
 mod symbols;
 #[path = "../../core/src/design/template.rs"]
 mod template;
-mod zpl_template;
 pub use print_template::{PrinterProfile, TemplateEncoding, TemplateLanguage};
 include!("../../core/src/design/model.rs");
 impl DesignDocument {
@@ -81,29 +80,8 @@ impl DesignDocument {
 
     pub fn to_zpl(&self, dpmm: i32) -> Result<String> {
         let pixels = self.zpl_pixels(dpmm)?;
-        Self::bitmap_zpl(pixels, dpmm)
-    }
-
-    fn bitmap_zpl(pixels: GrayImage, dpmm: i32) -> Result<String> {
-        let (width, height) = pixels.dimensions();
-        let image = image::DynamicImage::ImageLuma8(pixels).into_rgba8();
-        let options = labelize::ReverseOptions {
-            dpmm,
-            ..Default::default()
-        };
-        let mut zpl = labelize::image_to_zpl(&image, &options)?;
-        let start = Self::zpl_page(width, height, dpmm)?;
-        ensure!(zpl.starts_with("^XA"), "Invalid graphic field start");
-        zpl.replace_range(..3, start.trim_end());
-        Ok(zpl)
-    }
-
-    fn zpl_page(width: u32, height: u32, dpmm: i32) -> Result<String> {
-        Ok(
-            labelize::native::Target::new(labelize::Language::Zpl, dpmm, height)?
-                .page(width, labelize::native::Media::Printer)?
-                .start,
-        )
+        let target = labelize::native::Target::new(labelize::Language::Zpl, dpmm, pixels.height())?;
+        Ok(String::from_utf8(target.zpl_bitmap(&pixels)?)?)
     }
 }
 

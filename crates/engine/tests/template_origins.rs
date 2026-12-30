@@ -1,0 +1,270 @@
+//! Exercise the actual host and engine, including the unaccompanied printer file.
+use anyhow::Result;
+use labelize_printer_core::{
+    approval::{Confirmation, Consent, TemplateBinding},
+    design::{
+        Background, DesignDocument, DesignObject, HorizontalAlign, ObjectKind, PrinterProfile,
+        TemplateLanguage,
+    },
+    document::{
+        preview_detailed, DocumentKind, PreviewRequest, TemplateRecord, TemplateReport, FILLED_JOB,
+        TEMPLATE_REPORT,
+    },
+    engine::{self, protocol::*, Client},
+    AppPaths, DocumentSubmission, HoldReason, JobState, OutputFormat, Settings, Store,
+};
+use std::{fs, path::Path};
+
+fn design(second: bool, caption: bool, art: bool) -> Result<Vec<u8>> {
+    let mut bar = DesignObject::new(ObjectKind::Code128);
+    bar.x = 5.;
+    bar.y = if caption { 3. } else { 10. };
+    bar.width = 35.;
+    bar.height = if caption { 16. } else { 10. };
+    bar.font_mm = 4.;
+    bar.variable = true;
+    bar.style.human_readable = caption;
+    bar.style.horizontal = HorizontalAlign::Center;
+    bar.style.background = Background::White;
+    bar.text = "{{code}}".into();
+    let mut mark = DesignObject::new(ObjectKind::Rectangle);
+    mark.x = 42.;
+    mark.y = 8.;
+    mark.width = 10.;
+    mark.height = 14.;
+    mark.style.background = Background::Transparent;
+    mark.style.filled = true;
+    mark.style.visible = art;
+    let doc = DesignDocument {
+        version: 5,
+        width_mm: 100.,
+        height_mm: 40.,
+        objects: if second {
+            vec![mark, bar]
+        } else {
+            vec![bar, mark]
+        },
+        samples: [("code".to_string(), "ABC123".to_string())].into(),
+        printer_profiles: [(
+            TemplateLanguage::Epl,
+            PrinterProfile {
+                epl_gap_dots: 24,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    Ok(serde_json::to_vec(&doc)?)
+}
+
+fn request(
+    root: &Path,
+    language: TemplateLanguage,
+    kind: DocumentKind,
+    input: &[u8],
+    value: &str,
+) -> Result<PreviewRequest> {
+    let path = root.join("source");
+    fs::write(&path, input)?;
+    let mut settings = Settings {
+        width_mm: 100.,
+        height_mm: 40.,
+        dpmm: 8,
+        format: OutputFormat::Png,
+        output_dir: root.join("exports"),
+        ..Default::default()
+    };
+    settings.job_policy.paper = PaperMode::Fixed;
+    settings.job_policy.clock_unix_ms = Some(0);
+    Ok(PreviewRequest {
+        input: path,
+        kind,
+        settings,
+        template: Some(TemplateRecord {
+            language,
+            values: [("code".into(), value.into())].into(),
+        }),
+    })
+}
+
+#[test]
+fn invalid_values_locate_fields_and_never_form_a_job() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    assert!(client.identity.supports_field_origins());
+    let mut count = 0;
+    for lang in TemplateLanguage::ALL {
+        for (second, caption) in [(false, false), (true, false), (true, true)] {
+            let bytes = design(second, caption, true)?;
+            let file = client.export_template(&bytes, lang, 8)?;
+            for (kind, data) in [
+                (DocumentKind::Design, &bytes),
+                (lang.document_kind(), &file),
+            ] {
+                let temp = tempfile::tempdir_in(root.path())?;
+                let req = request(temp.path(), lang, kind, data, "")?;
+                let out = temp.path().join("private");
+                let result = preview_detailed(&client, &req, &out, None)?;
+                assert!(result.pages.is_empty() && result.analysis.is_none());
+                assert!(!out.join(FILLED_JOB).exists() && !out.join(TEMPLATE_MAP).exists());
+                assert!(!req.settings.output_dir.exists());
+                let report: TemplateReport =
+                    serde_json::from_slice(&fs::read(out.join(TEMPLATE_REPORT))?)?;
+                assert_eq!(report.fields, ["code"]);
+                assert_eq!(report.problems.len(), 1 + usize::from(caption));
+                for (idx, p) in report.problems.iter().enumerate() {
+                    let expected = if kind == DocumentKind::Zpl {
+                        None
+                    } else {
+                        Some(1 + usize::from(second))
+                    };
+                    assert_eq!(
+                        (p.object, p.field),
+                        (expected, Some(idx + 1)),
+                        "{lang:?} {kind:?} {second} {caption}"
+                    );
+                    assert_eq!(
+                        p.role,
+                        Some(if idx == 0 {
+                            FieldRole::Barcode
+                        } else {
+                            FieldRole::Caption
+                        })
+                    );
+                    let interval = p.template_bytes.as_ref().unwrap();
+                    assert!(interval.start < interval.end && interval.end <= file.len());
+                }
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 30);
+    Ok(())
+}
+
+#[test]
+fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = AppPaths::new(root.path().join("profile"))?;
+    let client = Client::new(&paths)?;
+    for (value, art, right) in [
+        ("ABC123", true, 281),
+        ("ABCDEFGHIJKL", true, 413),
+        ("ABCDEFGHIJKL", false, 413),
+    ] {
+        let temp = tempfile::tempdir_in(root.path())?;
+        let data = design(true, false, art)?;
+        let request = request(
+            temp.path(),
+            TemplateLanguage::Zpl,
+            DocumentKind::Design,
+            &data,
+            value,
+        )?;
+        let dir = temp.path().join("preview");
+        let result = preview_detailed(&client, &request, &dir, None)?;
+        let report = result.analysis.unwrap();
+        let map = dir.join(TEMPLATE_MAP);
+        let digest = engine::hash(&map)?;
+        let fields = TemplateMap::load(&map, &digest)?;
+        assert_eq!(fields.fields[0].source.object, Some(2));
+        let area = fields.fields[0].source.expected.as_ref().unwrap();
+        assert_eq!((area.left, area.right), (40, 320));
+        let measured = &report.pages[0].template.as_ref().unwrap().placements;
+        assert_eq!(report.template_digest(), Some(digest.as_str()));
+        assert_eq!(measured[0].object, Some(2));
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].bounds_dots, [79, 80, right, 160]);
+        assert_eq!(measured[0].exceeds_object, Some(right > 320));
+        let q = report.quality.as_ref().unwrap();
+        assert_eq!(q.damaged_barcodes, usize::from(art && right > 320));
+        if !art {
+            assert_eq!(report.required_consent(), Consent::NoWarnings)
+        }
+        let job = JobRequestV2 {
+            input: dir.join(FILLED_JOB),
+            directory: temp.path().join("inspect"),
+            kind: DocumentKind::Zpl,
+            settings: request.settings.clone(),
+            output: JobOutput::Inspect,
+            expected_report_id: None,
+        };
+        let inspected = client.bound_job_v4(&job, &digest, None)?;
+        assert_eq!(inspected.report()?.report_id, report.report_id);
+        assert_ne!(
+            client.job_v4(&job, None)?.report()?.report_id,
+            report.report_id
+        );
+        let mut changed = job.clone();
+        changed.settings.dpmm = 12;
+        assert!(client.bound_job_v4(&changed, &digest, None).is_err());
+        let values = serde_json::to_vec(&request.template.unwrap())?;
+        let mut binding = TemplateBinding::new(&data, &values);
+        binding.map_sha256 = Some(digest.clone());
+        let id = format!("4adece11-ae12-4000-abcd-{}", &digest[..12]);
+        let mut forged = binding.clone();
+        forged.map_sha256 = Some("0".repeat(64));
+        assert!(Confirmation::for_input(
+            &id,
+            0,
+            &job.settings,
+            &report,
+            report.required_consent(),
+            Some(forged)
+        )
+        .is_err());
+        assert!(Confirmation::for_report(
+            &id,
+            0,
+            &job.settings,
+            &report,
+            report.required_consent()
+        )
+        .is_err());
+        let approval = Confirmation::for_input(
+            &id,
+            0,
+            &job.settings,
+            &report,
+            report.required_consent(),
+            Some(binding),
+        )?;
+        let mut submission = DocumentSubmission {
+            id,
+            title: "Variable job".into(),
+            language: job.kind,
+            settings: job.settings,
+            engine: client.identity.clone(),
+            input_sha256: report.input_sha256.clone(),
+            approval: None,
+            confirmation: Some(approval),
+        };
+        submission.stage(&paths, |file| {
+            fs::copy(&job.input, file)?;
+            TemplateMap::copy_checked(&map, &file.with_file_name(TEMPLATE_MAP), &digest)?;
+            Ok(client.identity.clone())
+        })?;
+        let store = Store::open(paths.clone())?;
+        let saved = store.accept_v4(&submission)?;
+        assert_eq!(saved.lifecycle.version, 6);
+        saved.verify_input(&paths)?;
+        let frozen = paths.job_dir(&saved.id)?.join(TEMPLATE_MAP);
+        let backup = fs::read(&frozen)?;
+        fs::write(&frozen, b"{}")?;
+        assert!(saved.verify_input(&paths).is_err());
+        fs::write(&frozen, backup)?;
+        saved.verify_input(&paths)?;
+        fs::remove_file(&frozen)?;
+        assert!(saved.verify_input(&paths).is_err());
+        let mut missing = saved.clone();
+        missing.lifecycle.template = None;
+        assert!(missing.verify_input(&paths).is_err());
+        store.recover()?;
+        let held = store.job(&saved.id)?;
+        assert_eq!(held.state, JobState::Held);
+        assert_eq!(held.lifecycle.hold, Some(HoldReason::Dependency));
+        assert!(!request.settings.output_dir.exists());
+    }
+    Ok(())
+}

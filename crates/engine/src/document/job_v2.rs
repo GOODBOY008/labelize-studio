@@ -1,26 +1,38 @@
 //! Keep artifacts private and skip encoding entirely until the report matches.
 use super::{job, read_input};
+use crate::engine::protocol::{FieldPlacement, TemplateMap, TemplatePage, TEMPLATE_MAP};
 use crate::{
     engine::protocol::{Diagnostics, JobOutput, JobReplyV2, JobReportV2, JobRequestV2},
     paths::atomic_write,
 };
 use anyhow::{ensure, Result};
+use labelize::job::{prepare_with_field_layout, FieldConstraint};
 use labelize::job::{prepare_with_layout_guard, prepare_with_quality, CopyPolicy, Framing};
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V2)
+    run(request, Diagnostics::V2, None)
 }
 
 pub fn render_job_v4(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V4)
+    run(request, Diagnostics::V4, None)
 }
 
 pub fn render_job_v3(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V3)
+    run(request, Diagnostics::V3, None)
 }
 
-fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
+pub(crate) fn render_bound(request: &JobRequestV2, digest: &str) -> Result<JobReplyV2> {
+    let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
+    run(request, Diagnostics::V4, Some((&map, digest)))
+}
+
+fn run(
+    request: &JobRequestV2,
+    operation: Diagnostics,
+    binding: Option<(&TemplateMap, &str)>,
+) -> Result<JobReplyV2> {
+    let mut placements: Vec<FieldPlacement> = Vec::new();
     request.validate()?;
     let input = read_input(&request.input)?;
     let settings = &request.settings;
@@ -63,7 +75,34 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
             } else {
                 CopyPolicy::Compatible
             };
-            let checked = match prepare_with_quality(&input, &options, &target, copies) {
+            let result = if let Some((map, _)) = binding {
+                map.check_job(request, &input)?;
+                let constraints: Vec<_> = map
+                    .fields
+                    .iter()
+                    .map(|field| FieldConstraint {
+                        bytes: field.bytes.clone(),
+                        expected: field.source.expected.as_ref().map(|b| {
+                            labelize::native::Bounds {
+                                left: b.left,
+                                top: b.top,
+                                right: b.right,
+                                bottom: b.bottom,
+                            }
+                        }),
+                    })
+                    .collect();
+                match prepare_with_field_layout(&input, &options, &target, copies, &constraints) {
+                    Ok((checked, measured)) => {
+                        placements = serde_json::from_value(serde_json::to_value(measured)?)?;
+                        Ok(checked)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                prepare_with_quality(&input, &options, &target, copies)
+            };
+            let checked = match result {
                 Ok(checked) => checked,
                 Err(e) => {
                     let mut failure = job::failure(e.error);
@@ -124,6 +163,30 @@ fn run(request: &JobRequestV2, operation: Diagnostics) -> Result<JobReplyV2> {
         pages: serde_json::from_value(serde_json::to_value(analysis.pages)?)?,
         summary: serde_json::from_value(serde_json::to_value(analysis.summary)?)?,
     };
+    if let Some((map, digest)) = binding {
+        for page in &mut report.pages {
+            page.template = Some(TemplatePage {
+                map_sha256: digest.into(),
+                placements: vec![],
+            });
+        }
+        for mut p in placements {
+            let f = map
+                .fields
+                .get(p.field.wrapping_sub(1))
+                .ok_or_else(|| anyhow::anyhow!("Unknown field"))?;
+            p.object = f.source.object;
+            let page = report
+                .pages
+                .get_mut(p.page.wrapping_sub(1))
+                .ok_or_else(|| anyhow::anyhow!("Unknown template page"))?;
+            page.template
+                .as_mut()
+                .expect("initialized above")
+                .placements
+                .push(p);
+        }
+    }
     report.report_id = report.semantic_id()?;
     report.validate_for(operation, request, &engine, &input)?;
     if let Some(reason) = report.analysis_reason(request) {

@@ -160,7 +160,10 @@ impl JobRecord {
                 output: JobOutput::Preview,
                 expected_report_id: None,
             };
-            let result = if self.lifecycle.version == 3 {
+            self.verify_template_map(paths)?;
+            let result = if let Some(map) = self.template_map_digest() {
+                client.bound_job_v4(&req, map, None)?
+            } else if self.lifecycle.version == 3 {
                 // Historical previews can never be converted into a v3 confirmation.
                 client.job_v2(&req, None)?
             } else if self.requires_diagnostics_v4() {

@@ -14,13 +14,21 @@ pub struct TemplateRecord {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TemplateProblem {
     pub fields: Vec<String>,
-    pub object: usize,
+    pub object: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::engine::protocol::FieldRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_bytes: Option<std::ops::Range<usize>>,
     pub kind: String,
     pub message: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TemplateReport {
+    #[serde(skip)]
+    pub overflow: Vec<(usize, usize, String)>,
     pub fields: Vec<String>,
     pub problems: Vec<TemplateProblem>,
 }

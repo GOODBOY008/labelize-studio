@@ -13,6 +13,8 @@ pub const DIAGNOSTICS_V4: &str = "job_diagnostics_v4";
 pub const DIAGNOSTICS_V3: &str = "job_diagnostics_v3";
 pub const DECLARED_COPIES: &str = "job_declared_copies_v1";
 pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
+mod template;
+pub use template::*;
 mod quality;
 pub use quality::*;
 mod integrity;
@@ -65,10 +67,18 @@ impl Identity {
     pub fn supports_declared_copies(&self) -> bool {
         self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == DECLARED_COPIES)
     }
+    pub fn supports_field_origins(&self) -> bool {
+        self.supports_diagnostics_v4() && self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V4)
+    }
     pub fn supports_template_binding(&self) -> bool {
         self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V4)
+                || self.supports_diagnostics_v4(),
+            "Field origins require version 4 diagnostics"
+        );
         ensure!(
             !self.capabilities.iter().any(|c| c == DECLARED_COPIES)
                 || self.supports_diagnostics_v3(),
@@ -152,6 +162,14 @@ pub struct Envelope {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
+    BindTemplateV4 {
+        request: PathBuf,
+        directory: PathBuf,
+    },
+    RenderBoundJobV4 {
+        request: Box<JobRequestV2>,
+        map_sha256: String,
+    },
     /// Fill and validate variables without rendering through a legacy path.
     BindTemplateV3 {
         request: PathBuf,

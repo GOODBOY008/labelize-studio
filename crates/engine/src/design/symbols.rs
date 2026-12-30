@@ -41,20 +41,27 @@ pub(super) fn orientation(o: &DesignObject) -> FieldOrientation {
     }
 }
 
+pub(super) fn area(o: &DesignObject, dpmm: i32) -> InkBox {
+    let dots = |v: f64| (v * f64::from(dpmm)).round() as u32;
+    InkBox {
+        x: dots(o.x),
+        y: dots(o.y),
+        width: dots(o.width),
+        height: dots(o.height),
+        orientation: orientation(o),
+    }
+}
+
 /// Object alignment and layer order are editor choices. Device constraints
 /// and the corresponding printer command come from the same engine.
 pub(super) fn native_field(
     o: &DesignObject,
-    lang: TemplateLanguage,
+    target: Target,
     dpmm: i32,
-    page_height: u32,
 ) -> Result<(SymbolLayout, labelize::native::Command)> {
-    let language =
-        labelize::Language::from_name(lang.extension()).context("Unknown printer language")?;
-    let target = Target::new(language, dpmm, page_height)?;
     let spec = barcode(o)?;
-    let dots = |v: f64| (v * f64::from(dpmm)).round() as u32;
-    let (w, h) = (dots(o.width), dots(o.height));
+    let area = area(o, dpmm);
+    let (w, h) = (area.width, area.height);
     let encoded = spec.encode(&o.text)?;
     let mut symbol = layout_encoded(o, w, h, dpmm, &encoded)?;
     let module = target.module(spec, symbol.module, o.style.module_mm == 0.)?;
@@ -66,23 +73,7 @@ pub(super) fn native_field(
     let (left, top) = (symbol.x as u32, symbol.y as u32);
     let width = symbol.source.width() * module;
     let height = symbol.target_h;
-    let orientation = orientation(o);
-    let (dx, dy) = match o.style.rotation {
-        90 => (h.saturating_sub(top + height), left),
-        180 => (
-            w.saturating_sub(left + width),
-            h.saturating_sub(top + height),
-        ),
-        270 => (top, w.saturating_sub(left + width)),
-        _ => (left, top),
-    };
-    let ink = InkBox {
-        x: dots(o.x) + dx,
-        y: dots(o.y) + dy,
-        width,
-        height,
-        orientation,
-    };
+    let ink = area.locate(left, top, width, height)?;
     let kind = encoded.for_target(target);
     let command = target.barcode(kind, ink, module, o.style.background == Background::Black)?;
     Ok((symbol, command))
@@ -115,7 +106,6 @@ pub(super) fn draw(
 }
 
 pub(super) struct SymbolLayout {
-    pub resolved: Barcode,
     pub source: GrayImage,
     pub caption: String,
     pub module: u32,
@@ -188,7 +178,6 @@ fn layout_encoded(
         0
     };
     Ok(SymbolLayout {
-        resolved: encoded.resolved,
         source,
         caption,
         module,
