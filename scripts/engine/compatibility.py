@@ -38,12 +38,22 @@ def verify_delivery(job, success, expected, added):
         raise ValueError('A host without the new confirmation UI published a damaged barcode')
 
 
+def host_environment(root, home):
+    env = dict(os.environ, HOME=str(root), CFFIXED_USER_HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
+               XDG_DATA_HOME=str(root / 'data'), LABELIZE_PRINTER_HOME=str(home))
+    # The compatibility probe explicitly starts a long-lived 'serve' process.
+    # An inherited supervisor marker makes historical daemons treat it as a
+    # login launch and exit while the harness is still checking held jobs.
+    env.pop('INVOCATION_ID', None)
+    env.pop('XPC_SERVICE_NAME', None)
+    return env
+
+
 def pair(bundled, candidate):
     with tempfile.TemporaryDirectory(prefix='studio-pair-') as tmp:
         root = Path(tmp).resolve()
         home, output = root / 'profile', root / 'files'
-        env = dict(os.environ, HOME=tmp, CFFIXED_USER_HOME=tmp, XDG_CONFIG_HOME=str(root / 'config'),
-                   XDG_DATA_HOME=str(root / 'data'), LABELIZE_PRINTER_HOME=str(home))
+        env = host_environment(root, home)
         for name in [HOST, ENGINE]:
             shutil.copy2(bundled / name, root / name)
         cmd = [root / HOST, '--data-dir', home]
