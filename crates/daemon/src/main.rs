@@ -393,9 +393,13 @@ fn run() -> Result<()> {
                 (false, false, false) => Consent::NoWarnings,
                 _ => bail!("Choose the specific barcode risk instead of general warnings"),
             };
-            let id = review.review_id().to_string();
-            if given != needed || (needed != Consent::NoWarnings && review_id.as_ref() != Some(&id))
-            {
+            let review = if let Some(id) = review_id {
+                anyhow::ensure!(
+                    given == needed && needed != Consent::NoWarnings,
+                    "Review the template and choose the matching risk decision"
+                );
+                review.resume(&paths, &id)?
+            } else if needed != Consent::NoWarnings {
                 let flag = match needed {
                     Consent::Warnings => "--accept-warnings",
                     Consent::MissingAndDamagedBarcodes => {
@@ -405,9 +409,14 @@ fn run() -> Result<()> {
                     Consent::DamagedBarcodes => "--accept-damaged-barcodes",
                     Consent::NoWarnings => bail!("The template review changed"),
                 };
-                bail!("Template was not saved. Review {} before repeating this command with --review-id {id} {flag}",review.path().display());
-            }
-            review.save(&paths, review_id.as_deref().unwrap_or(&id), given)?;
+                let path = review.path().to_owned();
+                let id = review.defer(&paths)?;
+                bail!("Template was not saved. Review {} before repeating this command with --review-id {id} {flag}", path.display());
+            } else {
+                review
+            };
+            let id = review.review_id().to_string();
+            review.save(&paths, &id, given)?;
             return Ok(());
         }
         Action::Preview { request, output } => {
