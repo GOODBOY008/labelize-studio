@@ -5,6 +5,9 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
+/// Combined layout, omitted-symbol and quality details for one physical page.
+pub const MAX_PAGE_FINDINGS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BarcodeImpact {
@@ -171,7 +174,8 @@ impl QualityReport {
                             .count()
                     && p.checked_barcodes <= crate::MAX_INPUT_BYTES as usize
                     && p.quiet_zones_checked <= p.checked_barcodes
-                    && layout.findings.len() + expected.omissions.len() + p.findings.len() <= 64,
+                    && layout.findings.len() + expected.omissions.len() + p.findings.len()
+                        <= MAX_PAGE_FINDINGS,
                 "Mismatched quality page or missing warnings"
             );
             let sheet = [
