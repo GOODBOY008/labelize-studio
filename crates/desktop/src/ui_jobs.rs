@@ -1400,6 +1400,36 @@ impl PrinterApp {
             .flex_col()
             .gap_3()
             .child(self.job_summary(job, compact, cx).w(card_width));
+        let scope = match &job.input {
+            PrintJobInput::RasterPages { .. } => Some(Text::RasterCoverage),
+            _ if job.requires_design_coverage()
+                && job
+                    .lifecycle
+                    .report
+                    .as_ref()
+                    .is_some_and(|r| r.version == 5) =>
+            {
+                Some(Text::SourceCoverage)
+            }
+            _ if job
+                .lifecycle
+                .report
+                .as_ref()
+                .is_some_and(|r| r.version == 4) =>
+            {
+                Some(Text::NativeCoverage)
+            }
+            _ => None,
+        };
+        if let Some(text) = scope {
+            details = details.child(
+                div()
+                    .w(card_width)
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.text(text)),
+            );
+        }
         let report = report_to_review(job);
         let can_inspect = job
             .lifecycle

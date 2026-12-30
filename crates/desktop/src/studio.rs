@@ -3142,7 +3142,8 @@ impl Render for Studio {
             }
             if self.kind == DocumentKind::Design && report.coverage.is_none() {
                 details.push(self.t(Text::DesignEngineRequired).to_owned());
-            } else if self.parameter_mode
+            } else if self.kind != DocumentKind::Design
+                || self.parameter_mode
                 || report
                     .coverage
                     .as_ref()

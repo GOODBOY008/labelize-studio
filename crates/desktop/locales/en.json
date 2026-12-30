@@ -585,6 +585,8 @@
     "ReportLegacy": "Limited preview. To export printer commands, update or restore an engine with version 4 diagnostics.",
     "SourcePrintElement": "element %{number}",
     "DesignCoverage": "Visible design barcodes checked: %{number}.",
+    "RasterCoverage": "Raster pages have no barcode inventory. Check the printed image before use.",
+    "SourceCoverage": "The check includes visible barcodes from the original design.",
     "NativeCoverage": "Only recognizable native barcodes are checked. Barcodes in background images cannot be verified.",
     "SourceObject": "Object %{number}",
     "SourceField": "Field %{number}",
