@@ -66,26 +66,31 @@ pub(crate) fn intents(
         };
         intent.quiet = Some([left - mx, top - my, right + mx, bottom + my]);
         if layout.text_height > 0 {
-            // A caption has independent ink. Compare its foreground only.
+            // Capture the isolated glyphs before any other layer. Rotation
+            // and polarity affect vector glyph rasterization at the edges.
             let pixels = if vector {
                 let mut local = o.clone();
                 local.x = 0.;
                 local.y = 0.;
-                local.style.rotation = 0;
-                local.style.background = Background::White;
                 let rendered = scene::Scene::isolated(design, &local, dpmm, scale, antialias)?;
                 let n = scale * scale;
                 GrayImage::from_fn(area.width, layout.text_height, |x, y| {
                     let mut sum = 0u32;
                     for dy in 0..scale {
                         for dx in 0..scale {
-                            sum += u32::from(
-                                rendered
-                                    .get_pixel(x * scale + dx, (layout.text_y + y) * scale + dy)[0],
-                            );
+                            let (x, y) = (x * scale + dx, (layout.text_y + y) * scale + dy);
+                            let (w, h) = rendered.dimensions();
+                            let (u, v) = match o.style.rotation {
+                                90 => (w - 1 - y, x),
+                                180 => (w - 1 - x, h - 1 - y),
+                                270 => (y, h - 1 - x),
+                                _ => (x, y),
+                            };
+                            sum += u32::from(rendered.get_pixel(u, v)[0]);
                         }
                     }
-                    Luma([((sum + n / 2) / n) as u8])
+                    let dot = ((sum + n / 2) / n) as u8;
+                    Luma([if intent.reversed { 255 - dot } else { dot }])
                 })
             } else {
                 let ink = render::object_pixels(o, design, dpmm)?;
