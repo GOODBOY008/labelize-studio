@@ -48,6 +48,8 @@ pub struct BoundField {
 #[serde(deny_unknown_fields)]
 pub struct TemplateMap {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<super::SymbolMap>,
     pub design: bool,
     pub kind: DocumentKind,
     pub dpmm: i32,
@@ -72,6 +74,12 @@ impl TemplateMap {
             JobReportV2::input_digest(&data) == digest,
             "Template field map changed"
         );
+        let map: Self = serde_json::from_slice(&data)?;
+        map.validate()?;
+        if let Some(symbols) = map.symbols {
+            let masks = symbols.read_masks(from)?;
+            crate::paths::atomic_write(&to.with_file_name(super::SYMBOL_MASKS), &masks)?;
+        }
         crate::paths::atomic_write(to, &data)
     }
 
@@ -92,8 +100,10 @@ impl TemplateMap {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == TEMPLATE_LAYOUT_VERSION
-                && self.kind != DocumentKind::Design
+            matches!(
+                (self.version, self.symbols.is_some()),
+                (super::SYMBOL_MAP_VERSION, true) | (TEMPLATE_LAYOUT_VERSION, false)
+            ) && self.kind != DocumentKind::Design
                 && !self.fields.is_empty()
                 && self.dpmm > 0
                 && self.template_len > 0
@@ -134,6 +144,9 @@ impl TemplateMap {
             );
             source = t.end;
             input = f.bytes.end;
+        }
+        if let Some(symbols) = &self.symbols {
+            symbols.validate(self)?;
         }
         Ok(())
     }

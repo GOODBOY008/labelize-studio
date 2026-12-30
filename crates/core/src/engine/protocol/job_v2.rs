@@ -183,6 +183,8 @@ pub struct JobPageV2 {
 #[serde(deny_unknown_fields)]
 pub struct JobReportV2 {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<super::DesignCoverage>,
     /// Optional on the wire so older report digests remain byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Box<super::QualityReport>>,
@@ -513,7 +515,8 @@ impl JobReportV2 {
     ) -> Result<()> {
         request.validate()?;
         ensure!(
-            engine.supports_diagnostics_v2()
+            self.coverage.is_none()
+                && engine.supports_diagnostics_v2()
                 && (!request.settings.job_policy.declared_copies
                     || (operation != Diagnostics::V2 && engine.supports_declared_copies()))
                 && &self.engine == engine
