@@ -73,6 +73,15 @@ resuming, retrying or delivering the job. If the map disappears, changes or
 requires an unavailable engine, that job pauses. Other jobs can continue.
 Reopening a standalone template requires no additional files.
 
+Three independent protocol 1 operations protect new design exports.
+`design_output_v1` checks the original visible objects, including bitmap
+ZPL export. `bound_output_v1` associates fixed images and native fields with
+the order being rendered. Both use version 5 reports. `template_export_v1`
+checks a standalone template's fixed layer and available samples. A template
+review applies to one file save. The actual order needs its own check.
+The publisher requires all three capabilities before distributing this
+adapter. A reopened printer file can describe only its native commands.
+
 With `job_diagnostics_v4`, the host calls `render_job_v4` and validates a
 version 4 report. Its `quality` section describes changes to printed barcode
 dots, quiet zones, captions and approximated printer commands. The report
@@ -86,7 +95,9 @@ printer's limits at the selected language, dot density and page height.
 It caches a bounded number of responses for that engine identity and
 selection generation. Activation and rollback invalidate the cached hints.
 An older engine can still open a design without these hints. The document
-keeps saved values even when the current printer cannot use them.
+keeps saved values even when the current printer cannot use them. A temporary
+failure triggers up to three retries in the same tab. The retry control is
+available if those attempts fail. A changed selection discards late answers.
 
 The `job_reasons_v1` extension selects `render_explained_job_v4` for new
 host requests. Media explanations carry a reason code and parameters.
@@ -99,8 +110,10 @@ constraints, media reasons and their prerequisite operations. A previously insta
 rollback. If it lacks v4, the host can show supported previews. It pauses
 new printer-language exports, including documents with legacy paper settings.
 After restoring a compatible engine, explicitly retry with that engine to
-inspect the original input again. Direct designs and raster IPP pages do
-not require printer-language diagnostics.
+inspect the original input again. A rollback that lacks a needed design
+operation allows compatible editing and preview. Restore a capable engine
+before exporting from the original design. Raster IPP pages contain no
+source objects to inspect.
 
 An earlier Studio application continues using the operations it knows.
 When an operation cannot express a new risk, the engine refuses output and
