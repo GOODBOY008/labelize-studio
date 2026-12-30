@@ -100,11 +100,11 @@ impl Review {
     }
 }
 
-/// Designs and IPP raster data never go through the printer-language API.
+/// Designs use a separate checked operation when available. IPP stays raster.
 /// Old engines may serve unmodified old documents. No explicit mode may be lost.
 pub fn use_job_api(identity: &Identity, kind: DocumentKind, settings: &Settings) -> Result<bool> {
     if kind == DocumentKind::Design {
-        return Ok(false);
+        return Ok(identity.supports_design_output());
     }
     ensure!(
         !settings.job_policy.declared_copies || identity.supports_declared_copies(),
