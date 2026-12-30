@@ -164,22 +164,57 @@ fn each_direct_output_keeps_its_original_object_and_requires_the_reviewed_report
 fn inverse_captions_and_rotations_are_measured_in_design_dots() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
-    for rotation in [0, 90, 180, 270] {
+    for (rotation, dpmm, scale, aa, bg) in [
+        (0, 8, 2, true, Background::Black),
+        (90, 8, 2, true, Background::Black),
+        (180, 8, 2, true, Background::Black),
+        (270, 8, 2, true, Background::Black),
+        (0, 8, 1, false, Background::Black),
+        (90, 12, 2, false, Background::White),
+        (180, 8, 3, false, Background::White),
+        (180, 12, 3, false, Background::Black),
+        (270, 12, 4, false, Background::Transparent),
+    ] {
         let mut doc = design("clear");
         doc.objects.truncate(1);
         let code = &mut doc.objects[0];
         code.style.rotation = rotation;
-        code.style.background = Background::Black;
+        code.style.background = bg;
         code.style.human_readable = true;
         code.font_mm = 4.;
         let mut req = request(temp.path(), OutputFormat::Png, RenderMode::Vector);
-        req.settings.antialias = true;
-        req.settings.png_scale = 2;
+        req.settings.dpmm = dpmm;
+        req.settings.antialias = aa;
+        req.settings.png_scale = scale;
         req.output = JobOutput::Inspect;
         fs::write(&req.input, serde_json::to_vec(&doc)?)?;
         let check = engine.design_output(&req, None)?;
         let report = check.report()?;
         assert!(!report.has_warnings(), "{rotation}: {:?}", report.quality);
+        assert!(!req.directory.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn overprinting_only_the_readable_caption_needs_an_ordinary_review() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
+    let mut doc = design("gone");
+    doc.objects[0].style.human_readable = true;
+    doc.objects[0].font_mm = 4.;
+    doc.objects[1].y = 17.;
+    doc.objects[1].height = 2.;
+    for mode in [RenderMode::Raster, RenderMode::Vector] {
+        let mut req = request(temp.path(), OutputFormat::Png, mode);
+        req.output = JobOutput::Inspect;
+        fs::write(&req.input, serde_json::to_vec(&doc)?)?;
+        let checked = engine.design_output(&req, None)?;
+        let report = checked.report()?;
+        assert!(report.has_warnings());
+        assert_eq!(report.damaged_barcodes(), 0);
+        let findings = &report.quality.as_ref().unwrap().pages[0].findings;
+        assert!(matches!(&findings[..], [QualityFinding::Caption(_)]));
         assert!(!req.directory.exists());
     }
     Ok(())

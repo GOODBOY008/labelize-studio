@@ -84,7 +84,12 @@ impl<'a> Scene<'a> {
             dpmm,
             layers: vec![layer(design, object, dpmm)?],
         };
-        scene.raster_sized(area.width * scale, area.height * scale, scale, aa)
+        let (w, h) = if matches!(object.style.rotation, 90 | 270) {
+            (area.height, area.width)
+        } else {
+            (area.width, area.height)
+        };
+        scene.raster_sized(w * scale, h * scale, scale, aa)
     }
 
     fn raster_sized(&self, w: u32, h: u32, scale: u32, antialias: bool) -> Result<GrayImage> {
