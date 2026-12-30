@@ -1,0 +1,120 @@
+//! A long text substitution reaches a fixed barcode after the background
+//! has been printed. The original sample value and template must stay fixed.
+use anyhow::Result;
+use labelize_printer_core::{
+    approval::Consent,
+    document::{DocumentKind, FILLED_JOB},
+    engine::{protocol::*, Client},
+    AppPaths,
+};
+use serde_json::json;
+use std::fs;
+
+#[test]
+fn a_new_record_is_checked_against_the_actual_final_ink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    for (lang, kind, ellipse) in [
+        ("zpl", DocumentKind::Zpl, false),
+        ("tspl", DocumentKind::Tspl, false),
+        ("dpl", DocumentKind::Dpl, false),
+        ("dpl", DocumentKind::Dpl, true),
+    ] {
+        let mut objects = vec![
+            json!({"kind":"code128","x":46,"y":3.5,"width":35,"height":8,
+                "text":"ABC123","font_mm":4,"stroke_mm":0.5,"style":{"background":"white","horizontal":"center"}}),
+            json!({"kind":"text","x":5,"y":3,"width":35,"height":16,"text":"{{side}}",
+                "font_mm":12,"stroke_mm":0.5,"variable":true}),
+        ];
+        if ellipse {
+            objects.push(json!({"kind":"ellipse","x":86,"y":30,"width":4,"height":5,
+                "font_mm":4,"text":"","stroke_mm":0.5,"style":{"filled":true}}));
+        }
+        let source = root.path().join("source");
+        fs::write(
+            &source,
+            serde_json::to_vec(&json!({"version":3,"width_mm":100,"height_mm":40,
+            "objects":objects,"samples":{"side":"AB12"}}))?,
+        )?;
+        let mut template = None;
+        let mut prior = None;
+        for (value, damaged) in [("AB12", false), ("ABCD1234567", true)] {
+            let dir = tempfile::tempdir_in(root.path())?;
+            let request = dir.path().join("request.json");
+            let directory = dir.path().join("artifacts");
+            let settings = labelize_printer_core::Settings {
+                width_mm: 100.,
+                height_mm: 40.,
+                dpmm: 8,
+                format: labelize_printer_core::OutputFormat::Png,
+                output_dir: dir.path().join("out"),
+                job_policy: JobPolicy {
+                    paper: PaperMode::Fixed,
+                    clock_unix_ms: Some(0),
+                    declared_copies: false,
+                },
+                ..Default::default()
+            };
+            fs::write(
+                &request,
+                serde_json::to_vec(&json!({"input":source,"kind":"design","settings":settings,
+                "template":{"language":lang,"values":{"side":value}}}))?,
+            )?;
+            assert_eq!(
+                engine.call(
+                    Operation::BindDesignV1 {
+                        request,
+                        directory: directory.clone()
+                    },
+                    None
+                )?,
+                true
+            );
+            let path = directory.join(TEMPLATE_MAP);
+            let digest = JobReportV2::input_digest(&fs::read(&path)?);
+            let map = TemplateMap::load(&path, &digest)?;
+            assert_eq!(
+                map.template_sha256,
+                *template.get_or_insert_with(|| map.template_sha256.clone())
+            );
+            let mut req = JobRequestV2 {
+                input: directory.join(FILLED_JOB),
+                directory: dir.path().join("output"),
+                kind,
+                settings,
+                output: JobOutput::Inspect,
+                expected_report_id: None,
+            };
+            let reply = engine.bound_output(&req, &digest, None)?;
+            let report = reply.report()?;
+            let item = &report.coverage.as_ref().unwrap().pages[0][0];
+            assert_eq!(item.source.object, 1);
+            assert_eq!(
+                report.damaged_barcodes(),
+                usize::from(damaged),
+                "{lang} {value}"
+            );
+            assert_eq!(
+                report.required_consent(),
+                if damaged {
+                    Consent::DamagedBarcodes
+                } else {
+                    Consent::NoWarnings
+                }
+            );
+            if damaged {
+                assert_ne!(prior.as_ref(), Some(&report.report_id));
+                req.output = JobOutput::Render;
+                req.expected_report_id = prior.take();
+                assert!(matches!(
+                    engine.bound_output(&req, &digest, None)?,
+                    JobReplyV2::Analyzed { .. }
+                ));
+                assert!(!req.directory.exists());
+            } else {
+                prior = Some(report.report_id.clone());
+            }
+        }
+    }
+    Ok(())
+}
