@@ -87,6 +87,10 @@ fn run(
                 CopyPolicy::Compatible
             };
             let result = if let Some((map, _)) = binding {
+                ensure!(
+                    map.symbols.is_none(),
+                    "This design requires a coverage-aware engine operation"
+                );
                 map.check_job(request, &input)?;
                 let constraints: Vec<_> = map
                     .fields
@@ -159,6 +163,7 @@ fn run(
     // Use the SDK's typed wire fields directly. A new, unrecognized safety
     // fact must fail validation rather than disappear during conversion.
     let mut report = JobReportV2 {
+        coverage: None,
         version: match operation {
             Diagnostics::V2 => 2,
             Diagnostics::V3 => 3,

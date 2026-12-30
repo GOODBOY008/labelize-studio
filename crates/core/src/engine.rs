@@ -1172,7 +1172,7 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
 pub fn read_metadata(path: &Path) -> Result<Vec<u8>> {
     read_bounded_metadata(path, 1024 * 1024)
 }
-fn read_bounded_metadata(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded_metadata(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)

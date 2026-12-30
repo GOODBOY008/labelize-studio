@@ -114,6 +114,7 @@ pub(crate) fn bind_template_v4(
         Binding::Bound { bytes: job, fields } => {
             let map = TemplateMap {
                 version: TEMPLATE_LAYOUT_VERSION,
+                symbols: None,
                 dpmm: request.settings.dpmm,
                 design: request.kind == DocumentKind::Design,
                 kind: record.language.document_kind(),

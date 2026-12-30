@@ -13,6 +13,8 @@ pub const DIAGNOSTICS_V4: &str = "job_diagnostics_v4";
 pub const DIAGNOSTICS_V3: &str = "job_diagnostics_v3";
 pub const DECLARED_COPIES: &str = "job_declared_copies_v1";
 pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
+mod coverage;
+pub use coverage::*;
 mod device;
 pub use device::*;
 mod template;
@@ -84,6 +86,15 @@ impl Identity {
         self.supports_diagnostics_v3() && self.capabilities.iter().any(|c| c == BIND_TEMPLATE_V3)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.capabilities.iter().all(|c| match c.as_str() {
+                DESIGN_OUTPUT => self.supports_design_output(),
+                BOUND_OUTPUT => self.supports_bound_output(),
+                TEMPLATE_EXPORT => self.supports_template_export(),
+                _ => true,
+            }),
+            "Design output capabilities lack required diagnostics or binding"
+        );
         ensure!(
             !self.capabilities.iter().any(|c| c == JOB_REASONS_V1)
                 || self.supports_diagnostics_v4(),
