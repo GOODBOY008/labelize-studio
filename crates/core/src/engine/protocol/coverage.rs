@@ -514,3 +514,17 @@ impl DesignCoverage {
         Ok(())
     }
 }
+
+impl JobReportV2 {
+    /// Map a placement back to the immutable design. Printer-only inputs
+    /// intentionally have no such association, including reopened templates.
+    pub fn design_object(&self, page_index: usize, element: usize) -> Option<usize> {
+        self.coverage
+            .as_ref()?
+            .pages
+            .get(page_index)?
+            .iter()
+            .find(|s| s.element == Some(element))
+            .map(|s| s.source.object)
+    }
+}
