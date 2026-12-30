@@ -31,9 +31,12 @@ pub(super) fn digest(s: &str) -> bool {
 
 impl JobRequestV2 {
     pub fn validate(&self) -> Result<()> {
+        self.validate_for(Diagnostics::V2)
+    }
+    pub fn validate_for(&self, operation: Diagnostics) -> Result<()> {
         self.settings.validate_for(Some(self.kind))?;
         ensure!(
-            self.kind != DocumentKind::Design,
+            self.kind != DocumentKind::Design || operation == Diagnostics::V5,
             "Expected a printer language"
         );
         ensure!(
@@ -458,6 +461,7 @@ impl JobReportV2 {
             2 => b"labelize-studio.job-report.v2\0",
             3 => b"labelize-studio.job-report.v3\0",
             4 => b"labelize-studio.job-report.v4\0",
+            5 => b"labelize-studio.job-report.v5\0",
             _ => bail!("Unsupported job report version"),
         });
         hash.update(serde_json::to_vec(&canonical)?);
@@ -494,6 +498,9 @@ impl JobReportV2 {
         match output {
             JobOutput::Inspect => vec![],
             JobOutput::VectorPdf => vec![PathBuf::from("output.pdf")],
+            JobOutput::Render if self.profile.format == OutputFormat::Zpl => {
+                vec!["output.zpl".into()]
+            }
             _ => self
                 .pages
                 .iter()
@@ -513,19 +520,24 @@ impl JobReportV2 {
         engine: &Identity,
         input: &[u8],
     ) -> Result<()> {
-        request.validate()?;
+        request.validate_for(operation)?;
         ensure!(
-            self.coverage.is_none()
+            self.coverage.is_some() == (operation == Diagnostics::V5)
                 && engine.supports_diagnostics_v2()
                 && (!request.settings.job_policy.declared_copies
                     || (operation != Diagnostics::V2 && engine.supports_declared_copies()))
                 && &self.engine == engine
-                && self.quality.is_some() == (operation == Diagnostics::V4)
+                && self.quality.is_some() == matches!(operation, Diagnostics::V4 | Diagnostics::V5)
                 && match operation {
                     Diagnostics::V2 =>
                         self.version == 2
                             && self.integrity.is_none()
                             && self.complete == (request.output != JobOutput::Preview),
+                    Diagnostics::V5 =>
+                        engine.supports_design_output()
+                            && self.version == 5
+                            && self.integrity.is_some()
+                            && self.complete,
                     Diagnostics::V4 =>
                         engine.supports_diagnostics_v4()
                             && self.version == 4
@@ -551,10 +563,27 @@ impl JobReportV2 {
             output: request.output,
             pages: self.pages.iter().map(|p| p.page(request.output)).collect(),
         };
+        let mut validated_settings = request.settings.clone();
+        if request.kind == DocumentKind::Design {
+            #[derive(Deserialize)]
+            struct Dimensions {
+                width_mm: f64,
+                height_mm: f64,
+            }
+            let doc: Dimensions = serde_json::from_slice(input)?;
+            ensure!(
+                self.pages.len() == 1
+                    && self.pages[0].geometry.width_mm == doc.width_mm
+                    && self.pages[0].geometry.height_mm == doc.height_mm,
+                "Incorrect design dimensions"
+            );
+            validated_settings.width_mm = doc.width_mm;
+            validated_settings.height_mm = doc.height_mm;
+        }
         projected.validate(&JobRequest {
             input: request.input.clone(),
             directory: request.directory.clone(),
-            settings: request.settings.clone(),
+            settings: validated_settings,
             policy: request.settings.job_policy,
             kind: request.kind,
             output: request.output,
@@ -567,6 +596,26 @@ impl JobReportV2 {
         if let Some(quality) = &self.quality {
             quality.validate(self, &mut detail_bytes)?;
         }
+        if let Some(evidence) = &self.coverage {
+            if request.kind == DocumentKind::Design {
+                #[cfg(feature = "render")]
+                evidence.check_inventory(
+                    &self.input_sha256,
+                    &super::SourceSymbol::inventory(input)?,
+                    1,
+                )?;
+                #[cfg(not(feature = "render"))]
+                bail!("A rendering host must verify design sources");
+            } else {
+                ensure!(
+                    self.template_digest().is_some() && engine.supports_bound_output(),
+                    "Missing design origin"
+                );
+            }
+            evidence.check_results(self)?;
+            detail_bytes += serde_json::to_vec(evidence)?.len();
+            ensure!(detail_bytes <= 1024 * 1024, "Excessive design coverage");
+        }
         for (index, p) in self.pages.iter().enumerate() {
             ensure!(
                 p.template.as_ref().map(|t| t.map_sha256.as_str()) == self.template_digest(),
@@ -575,7 +624,7 @@ impl JobReportV2 {
             if let Some(layout) = &p.template {
                 detail_bytes += serde_json::to_vec(layout)?.len();
                 ensure!(
-                    operation == Diagnostics::V4
+                    matches!(operation, Diagnostics::V4 | Diagnostics::V5)
                         && engine.supports_field_origins()
                         && digest(&layout.map_sha256)
                         && detail_bytes <= 1024 * 1024,
@@ -594,7 +643,8 @@ impl JobReportV2 {
             for f in &p.findings {
                 ensure!(
                     f.reason.is_none()
-                        || operation == Diagnostics::V4 && engine.supports_job_reasons(),
+                        || matches!(operation, Diagnostics::V4 | Diagnostics::V5)
+                            && engine.supports_job_reasons(),
                     "Unexpected media reason"
                 );
                 f.validate(p, request, input)?;
@@ -647,12 +697,14 @@ impl JobReplyV2 {
         engine: &Identity,
         input: &[u8],
     ) -> Result<()> {
-        request.validate()?;
+        request.validate_for(operation)?;
         match self {
             Self::Rejected { failure: f } => {
                 match (operation, f.integrity.as_deref()) {
                     (Diagnostics::V2, None) if engine.supports_diagnostics_v2() => (),
-                    (Diagnostics::V4, Some(c)) if engine.supports_diagnostics_v4() => {
+                    (Diagnostics::V4 | Diagnostics::V5, Some(c))
+                        if engine.supports_diagnostics_v4() =>
+                    {
                         c.validate(f, input.len())?
                     }
                     (Diagnostics::V3, Some(c)) if engine.supports_diagnostics_v3() => {

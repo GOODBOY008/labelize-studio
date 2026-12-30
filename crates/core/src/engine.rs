@@ -347,6 +347,25 @@ impl Client {
         )
     }
 
+    pub fn design_output(
+        &self,
+        request: &protocol::JobRequestV2,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        ensure!(
+            request.kind == crate::document::DocumentKind::Design,
+            "Expected design input"
+        );
+        run_diagnostics(
+            protocol::Diagnostics::V5,
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+        )
+    }
+
     pub fn job_v4(
         &self,
         request: &protocol::JobRequestV2,
@@ -644,6 +663,14 @@ fn invoke(
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
+    } else if let Operation::RenderDesignV1 { request } = &operation {
+        ensure!(
+            identity.supports_design_output()
+                && request.kind == crate::document::DocumentKind::Design,
+            "This design requires a newer engine"
+        );
+        request.validate_for(protocol::Diagnostics::V5)?;
+        4 * 1024 * 1024
     } else if let Operation::RenderJobV4 { request }
     | Operation::RenderBoundJobV4 { request, .. }
     | Operation::RenderExplainedJobV4 { request, .. } = &operation
@@ -824,7 +851,7 @@ fn run_diagnostics_with_map(
     map_sha256: Option<&str>,
 ) -> Result<protocol::JobReplyV2> {
     use protocol::JobReplyV2;
-    request.validate()?;
+    request.validate_for(operation)?;
     let input = crate::document::read_input(&request.input)?;
     let dir = &request.directory;
     // Always use an isolated, empty destination. Never validate stale files
@@ -853,6 +880,9 @@ fn run_diagnostics_with_map(
         binary,
         identity,
         match operation {
+            protocol::Diagnostics::V5 => Operation::RenderDesignV1 {
+                request: Box::new(request.clone()),
+            },
             protocol::Diagnostics::V2 => Operation::RenderJobV2 {
                 request: Box::new(request.clone()),
             },
@@ -919,7 +949,17 @@ fn run_diagnostics_with_map(
             .iter()
             .map(|p| p.page(request.output))
             .collect::<Vec<_>>();
-        validate_artifacts(dir, request.output, &pages)?;
+        if request.output == protocol::JobOutput::Render
+            && request.settings.format == crate::OutputFormat::Zpl
+        {
+            let m = fs::symlink_metadata(dir.join("output.zpl"))?;
+            ensure!(
+                m.is_file() && (1..=crate::MAX_INPUT_BYTES).contains(&m.len()),
+                "Invalid design ZPL"
+            );
+        } else {
+            validate_artifacts(dir, request.output, &pages)?;
+        }
     } else {
         ensure!(count == 0, "Engine returned unapproved files");
     }

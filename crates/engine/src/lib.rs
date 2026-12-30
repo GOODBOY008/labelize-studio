@@ -27,6 +27,7 @@ pub fn identity() -> Identity {
                 &engine::protocol::BIND_TEMPLATE_V4,
                 &engine::protocol::DEVICE_CAPABILITIES_V1,
                 &engine::protocol::JOB_REASONS_V1,
+                &engine::protocol::DESIGN_OUTPUT,
                 &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
@@ -43,6 +44,9 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
                 .ok_or_else(|| anyhow::anyhow!("Unknown printer language"))?;
             let target = labelize::native::Target::new(language, query.dpmm, query.page_height)?;
             Ok(serde_json::to_value(target.capabilities())?)
+        }
+        Operation::RenderDesignV1 { request } => {
+            Ok(serde_json::to_value(design::checked::run(&request)?)?)
         }
         Operation::RenderExplainedJobV4 {
             request,

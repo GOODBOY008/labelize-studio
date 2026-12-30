@@ -9,6 +9,7 @@ use labelize::elements::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Cursor};
+pub(crate) mod checked;
 mod print_template;
 mod render;
 mod scene;

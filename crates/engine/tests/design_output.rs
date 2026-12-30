@@ -1,0 +1,228 @@
+//! Exercise actual design artifacts through a separately negotiated operation.
+use anyhow::Result;
+use labelize_printer_core::{
+    design::{Background, DesignDocument, DesignObject, HorizontalAlign, ObjectKind},
+    document::DocumentKind,
+    engine::{protocol::*, Client},
+    AppPaths, OutputFormat, RenderMode, Settings,
+};
+use std::{fs, path::Path};
+
+fn design(layer: &str) -> DesignDocument {
+    let mut code = DesignObject::new(ObjectKind::Code128);
+    code.x = 5.;
+    code.y = 3.;
+    code.width = 35.;
+    code.height = 16.;
+    code.text = "ABC123".into();
+    code.style.horizontal = HorizontalAlign::Center;
+    code.style.background = Background::White;
+    code.style.human_readable = false;
+    code.style.visible = layer != "hidden";
+    let mut mark = DesignObject::new(ObjectKind::Rectangle);
+    mark.x = match layer {
+        "clear" => 41.,
+        "gone" | "hidden" => 5.,
+        _ => 14.,
+    };
+    mark.y = 3.;
+    mark.width = if matches!(layer, "gone" | "hidden") {
+        35.
+    } else {
+        15.
+    };
+    mark.height = 16.;
+    mark.style.filled = true;
+    let objects = if layer == "behind" {
+        vec![mark, code]
+    } else {
+        vec![code, mark]
+    };
+    DesignDocument {
+        version: 3,
+        width_mm: 100.,
+        height_mm: 40.,
+        objects,
+        ..Default::default()
+    }
+}
+
+fn request(root: &Path, format: OutputFormat, mode: RenderMode) -> JobRequestV2 {
+    JobRequestV2 {
+        kind: DocumentKind::Design,
+        directory: root.join("out"),
+        input: root.join("input"),
+        output: if format == OutputFormat::Pdf && mode == RenderMode::Vector {
+            JobOutput::VectorPdf
+        } else {
+            JobOutput::Render
+        },
+        expected_report_id: None,
+        settings: Settings {
+            format,
+            render_mode: mode,
+            width_mm: 60.,
+            height_mm: 40.,
+            output_dir: root.join("target"),
+            job_policy: JobPolicy {
+                paper: PaperMode::Fixed,
+                clock_unix_ms: Some(0),
+                declared_copies: false,
+            },
+            antialias: false,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn each_direct_output_keeps_its_original_object_and_requires_the_reviewed_report() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
+    let mut zpl = vec![];
+    for (format, mode) in [
+        (OutputFormat::Png, RenderMode::Raster),
+        (OutputFormat::Png, RenderMode::Vector),
+        (OutputFormat::Pdf, RenderMode::Raster),
+        (OutputFormat::Pdf, RenderMode::Vector),
+        (OutputFormat::Zpl, RenderMode::Raster),
+    ] {
+        for layer in ["clear", "behind", "cover", "gone", "hidden"] {
+            let d = tempfile::tempdir_in(temp.path())?;
+            let mut req = request(d.path(), format, mode);
+            let input = serde_json::to_vec(&design(layer))?;
+            fs::write(&req.input, &input)?;
+            let risk = matches!(layer, "cover" | "gone");
+            let result = engine.design_output(&req, None)?;
+            let report = result.report()?;
+            assert_eq!(report.version, 5);
+            let coverage = report.coverage.as_ref().unwrap();
+            assert_eq!(coverage.pages[0].len(), usize::from(layer != "hidden"));
+            assert_eq!(
+                report.damaged_barcodes(),
+                usize::from(risk),
+                "{layer} {format:?} {mode:?}"
+            );
+            if risk {
+                assert!(!req.directory.exists());
+                assert_eq!(
+                    report.required_consent(),
+                    labelize_printer_core::approval::Consent::DamagedBarcodes
+                );
+                let page = &report.quality.as_ref().unwrap().pages[0];
+                let QualityFinding::Occluded(f) = &page.findings[0] else {
+                    panic!("missing body loss")
+                };
+                assert_eq!(f.changed_dots, if layer == "gone" { 14080 } else { 8192 });
+                assert_eq!(coverage.pages[0][0].source.object, 1);
+                req.expected_report_id = Some("0".repeat(64));
+                assert!(matches!(
+                    engine.design_output(&req, None)?,
+                    JobReplyV2::Analyzed {
+                        reason: AnalysisReason::Changed,
+                        ..
+                    }
+                ));
+                assert!(!req.directory.exists());
+                req.expected_report_id = Some(report.report_id.clone());
+            }
+            let rendered = if risk {
+                engine.design_output(&req, None)?
+            } else {
+                result
+            };
+            let JobReplyV2::Ready {
+                mut report,
+                artifacts,
+            } = rendered
+            else {
+                panic!("no output for {layer}")
+            };
+            assert_eq!(artifacts.len(), 1);
+            let bytes = fs::read(req.directory.join(&artifacts[0]))?;
+            if format == OutputFormat::Zpl {
+                assert!(bytes.starts_with(b"^XA"));
+                if matches!(layer, "gone" | "hidden") {
+                    zpl.push((bytes, report.report_id.clone()));
+                }
+            }
+            if layer != "hidden" {
+                report.coverage.as_mut().unwrap().pages[0].clear();
+                report.report_id = report.semantic_id()?;
+                assert!(report
+                    .validate_for(Diagnostics::V5, &req, &engine.identity, &input)
+                    .is_err());
+            }
+        }
+    }
+    assert_eq!(zpl[0].0, zpl[1].0);
+    assert_ne!(zpl[0].1, zpl[1].1);
+    Ok(())
+}
+
+#[test]
+fn inverse_captions_and_rotations_are_measured_in_design_dots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
+    for rotation in [0, 90, 180, 270] {
+        let mut doc = design("clear");
+        doc.objects.truncate(1);
+        let code = &mut doc.objects[0];
+        code.style.rotation = rotation;
+        code.style.background = Background::Black;
+        code.style.human_readable = true;
+        code.font_mm = 4.;
+        let mut req = request(temp.path(), OutputFormat::Png, RenderMode::Vector);
+        req.settings.antialias = true;
+        req.settings.png_scale = 2;
+        req.output = JobOutput::Inspect;
+        fs::write(&req.input, serde_json::to_vec(&doc)?)?;
+        let check = engine.design_output(&req, None)?;
+        let report = check.report()?;
+        assert!(!report.has_warnings(), "{rotation}: {:?}", report.quality);
+        assert!(!req.directory.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn every_design_symbology_is_checked_before_a_full_cover() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(temp.path().join("app"))?)?;
+    for (i, kind) in ObjectKind::BARCODES.into_iter().enumerate() {
+        let mut doc = design("clear");
+        doc.objects[0] = DesignObject::new(kind);
+        doc.objects[0].style.human_readable = false;
+        let mut mask = doc.objects[0].clone();
+        mask.kind = ObjectKind::Rectangle;
+        mask.style.filled = true;
+        mask.style.visible = false;
+        mask.text.clear();
+        doc.objects[1] = mask;
+        for visible in [false, true] {
+            let mut req = request(
+                temp.path(),
+                OutputFormat::Png,
+                if i % 2 == 0 {
+                    RenderMode::Vector
+                } else {
+                    RenderMode::Raster
+                },
+            );
+            req.output = JobOutput::Inspect;
+            req.settings.dpmm = if i % 3 == 0 { 12 } else { 8 };
+            req.settings.png_scale = (i % 4 + 1) as u32;
+            doc.objects[1].style.visible = visible;
+            fs::write(&req.input, serde_json::to_vec(&doc)?)?;
+            let reply = engine.design_output(&req, None)?;
+            let report = reply.report()?;
+            assert_eq!(report.damaged_barcodes(), usize::from(visible), "{kind:?}");
+            assert_eq!(report.has_warnings(), visible, "{kind:?}");
+            assert_eq!(
+                report.quality.as_ref().unwrap().pages[0].checked_barcodes,
+                1
+            );
+        }
+    }
+    Ok(())
+}

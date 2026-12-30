@@ -12,6 +12,7 @@ pub enum Diagnostics {
     V2,
     V3,
     V4,
+    V5,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
