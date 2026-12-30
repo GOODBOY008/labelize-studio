@@ -103,6 +103,22 @@ A child process with a 300-second deadline renders one attempt under an exclusiv
 
 Startup, timeout and unexpected worker termination use the same evidence. Interrupted reception fails. The scheduler waits for a live job lock. A complete, unchanged pre-commit snapshot can resume once automatically. Another interruption pauses it. A matching published receipt only needs accounting. A missing directory after intent, damaged receipt or changed output requires verification. A saved job stays saved even if the files move. Studio cannot prove that another system consumed the output only once.
 
+For designs, the host counts visible barcodes in the frozen source.
+The engine captures the modules before drawing and checks the completed
+output through Labelize. Protocol 1 negotiates `design_output_v1`,
+`bound_output_v1` and `template_export_v1` separately. Report version 5
+includes a result for every expected object. The independent inventory,
+native field locations and barcode evidence must agree. A raw stream has
+only native coverage. IPP raster pages have no source-level barcode check.
+
+Job version 7 binds the evidence to one delivery generation. A bound
+design keeps a private version 2 map with a digest of the packed masks
+(up to 16 MiB per job). The version 3 fixed proof is for inspection only.
+The database upgrades to schema 6 with an exclusive owner and a verified
+backup. Existing delivery receipts retain their original versions.
+If evidence is missing, restore the matching input and engine or reopen
+the original design. Downgrading to plain printer bytes is never a retry.
+
 For new printer-language jobs the host requires `job_diagnostics_v4`
 before creating destination files. The adapter calls the Labelize quality
 API once per operation and supplies layout, integrity and composition facts

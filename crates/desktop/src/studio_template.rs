@@ -464,34 +464,71 @@ impl Studio {
         let paths = self.paths.clone();
         let dpmm = self.options.dpmm;
         let language = self.template_language;
+        let revision = self.revision;
         self.submitting = true;
         self.notice = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<_> = async {
-                let template =
-                    cx.background_executor()
-                        .spawn(async move {
-                            studio_worker::export_template(&paths, bytes, language, dpmm)
-                        })
-                        .await?;
+                let job_paths = paths.clone();
+                let candidate = cx
+                    .background_executor()
+                    .spawn(async move {
+                        studio_worker::export_template(&job_paths, bytes, language, dpmm)
+                    })
+                    .await?;
                 let picker = this.update_in(cx, |_, _, cx| {
                     cx.prompt_for_new_path(&directory, Some(&name))
                 })?;
                 let Some(path) = picker.await?? else {
                     return Ok(None);
                 };
+                let review = cx
+                    .background_executor()
+                    .spawn(async move { candidate.select(&path, source.as_deref()) })
+                    .await?;
+                let consent = review.required_consent();
+                if consent != labelize_printer_core::approval::Consent::NoWarnings {
+                    let prompt = this.update_in(cx, |s, w, cx| {
+                        let mut details = vec![
+                            review.path().display().to_string(),
+                            s.t(Text::TemplateScope).to_owned(),
+                        ];
+                        for (label, part) in [
+                            (Text::TemplateFixedProof, review.fixed()),
+                            (Text::TemplateSampleProof, review.sample()),
+                        ] {
+                            if let Some(report) = part {
+                                details.push(format!(
+                                    "{}\n{}",
+                                    s.t(label),
+                                    s.language.job_report(report)
+                                ));
+                            }
+                        }
+                        let (heading, accept) = crate::ui::review_labels(consent);
+                        crate::ui::confirm_output(
+                            w,
+                            cx,
+                            s.language,
+                            heading,
+                            accept,
+                            details.join("\n\n"),
+                        )
+                    })?;
+                    if prompt.recv().await != Ok(true) {
+                        return Ok(None);
+                    }
+                }
                 ensure!(
-                    !source.as_ref().is_some_and(
-                        |p| session::canonical_path(p) == session::canonical_path(&path)
-                    ),
-                    "Choose a different path from the editable design"
+                    this.update(cx, |s, _| s.revision == revision
+                        && s.template_language == language
+                        && s.options.dpmm == dpmm)?,
+                    "The design changed. Review the template again"
                 );
+                let id = review.review_id().to_string();
                 cx.background_executor()
-                    .spawn(async move {
-                        atomic_write(&path, &template)?;
-                        Ok(Some(path))
-                    })
+                    .spawn(async move { review.save(&paths, &id, consent).map(Some) })
                     .await
             }
             .await;
@@ -500,7 +537,7 @@ impl Studio {
                 match result {
                     Ok(Some(path)) => {
                         s.notice = Some(Ok(Message::formatted(
-                            Text::TemplateSavedTo,
+                            Text::CheckedTemplateSaved,
                             [("path", path.display().to_string())],
                         )))
                     }

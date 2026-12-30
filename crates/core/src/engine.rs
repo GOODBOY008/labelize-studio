@@ -1,5 +1,9 @@
 //! Per-user engine selection, process isolation and cross-process activation.
 mod device;
+#[cfg(feature = "render")]
+mod template_export;
+#[cfg(feature = "render")]
+pub use template_export::{TemplateCandidate, TemplateSave};
 pub mod protocol;
 use crate::{
     paths::{atomic_write, private_dir},
@@ -668,6 +672,12 @@ fn invoke(
             "This engine cannot report device constraints"
         );
         128 * 1024
+    } else if matches!(&operation, Operation::PrepareTemplateV1 { .. }) {
+        ensure!(
+            identity.supports_template_export(),
+            "Update or restore an engine that checks templates"
+        );
+        1024
     } else if matches!(&operation, Operation::BindDesignV1 { .. }) {
         ensure!(
             identity.supports_bound_output(),

@@ -29,6 +29,7 @@ pub fn identity() -> Identity {
                 &engine::protocol::JOB_REASONS_V1,
                 &engine::protocol::DESIGN_OUTPUT,
                 &engine::protocol::BOUND_OUTPUT,
+                &engine::protocol::TEMPLATE_EXPORT,
                 &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
@@ -45,6 +46,15 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
                 .ok_or_else(|| anyhow::anyhow!("Unknown printer language"))?;
             let target = labelize::native::Target::new(language, query.dpmm, query.page_height)?;
             Ok(serde_json::to_value(target.capabilities())?)
+        }
+        Operation::PrepareTemplateV1 {
+            input,
+            language,
+            dpmm,
+            directory,
+        } => {
+            document::proofs::write(&input, language.parse()?, dpmm, &directory)?;
+            Ok(json!(true))
         }
         Operation::BindDesignV1 { request, directory } => {
             let request: document::PreviewRequest =
@@ -90,9 +100,13 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
             settings,
             directory,
         } => {
+            let data = document::read_input(&input)?;
+            if kind == document::DocumentKind::Design {
+                document::proofs::legacy_direct(&data, settings.clone())?;
+            }
             fs::create_dir_all(&directory)?;
             let mut pages = Vec::new();
-            document::render(&document::read_input(&input)?, kind, &settings, |page| {
+            document::render(&data, kind, &settings, |page| {
                 let file = format!("page-{}.png", pages.len() + 1);
                 page.pixels.save(directory.join(&file))?;
                 pages.push(PageArtifact {
@@ -112,8 +126,14 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
             settings,
             output,
         } => {
-            let (bytes, count) =
-                document::vector_pdf(&document::read_input(&input)?, kind, &settings)?;
+            let data = document::read_input(&input)?;
+            if kind == document::DocumentKind::Design {
+                let mut proof = settings.clone();
+                proof.format = OutputFormat::Pdf;
+                proof.render_mode = RenderMode::Vector;
+                document::proofs::legacy_direct(&data, proof)?;
+            }
+            let (bytes, count) = document::vector_pdf(&data, kind, &settings)?;
             paths::atomic_write(&output, &bytes)?;
             Ok(json!(count))
         }
@@ -127,27 +147,35 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
         Operation::BindTemplateV4 { request, directory } => {
             let request: document::PreviewRequest =
                 serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
-            Ok(json!(document::bind_template_v4(&request, &directory)?))
+            document::proofs::legacy_request(request, |req| {
+                Ok(json!(document::bind_template_v4(req, &directory)?))
+            })
         }
         Operation::BindTemplateV3 { request, directory } => {
             let request: document::PreviewRequest =
                 serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
-            Ok(json!(document::bind_template(&request, &directory)?))
+            document::proofs::legacy_request(request, |req| {
+                Ok(json!(document::bind_template(req, &directory)?))
+            })
         }
         Operation::Preview { request, directory } => {
             let request: document::PreviewRequest =
                 serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
-            Ok(serde_json::to_value(document::preview(
-                &request, &directory,
-            )?)?)
+            document::proofs::legacy_request(request, |req| {
+                Ok(serde_json::to_value(document::preview(req, &directory)?)?)
+            })
         }
         Operation::DesignZpl {
             input,
             dpmm,
             output,
         } => {
-            let design: design::DesignDocument =
-                serde_json::from_slice(&document::read_input(&input)?)?;
+            let data = document::read_input(&input)?;
+            let design: design::DesignDocument = serde_json::from_slice(&data)?;
+            let mut proof =
+                engine::protocol::proof_settings(design.width_mm, design.height_mm, dpmm);
+            proof.format = OutputFormat::Zpl;
+            document::proofs::legacy_direct(&data, proof)?;
             paths::atomic_write(&output, design.to_zpl(dpmm)?.as_bytes())?;
             Ok(json!({"written": true}))
         }
@@ -157,9 +185,10 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
             dpmm,
             output,
         } => {
-            let design: design::DesignDocument =
-                serde_json::from_slice(&document::read_input(&input)?)?;
-            paths::atomic_write(&output, &design.to_print_template(language.parse()?, dpmm)?)?;
+            paths::atomic_write(
+                &output,
+                &document::proofs::legacy_template(&input, language.parse()?, dpmm)?,
+            )?;
             Ok(json!({"written": true}))
         }
     }

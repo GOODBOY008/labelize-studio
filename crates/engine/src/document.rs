@@ -21,6 +21,7 @@ mod template;
 pub(crate) use job_v2::{render_bound, render_bound_design, render_explained};
 pub(crate) use template::{bind_design, bind_template_v4};
 mod masks;
+pub(crate) mod proofs;
 pub use template::{TemplateRecord, TemplateReport, FILLED_JOB, TEMPLATE_REPORT};
 
 pub use labelize_printer_core::document::DocumentKind;

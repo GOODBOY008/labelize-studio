@@ -197,6 +197,7 @@ impl JobRecord {
         let map = TemplateMap::load(&paths.job_dir(&self.id)?.join(TEMPLATE_MAP), digest)?;
         ensure!(
             self.expects_template_map()
+                && map.version != crate::engine::protocol::FIXED_MAP_VERSION
                 && self.requires_design_coverage() == map.symbols.is_some()
                 && self
                     .engine
