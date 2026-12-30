@@ -1,3 +1,14 @@
+// Match Labelize's outer canvas rounding, including floating-point dot values
+// that are a few ULPs above an integer. Object layout still snaps to whole dots.
+pub fn canvas_extent(mm: f64, dpmm: i32) -> u32 {
+    let dots = mm * dpmm as f64;
+    if (dots - dots.round()).abs() <= dots.abs() * f64::EPSILON * 4. {
+        dots.round() as u32
+    } else {
+        dots.ceil() as u32
+    }
+}
+
 pub const TEMPLATE_VERSION: u32 = 5;
 
 #[derive(Clone, Copy)]
@@ -65,17 +76,7 @@ impl ObjectKind {
     pub fn has_content(self) -> bool {
         self == Self::Text || self.is_barcode()
     }
-    pub fn minimum_quiet(self) -> u16 {
-        match self {
-            Self::Qr => 4,
-            Self::DataMatrix => 1,
-            Self::Pdf417 | Self::Aztec => 2,
-            Self::Ean13 => 11,
-            Self::Ean8 => 7,
-            Self::Upca => 9,
-            _ => 10,
-        }
-    }
+
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,17 +419,9 @@ impl DesignDocument {
                 s.module_mm.is_finite() && (0.0..=10.).contains(&s.module_mm),
                 "Module width must be 0 (automatic) to 10 mm"
             );
-            ensure!(
-                s.quiet_modules <= 100
-                    && (!o.kind.is_barcode()
-                        || s.quiet_modules == 0
-                        || s.quiet_modules >= o.kind.minimum_quiet()),
-                "Quiet zone is below the barcode minimum or exceeds 100 modules"
-            );
-            ensure!(
-                s.pdf417_columns <= 30 && s.pdf417_security <= 8,
-                "PDF417 requires 0–30 columns and error correction 0–8"
-            );
+            // Document bounds remain editable without a device profile.
+            // The engine validates the selected symbol when it is rendered.
+            ensure!(s.quiet_modules<=100,"Quiet zone exceeds 100 modules");
             ensure!(
                 o.text.len() <= 4096 && o.image.len() <= 8 * 1024 * 1024,
                 "Object content is too large"

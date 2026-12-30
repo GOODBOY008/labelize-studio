@@ -130,11 +130,7 @@ fn layout_encoded(
 ) -> Result<SymbolLayout> {
     let source = composite_white(&encoded.modules);
     let caption = encoded.caption.clone();
-    let quiet = u32::from(if o.style.quiet_modules == 0 {
-        encoded.resolved.symmetric_quiet()
-    } else {
-        o.style.quiet_modules
-    });
+    let quiet = u32::from(encoded.resolved.resolve_quiet(o.style.quiet_modules)?);
     let hri = o.style.human_readable && !o.kind.is_matrix();
     let text_height = if hri {
         (o.font_mm * dpmm as f64).ceil() as u32
@@ -187,16 +183,4 @@ fn layout_encoded(
         text_height,
         text_y: available_h + gap,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn editor_hints_match_the_engine_without_linking_it_to_the_host() {
-        for kind in ObjectKind::BARCODES {
-            let spec = barcode(&DesignObject::new(kind)).unwrap();
-            assert_eq!(kind.minimum_quiet(), spec.symmetric_quiet(), "{kind:?}");
-        }
-    }
 }

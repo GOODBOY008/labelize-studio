@@ -47,9 +47,6 @@ impl TemplateLanguage {
             Self::Dpl => "DPL",
         }
     }
-    pub fn supports_utf8(self) -> bool {
-        matches!(self, Self::Zpl | Self::Tspl | Self::Cpcl)
-    }
 }
 impl FromStr for TemplateLanguage {
     type Err = anyhow::Error;
@@ -103,12 +100,6 @@ impl PrinterProfile {
         ensure!(
             lang == TemplateLanguage::Epl || self.epl_gap_dots == 0,
             "A label gap is only supported on the EPL profile"
-        );
-        ensure!(
-            self.encoding == TemplateEncoding::Ascii || lang.supports_utf8(),
-            "{}: unsupported device encoding {}",
-            lang.name(),
-            self.encoding.name()
         );
         ensure!(
             self.font.len() <= 64

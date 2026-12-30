@@ -150,7 +150,14 @@ fn language_profiles_round_trip_at_the_lowest_portable_version() {
     let decoded: DesignDocument = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
     assert_eq!(d, decoded);
     assert_eq!(decoded.printer_profile(TemplateLanguage::Tspl), p);
-    assert!(d.set_printer_profile(TemplateLanguage::Epl, p).is_err());
+    // An unavailable profile can be retained while editing a different target.
+    let mut offline = d.clone();
+    offline
+        .set_printer_profile(TemplateLanguage::Epl, p.clone())
+        .unwrap();
+    offline.validate(8).unwrap();
+    assert_eq!(offline.printer_profile(TemplateLanguage::Epl), p);
+    assert!(offline.to_print_template(TemplateLanguage::Epl, 8).is_err());
     d.version = 3;
     assert!(d.validate(8).is_err());
     d.version = 4;

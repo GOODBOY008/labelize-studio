@@ -11,26 +11,37 @@ use labelize::job::{prepare_with_layout_guard, prepare_with_quality, CopyPolicy,
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V2, None)
+    run(request, Diagnostics::V2, None, false)
 }
 
 pub fn render_job_v4(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V4, None)
+    run(request, Diagnostics::V4, None, false)
 }
 
 pub fn render_job_v3(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V3, None)
+    run(request, Diagnostics::V3, None, false)
 }
 
 pub(crate) fn render_bound(request: &JobRequestV2, digest: &str) -> Result<JobReplyV2> {
     let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
-    run(request, Diagnostics::V4, Some((&map, digest)))
+    run(request, Diagnostics::V4, Some((&map, digest)), false)
+}
+
+pub(crate) fn render_explained(request: &JobRequestV2, digest: Option<&str>) -> Result<JobReplyV2> {
+    match digest {
+        Some(digest) => {
+            let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
+            run(request, Diagnostics::V4, Some((&map, digest)), true)
+        }
+        None => run(request, Diagnostics::V4, None, true),
+    }
 }
 
 fn run(
     request: &JobRequestV2,
     operation: Diagnostics,
     binding: Option<(&TemplateMap, &str)>,
+    explain: bool,
 ) -> Result<JobReplyV2> {
     let mut placements: Vec<FieldPlacement> = Vec::new();
     request.validate()?;
@@ -163,6 +174,20 @@ fn run(
         pages: serde_json::from_value(serde_json::to_value(analysis.pages)?)?,
         summary: serde_json::from_value(serde_json::to_value(analysis.summary)?)?,
     };
+    if explain {
+        // The SDK emits parser diagnostics in their original order, ahead
+        // of layout losses. No reason is inferred from fallback prose.
+        for (page, source) in report.pages.iter_mut().zip(prepared.pages()) {
+            for (index, finding) in page.findings.iter_mut().enumerate() {
+                if finding.code == "media.approximate" {
+                    let reason = source
+                        .media_reason(index)
+                        .ok_or_else(|| anyhow::anyhow!("Missing media reason"))?;
+                    finding.reason = Some(serde_json::from_value(serde_json::to_value(reason)?)?);
+                }
+            }
+        }
+    }
     if let Some((map, digest)) = binding {
         for page in &mut report.pages {
             page.template = Some(TemplatePage {

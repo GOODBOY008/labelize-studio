@@ -2,16 +2,7 @@ use super::*;
 use ab_glyph::{Font, FontRef, PxScale};
 use image::imageops::{self, FilterType};
 
-// Match Labelize's outer canvas rounding, including floating-point dot values
-// that are a few ULPs above an integer. Object layout still snaps to whole dots.
-pub(super) fn canvas_extent(mm: f64, dpmm: i32) -> u32 {
-    let dots = mm * dpmm as f64;
-    if (dots - dots.round()).abs() <= dots.abs() * f64::EPSILON * 4. {
-        dots.round() as u32
-    } else {
-        dots.ceil() as u32
-    }
-}
+pub(super) use super::canvas_extent;
 
 pub(super) fn document(design: &DesignDocument, dpmm: i32) -> Result<GrayImage> {
     let mut canvas = GrayImage::from_pixel(

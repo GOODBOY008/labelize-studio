@@ -104,7 +104,7 @@ pub(super) fn diagnostic_key(message: &str) -> Option<Text> {
         "Line spacing must be between 0.5 and 5" => Text::DiagnosticLineSpacing,
         "Corner radius must fit the object" => Text::DiagnosticCornerRadius,
         "Module width must be 0 (automatic) to 10 mm" => Text::DiagnosticModuleWidth,
-        "Quiet zone is below the barcode minimum or exceeds 100 modules" => Text::DiagnosticQuietZone,
+        "Quiet zone exceeds 100 modules" | "Quiet zone is below the barcode minimum or exceeds 100 modules" => Text::DiagnosticQuietZone,
         "PDF417 requires 0–30 columns and error correction 0–8" => Text::DiagnosticPdfOptions,
         "Object content is too large" => Text::DiagnosticObjectContent,
         "Sample requires a device font and an encoding that supports its characters" => Text::DiagnosticTemplateCharset,

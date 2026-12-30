@@ -13,6 +13,8 @@ pub struct TemplateRecord {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TemplateProblem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub fields: Vec<String>,
     pub object: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

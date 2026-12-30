@@ -18,7 +18,7 @@ pub use renderer::{
     UnsupportedBarTender,
 };
 mod template;
-pub(crate) use job_v2::render_bound;
+pub(crate) use job_v2::{render_bound, render_explained};
 pub(crate) use template::bind_template_v4;
 pub use template::{TemplateRecord, TemplateReport, FILLED_JOB, TEMPLATE_REPORT};
 
