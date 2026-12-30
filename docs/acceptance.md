@@ -4,6 +4,29 @@ Updated 2026-12-30. [README](../README.md) · [Development guide](development.md
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
 
+## Fixed symbols and variable overlays
+
+[Known-symbol fixtures](../scripts/test/known-symbols.py) exercise a 100 × 40 mm
+design at 8 dots/mm. The left Code 128 is fixed. A black rectangle sits
+beside, below, partly over or completely over it. Each case has an independent
+risk expectation. Five printer languages, the DPL ellipse fallback and direct
+designs each have four outputs (raster and vector PNG and PDF). A second set
+changes a text value without changing the sample used to lay out its template.
+
+Run `python3 scripts/test/known-symbols.py --bin-dir target/release` to
+compare six visibility pairs against the saved printer bytes. A fully
+obscured symbol and an intentionally hidden one yield identical bitmap
+backgrounds. Only native DPL preserves the distinction in the commands.
+An unmodified printer file cannot establish the original object's visibility.
+
+For a historical comparison only, append `--reference` with the original
+1.16.6 revision 3 binaries. The old host received just the filled commands
+for template jobs. Of the 56 covered cases, 48 saved without confirmation and
+eight waited. All 56 controls saved. Future design-aware delivery must
+surface all 56 risks before publication and still deliver all controls.
+The optional reference run also covers eight order records and five bitmap
+ZPL exports. CI checks the byte pairs independently of those old decisions.
+
 ## Template fields and device constraints (development checks, 2026-12-30)
 
 The macOS arm64 candidate used the published Labelize 1.16.6 crate and

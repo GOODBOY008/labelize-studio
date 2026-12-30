@@ -1,0 +1,62 @@
+{
+  "zpl": {
+    "shown": [
+      "2faea1749109cf50a4e4c6b2c1c21186025b1ea40bb36ec666313d0c6c7d84ef",
+      "a9aa54e39637db4a123261934894dac972b8b3c0722ddb5573f5504d2de480f1"
+    ],
+    "hidden": [
+      "2faea1749109cf50a4e4c6b2c1c21186025b1ea40bb36ec666313d0c6c7d84ef",
+      "a9aa54e39637db4a123261934894dac972b8b3c0722ddb5573f5504d2de480f1"
+    ]
+  },
+  "epl-gap": {
+    "shown": [
+      "9ae9881d9772af730ce9d421e0b4d16fa200580952bcf81dc021fb13ed202314",
+      "bb44c43a6e1d42f6c66d0bb31c74632732a2f7f378da00408360524e1544c14c"
+    ],
+    "hidden": [
+      "9ae9881d9772af730ce9d421e0b4d16fa200580952bcf81dc021fb13ed202314",
+      "bb44c43a6e1d42f6c66d0bb31c74632732a2f7f378da00408360524e1544c14c"
+    ]
+  },
+  "tspl": {
+    "shown": [
+      "696b8912ce1260b510f7bbd8ad88eec0638586da4fe4ab62ac23905872cdeec2",
+      "1df85ebf4dbed9ba7b45286fc16047ddb96af5d7d6d20bacc38944b01be41207"
+    ],
+    "hidden": [
+      "696b8912ce1260b510f7bbd8ad88eec0638586da4fe4ab62ac23905872cdeec2",
+      "1df85ebf4dbed9ba7b45286fc16047ddb96af5d7d6d20bacc38944b01be41207"
+    ]
+  },
+  "cpcl": {
+    "shown": [
+      "d64ace89b589582b82b04b94c564636c04643d443095bb396b58425faccf2545",
+      "daf1fda2eb10d70245306a05a8b85817f6d62eb389d9e42bd75ef977e0a3e93a"
+    ],
+    "hidden": [
+      "d64ace89b589582b82b04b94c564636c04643d443095bb396b58425faccf2545",
+      "daf1fda2eb10d70245306a05a8b85817f6d62eb389d9e42bd75ef977e0a3e93a"
+    ]
+  },
+  "dpl": {
+    "shown": [
+      "5ebd57dbca0a8950e7dcb95b75651966815c25cb229ec46f927b97e19881ca46",
+      "91b691064fc16f59ddd267dd10a1d3d3a04f47dd491238429f71e891b16fdbbb"
+    ],
+    "hidden": [
+      "cd6483886f1f222bc9475d449d1b970395d8e340f1c1aba87ba7b0ccc4690c12",
+      "9beb4cba02c860a1994437db207ce02dd3400e63cdcff4454e3d47928ea2825e"
+    ]
+  },
+  "dpl-ellipse": {
+    "shown": [
+      "2a9f6e8323aa2cf7f6bfac517ee7684e85ed308545b30f1334bee22c7e09c49e",
+      "307248c94de64ac80308307bba928b17918cbaac2caa4a0cdf6748c8bb94cac6"
+    ],
+    "hidden": [
+      "2a9f6e8323aa2cf7f6bfac517ee7684e85ed308545b30f1334bee22c7e09c49e",
+      "307248c94de64ac80308307bba928b17918cbaac2caa4a0cdf6748c8bb94cac6"
+    ]
+  }
+}
