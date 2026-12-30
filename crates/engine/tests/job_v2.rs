@@ -316,19 +316,15 @@ fn scaled_png_and_vector_pdf_keep_mixed_page_geometry() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn advertising_v2_without_implementing_it_cannot_pass_activation() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("adapter");
     let binary = env!("CARGO_BIN_EXE_labelize-studio-engine");
     std::os::unix::fs::symlink(binary, temp.path().join("engine"))?;
-    fs::write(
-        &path,
-        r#"#!/bin/sh
-if [ "$1" = run ] && grep -q render_job_v2 "$3"; then exit 42; fi
-exec "$(dirname "$0")/engine" "$@"
-"#,
-    )?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    // A parallel subprocess can briefly inherit a freshly written
+    // executable before exec, causing ETXTBSY. Never open this fixture
+    // for writing during the test run.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reject-v2.sh");
+    std::os::unix::fs::symlink(fixture, &path)?;
     assert!(engine::inspect(&path)?.supports_diagnostics_v2());
     assert!(engine::health_check(&path, &AtomicBool::new(false)).is_err());
     Ok(())
