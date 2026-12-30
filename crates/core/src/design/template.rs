@@ -167,19 +167,10 @@ impl DesignDocument {
                 .all(|(k, v)| identifier(k) && k.len() <= 4096 && v.len() <= 4096),
             "Invalid sample name or sample exceeds 4096 bytes"
         );
-        if !self.printer_font.is_empty() {
-            let path = self.printer_font.as_bytes();
-            ensure!(
-                path.len() >= 3
-                    && path.len() <= 128
-                    && b"REBAZ".contains(&path[0])
-                    && path[1] == b':'
-                    && path[2..]
-                        .iter()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c)),
-                "Use a printer font path such as E:MYFONT.TTF"
-            );
-        }
+        ensure!(
+            self.printer_font.len() <= 128 && !self.printer_font.chars().any(char::is_control),
+            "Printer font path is too long or contains control characters"
+        );
         for (i, o) in self.objects.iter().enumerate().filter(|(_, o)| o.variable) {
             ensure!(
                 o.kind.has_content(),

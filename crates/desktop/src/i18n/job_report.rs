@@ -324,7 +324,7 @@ impl Language {
             } else if f.code == "job.incomplete" {
                 items.push(self.text(Text::ReportIncomplete).to_owned());
             } else if f.code != "media.size_difference" {
-                let mut body = self.finding_detail(&f.code, &f.message, None);
+                let mut body = self.finding_detail(&f.code, &f.message, f.reason, None);
                 if let Some(span) = f.bytes.as_ref() {
                     body.push_str(" · ");
                     body.push_str(&self.format(

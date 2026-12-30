@@ -133,6 +133,8 @@ pub enum Evidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<super::MediaReason>,
     pub code: String,
     pub severity: FindingSeverity,
     pub page: usize,
@@ -306,7 +308,8 @@ impl FindingSummary {
 impl Finding {
     fn validate(&self, page: &JobPageV2, request: &JobRequestV2, input: &[u8]) -> Result<()> {
         ensure!(
-            self.page == page.number
+            (self.reason.is_none() || self.code == "media.approximate")
+                && self.page == page.number
                 && !self.message.is_empty()
                 && self.message.len() <= 1024
                 && self
@@ -586,6 +589,11 @@ impl JobReportV2 {
             );
             let mut counted = FindingSummary::default();
             for f in &p.findings {
+                ensure!(
+                    f.reason.is_none()
+                        || operation == Diagnostics::V4 && engine.supports_job_reasons(),
+                    "Unexpected media reason"
+                );
                 f.validate(p, request, input)?;
                 counted.count(f);
                 detail_bytes += serde_json::to_vec(f)?.len();

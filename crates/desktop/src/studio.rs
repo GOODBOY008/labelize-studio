@@ -70,6 +70,7 @@ pub struct Studio {
     source: Vec<u8>,
     kind: DocumentKind,
     template_language: TemplateLanguage,
+    hints: template::DeviceHints,
     parameter_mode: bool,
     record_editor: Option<RecordEditor>,
     design: Option<DesignDocument>,
@@ -192,6 +193,7 @@ impl Studio {
             source: draft.source,
             kind: draft.kind,
             template_language: file_language.unwrap_or(draft.template_language),
+            hints: Default::default(),
             parameter_mode,
             record_editor: parameter_mode.then(|| RecordEditor::new(BTreeMap::new(), window, cx)),
             design: draft.design,
@@ -343,6 +345,9 @@ impl Studio {
         cx.notify();
     }
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active && !self.loading {
+            self.refresh_device_hints(cx);
+        }
         if self.active
             && !self.loading
             && self.drag.is_none()
@@ -381,6 +386,7 @@ impl Studio {
         cx.notify();
     }
     pub fn engine_changed(&mut self, cx: &mut Context<Self>) {
+        self.hints = Default::default();
         self.invalidate_preview(cx);
         self.forget_preview();
         self.preview = None;

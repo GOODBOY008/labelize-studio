@@ -222,7 +222,21 @@ impl Studio {
                                         .unwrap_or_else(|| "?".into()),
                                 ),
                                 ("kind", &self.language.field_kind(&problem.kind)),
-                                ("reason", &self.language.diagnostic(&problem.message)),
+                                (
+                                    "reason",
+                                    &match problem.reason.as_deref() {
+                                        Some("empty_barcode") => {
+                                            self.t(Text::DiagnosticEmptyBarcode).to_owned()
+                                        }
+                                        Some("missing_value") => {
+                                            self.t(Text::DiagnosticMissingValue).to_owned()
+                                        }
+                                        Some("expansion_limit") => {
+                                            self.t(Text::FieldExpansionLimit).to_owned()
+                                        }
+                                        _ => self.language.diagnostic(&problem.message),
+                                    },
+                                ),
                             ],
                         ),
                     ),

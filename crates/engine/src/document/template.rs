@@ -106,7 +106,8 @@ pub(crate) fn bind_template_v4(
         Binding::Invalid { problems } => {
             write_report(problems.into_iter().map(|p|serde_json::json!({
                 "fields":p.fields,"object":p.source.object,"kind":p.source.kind,"message":p.message,
-                "field":p.source.field,"role":p.source.role,"template_bytes":p.source.template_bytes
+                "field":p.source.field,"role":p.source.role,"template_bytes":p.source.template_bytes,
+                "reason":p.reason
             })).collect())?;
             Ok(false)
         }

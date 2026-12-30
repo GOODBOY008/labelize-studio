@@ -255,10 +255,7 @@ impl Studio {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child(self.language.format(
-                            Text::QuietZoneMinimum,
-                            &[("modules", &o.kind.minimum_quiet().to_string())],
-                        )),
+                        .child(self.barcode_hints(o)),
                 )
                 .child(
                     div()

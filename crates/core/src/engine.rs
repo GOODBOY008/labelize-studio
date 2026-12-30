@@ -1,10 +1,12 @@
 //! Per-user engine selection, process isolation and cross-process activation.
+mod device;
 pub mod protocol;
 use crate::{
     paths::{atomic_write, private_dir},
     AppPaths, WORKER_TIMEOUT_SECONDS,
 };
 use anyhow::{bail, ensure, Context, Result};
+pub use device::DeviceCache;
 use fs2::FileExt;
 use protocol::{Envelope, Identity, Operation, Response, PROTOCOL};
 use serde::{Deserialize, Serialize};
@@ -623,7 +625,14 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let limit = if matches!(&operation, Operation::BindTemplateV4 { .. }) {
+    let limit = if let Operation::DeviceCapabilitiesV1 { query } = &operation {
+        query.validate()?;
+        ensure!(
+            identity.supports_device_capabilities(),
+            "This engine cannot report device constraints"
+        );
+        128 * 1024
+    } else if matches!(&operation, Operation::BindTemplateV4 { .. }) {
         ensure!(
             identity.supports_field_origins(),
             "Engine cannot bind with field origins"
@@ -635,10 +644,24 @@ fn invoke(
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
-    } else if let Operation::RenderJobV4 { request } | Operation::RenderBoundJobV4 { request, .. } =
-        &operation
+    } else if let Operation::RenderJobV4 { request }
+    | Operation::RenderBoundJobV4 { request, .. }
+    | Operation::RenderExplainedJobV4 { request, .. } = &operation
     {
-        if matches!(&operation, Operation::RenderBoundJobV4 { .. }) {
+        if matches!(&operation, Operation::RenderExplainedJobV4 { .. }) {
+            ensure!(
+                identity.supports_job_reasons(),
+                "Engine cannot explain media settings"
+            );
+        }
+        if matches!(
+            &operation,
+            Operation::RenderBoundJobV4 { .. }
+                | Operation::RenderExplainedJobV4 {
+                    map_sha256: Some(_),
+                    ..
+                }
+        ) {
             ensure!(
                 identity.supports_field_origins(),
                 "Engine cannot check template field origins"
@@ -833,6 +856,12 @@ fn run_diagnostics_with_map(
             protocol::Diagnostics::V2 => Operation::RenderJobV2 {
                 request: Box::new(request.clone()),
             },
+            protocol::Diagnostics::V4 if identity.supports_job_reasons() => {
+                Operation::RenderExplainedJobV4 {
+                    request: Box::new(request.clone()),
+                    map_sha256: map_sha256.map(str::to_owned),
+                }
+            }
             protocol::Diagnostics::V4 => match map_sha256 {
                 Some(digest) => Operation::RenderBoundJobV4 {
                     request: Box::new(request.clone()),
@@ -855,6 +884,15 @@ fn run_diagnostics_with_map(
         ensure!(
             report.template_digest() == map_sha256,
             "Missing or unexpected template field evidence"
+        );
+        let explained = operation == protocol::Diagnostics::V4 && identity.supports_job_reasons();
+        ensure!(
+            report
+                .pages
+                .iter()
+                .flat_map(|p| &p.findings)
+                .all(|f| f.reason.is_some() == (explained && f.code == "media.approximate")),
+            "Missing or unexpected media reason"
         );
         if let Some(map) = map {
             for page in &report.pages {
@@ -1099,7 +1137,35 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
                 matches!(run(&probe)?, JobReplyV2::Ready { .. }),
                 "Engine failed to render the accepted quality report"
             );
+            if identity.supports_job_reasons() {
+                probe.output = JobOutput::Inspect;
+                probe.expected_report_id = None;
+                probe.directory = temp.path().join("media-reasons");
+                atomic_write(&probe.input, b"N\nq384\nQ256,24,-7\nLO32,32,8,8\nP1\n")?;
+                let detail = run(&probe)?;
+                ensure!(
+                    detail.report()?.pages[0].findings.iter().any(
+                        |f| f.reason == Some(protocol::MediaReason::Offset { offset_dots: -7 })
+                    ),
+                    "Engine did not preserve signed media arguments"
+                );
+            }
         }
+    }
+    if identity.supports_device_capabilities() {
+        let query = protocol::DeviceQuery {
+            language: crate::document::DocumentKind::Epl,
+            dpmm: 8,
+            page_height: 256,
+        };
+        let caps: protocol::DeviceCapabilities = serde_json::from_value(invoke(
+            binary,
+            &identity,
+            Operation::DeviceCapabilitiesV1 { query },
+            Some(cancel),
+            Duration::from_secs(30),
+        )?)?;
+        caps.validate(query)?;
     }
     Ok(identity)
 }

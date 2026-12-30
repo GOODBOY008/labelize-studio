@@ -255,6 +255,8 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     assert!(identity.validate().is_err());
     assert!(!identity.supports_field_origins());
     identity.capabilities.retain(|v| v != BIND_TEMPLATE_V4);
+    assert!(identity.validate().is_err());
+    identity.capabilities.retain(|v| v != JOB_REASONS_V1);
     assert!(!identity.supports_diagnostics_v4());
     // A diagnostics-only v3 engine must still be usable without the new operation.
     identity.capabilities.retain(|v| v != BIND_TEMPLATE_V3);

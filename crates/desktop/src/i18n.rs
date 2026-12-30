@@ -22,6 +22,7 @@ impl Language {
         let detail = self.finding_detail(
             &warning.code,
             &warning.message,
+            None,
             warning.declaration.as_deref(),
         );
         let size = format!("{} × {}", notice.width_mm, notice.height_mm);
@@ -34,21 +35,45 @@ impl Language {
             ],
         )
     }
-    fn finding_detail(self, code: &str, message: &str, declaration: Option<&str>) -> String {
+    fn finding_detail(
+        self,
+        code: &str,
+        message: &str,
+        reason: Option<labelize_printer_core::engine::protocol::MediaReason>,
+        declaration: Option<&str>,
+    ) -> String {
+        use labelize_printer_core::engine::protocol::MediaReason::*;
         let key = match code {
             "media.invalid_ignored" => Some(Text::MediaInvalidIgnored),
             "media.reference" => Some(Text::MediaReference),
             "media.resized" => Some(Text::MediaResized),
             "media.clip_risk" => Some(Text::MediaClipRisk),
             "media.clipped" => Some(Text::MediaClipped),
-            "media.approximate" if message.contains("continuous") => Some(Text::MediaContinuous),
-            "media.approximate" if message.contains("mark sensing") => Some(Text::MediaBlackMark),
-            "media.approximate" if message.contains("media offset") => Some(Text::MediaOffset),
-            "media.approximate" if message.contains("extension") => Some(Text::MediaVariable),
-            "media.approximate" if message.contains("calibration") => Some(Text::MediaCalibration),
+            "media.approximate" => Some(match reason {
+                Some(Continuous { .. }) => Text::MediaContinuous,
+                Some(BlackMark { .. }) => Text::MediaBlackMark,
+                Some(Offset { .. }) => Text::MediaOffset,
+                Some(VariableLength) => Text::MediaVariable,
+                Some(Calibration) => Text::MediaCalibration,
+                None => Text::MediaUnspecified,
+            }),
             _ => None,
         };
         let mut detail = key.map_or_else(|| message.to_owned(), |k| self.text(k).to_owned());
+        if let Some(
+            Offset { offset_dots }
+            | BlackMark {
+                offset_dots: Some(offset_dots),
+                ..
+            },
+        ) = reason
+        {
+            detail.push_str(" · ");
+            detail.push_str(&self.format(
+                Text::MediaOffsetDots,
+                &[("value", &offset_dots.to_string())],
+            ));
+        }
         if let Some(value) = declaration {
             detail = format!("{detail} · {}", value.escape_default());
         }
@@ -213,6 +238,44 @@ mod preference_tests {
 #[cfg(test)]
 mod locale_tests {
     use super::*;
+
+    #[test]
+    fn localized_media_reasons_do_not_depend_on_the_fallback_text() {
+        use labelize_printer_core::engine::protocol::MediaReason::*;
+        for &language in Language::ALL {
+            for (reason, key) in [
+                (Some(Continuous { feed_dots: 202 }), Text::MediaContinuous),
+                (
+                    Some(BlackMark {
+                        mark_dots: Some(25),
+                        offset_dots: Some(-7),
+                    }),
+                    Text::MediaBlackMark,
+                ),
+                (Some(Offset { offset_dots: -7 }), Text::MediaOffset),
+                (Some(VariableLength), Text::MediaVariable),
+                (Some(Calibration), Text::MediaCalibration),
+                (None, Text::MediaUnspecified),
+            ] {
+                let detail = language.finding_detail(
+                    "media.approximate",
+                    "continuous mark sensing media offset extension calibration",
+                    reason,
+                    None,
+                );
+                let translated =
+                    language.finding_detail("media.approximate", "任意提示文本", reason, None);
+                assert_eq!(detail, translated);
+                assert!(
+                    detail.starts_with(language.text(key)) && !detail.contains("%{"),
+                    "{detail}"
+                );
+                if matches!(reason, Some(BlackMark { .. } | Offset { .. })) {
+                    assert!(detail.contains("-7"))
+                }
+            }
+        }
+    }
 
     #[test]
     fn first_run_uses_the_first_supported_system_language() {

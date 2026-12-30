@@ -25,6 +25,8 @@ pub fn identity() -> Identity {
                 &engine::protocol::DIAGNOSTICS_V4,
                 &engine::protocol::BIND_TEMPLATE_V3,
                 &engine::protocol::BIND_TEMPLATE_V4,
+                &engine::protocol::DEVICE_CAPABILITIES_V1,
+                &engine::protocol::JOB_REASONS_V1,
                 &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
@@ -35,6 +37,20 @@ pub fn identity() -> Identity {
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        Operation::DeviceCapabilitiesV1 { query } => {
+            query.validate()?;
+            let language = labelize::Language::from_name(query.language.name())
+                .ok_or_else(|| anyhow::anyhow!("Unknown printer language"))?;
+            let target = labelize::native::Target::new(language, query.dpmm, query.page_height)?;
+            Ok(serde_json::to_value(target.capabilities())?)
+        }
+        Operation::RenderExplainedJobV4 {
+            request,
+            map_sha256,
+        } => Ok(serde_json::to_value(document::render_explained(
+            &request,
+            map_sha256.as_deref(),
+        )?)?),
         Operation::RenderJobV4 { request } => {
             Ok(serde_json::to_value(document::render_job_v4(&request)?)?)
         }
