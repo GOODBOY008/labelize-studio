@@ -599,7 +599,7 @@ mod tests {
             ..Default::default()
         };
         settings.job_policy.paper = PaperMode::Fixed;
-        let source=b"^XA\n^FO2,2^GB8,8,8^FS\n^FXLabelize field code128^FS\n^FO400,80^BY2,3,1^BCN,80,N,N,N,A^FH^FD{{code}}^FS\n^XZ\n";
+        let source = b"^XA\n^FO2,2^GB8,8,8^FS\n^FXLabelize field code128^FS\n^FO400,80^BY2,3,1^BCN,80,N,N,N,A^FH^FD{{code}}^FS\n^XZ\n";
         let shown = preview(
             &paths,
             source.to_vec(),
