@@ -588,6 +588,8 @@
     "ReportLegacy": "当前仅支持有限预览。导出打印指令需要支持 v4 诊断的引擎，请更新或恢复兼容引擎。",
     "SourcePrintElement": "打印元素 %{number}",
     "DesignCoverage": "已检查原设计中 %{number} 个可见条码。",
+    "RasterCoverage": "系统传入的是位图页，无法核验原始条码。请检查输出图像。",
+    "SourceCoverage": "检查范围包括原设计中的可见条码。",
     "NativeCoverage": "仅检查可识别的原生条码，无法核验背景图片中的条码。",
     "SourceObject": "对象 %{number}",
     "SourceField": "字段 %{number}",
