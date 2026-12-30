@@ -153,6 +153,32 @@ mod tests {
         assert_eq!(calls.get(), 6);
         assert!(cache.lookup(&initial, 4, query, load)?.is_some());
         assert_eq!(calls.get(), 7);
+
+        // The initial entry plus fifteen distinct heights fill the cache.
+        // The next insertion evicts the first entry. Existing readers keep their Arc.
+        let for_height = |page_height| {
+            cache.lookup(
+                &initial,
+                4,
+                DeviceQuery {
+                    page_height,
+                    ..query
+                },
+                || {
+                    let mut data = load()?;
+                    data.page_height = page_height;
+                    Ok(data)
+                },
+            )
+        };
+        let first = for_height(320)?.unwrap();
+        for height in 321..=335 {
+            for_height(height)?;
+        }
+        assert!(Arc::ptr_eq(&first, &for_height(320)?.unwrap()));
+        let latest = for_height(336)?.unwrap();
+        assert!(!Arc::ptr_eq(&first, &for_height(320)?.unwrap()));
+        assert!(Arc::ptr_eq(&latest, &for_height(336)?.unwrap()));
         Ok(())
     }
 }

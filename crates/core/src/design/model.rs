@@ -421,7 +421,7 @@ impl DesignDocument {
             );
             // Document bounds remain editable without a device profile.
             // The engine validates the selected symbol when it is rendered.
-            ensure!(s.quiet_modules<=100,"Quiet zone exceeds 100 modules");
+            ensure!(s.quiet_modules <= 100, "Quiet zone exceeds 100 modules");
             ensure!(
                 o.text.len() <= 4096 && o.image.len() <= 8 * 1024 * 1024,
                 "Object content is too large"
