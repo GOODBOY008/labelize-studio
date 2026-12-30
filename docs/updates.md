@@ -81,7 +81,7 @@ and delivery generation, including the template, values, destination and
 engine. Activation must withhold a real barcode conflict before accepting
 a matching report. A failed v4 check cannot fall back to an older operation.
 
-New update offers must support v4, template binding and their prerequisite
+New update offers must support v4 diagnostics, template origins and the prerequisite
 operations. A previously installed engine can still be selected for
 rollback. If it lacks v4, the host can show supported previews. It pauses
 new printer-language exports, including documents with legacy paper settings.

@@ -442,7 +442,7 @@ fn run() -> Result<()> {
                 current.lifecycle.revision == revision,
                 "This job changed. Refresh its details"
             );
-            if current.requires_diagnostics_v3() && matches!(current.lifecycle.version, 4 | 5) {
+            if current.supports_report_confirmation() {
                 let report = store.job_report(&id, revision)?;
                 let required = report.required_consent();
                 let consent = match (accept_missing_barcodes, accept_damaged_barcodes) {

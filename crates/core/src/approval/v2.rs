@@ -340,6 +340,12 @@ impl JobRecord {
     pub fn requires_diagnostics_v4(&self) -> bool {
         self.lifecycle.version >= 5 && self.requires_diagnostics_v3()
     }
+    /// Admission, local CLI decisions and the delivery gate accept the same
+    /// versions. This includes mapped jobs and excludes historical previews.
+    pub fn supports_report_confirmation(&self) -> bool {
+        self.requires_diagnostics_v3() && matches!(self.lifecycle.version, 4..=6)
+    }
+
     pub(crate) fn template_map_digest(&self) -> Option<&str> {
         self.lifecycle.template.as_ref()?.map_sha256.as_deref()
     }
@@ -374,8 +380,7 @@ impl JobRecord {
     /// Confirm the current attempt independently of the engine's output gate.
     pub(crate) fn permits_report(&self, report: &JobReportV2) -> Result<bool> {
         ensure!(
-            self.requires_diagnostics_v3()
-                && matches!(self.lifecycle.version, 4..=6)
+            self.supports_report_confirmation()
                 && report.complete
                 && report.version == self.report_generation()
                 && report.template_digest() == self.template_map_digest()

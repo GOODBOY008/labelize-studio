@@ -107,6 +107,10 @@ fn validate_offer(identity: &Identity) -> Result<()> {
         identity.supports_template_binding(),
         "This engine update is missing template binding"
     );
+    ensure!(
+        identity.supports_field_origins(),
+        "This engine update cannot retain template field origins"
+    );
     Ok(())
 }
 
@@ -378,6 +382,10 @@ mod tests {
         identity
             .capabilities
             .push(runtime::protocol::DIAGNOSTICS_V4.into());
+        assert!(validate_offer(&identity).is_err());
+        identity
+            .capabilities
+            .push(runtime::protocol::BIND_TEMPLATE_V4.into());
         validate_offer(&identity).unwrap();
         identity.protocol += 1;
         assert!(validate_offer(&identity).is_err());
