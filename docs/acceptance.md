@@ -6,7 +6,8 @@ This record separates builds, automated protocol checks, system printing, and na
 
 ## Template fields and device constraints (development checks, 2026-12-30)
 
-The macOS arm64 candidate used Labelize 1.16.6 and adapter revision 2.
+The macOS arm64 candidate used the published Labelize 1.16.6 crate and
+adapter revision 3.
 These checks used temporary profiles, printer files and synthetic orders.
 
 - The [field tests](../crates/engine/tests/template_origins.rs) cover the
