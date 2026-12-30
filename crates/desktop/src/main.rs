@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod branding;
+mod icons;
 use labelize_printer::i18n;
 mod studio;
 mod studio_worker;
@@ -70,7 +71,7 @@ fn main() -> anyhow::Result<()> {
         log::warn!("{error:#}");
         Preferences::default()
     });
-    let app = Application::new().with_assets(gpui_component_assets::Assets);
+    let app = Application::new().with_assets(icons::Assets);
     app.run(move |cx| {
         gpui_component::init(cx);
         apply_language(preferences.language, cx);
@@ -78,26 +79,28 @@ fn main() -> anyhow::Result<()> {
         let font = branding::ui_font(cx);
         let theme = gpui_component::Theme::global_mut(cx);
         theme.font_family = font.family.clone();
-        theme.radius = px(7.);
-        theme.radius_lg = px(12.);
+        theme.mono_font_family = branding::MONO.into();
+        theme.mono_font_size = px(13.);
+        theme.radius = px(6.);
+        theme.radius_lg = px(8.);
         theme.scrollbar_show = gpui_component::scroll::ScrollbarShow::Always;
         theme.colors.background = rgb(0xffffff).into();
         theme.colors.foreground = rgb(ui::TEXT).into();
         theme.colors.muted_foreground = rgb(ui::MUTED).into();
         theme.colors.border = rgb(ui::BORDER).into();
-        theme.colors.scrollbar_thumb = rgb(0xb5c6db).into();
-        theme.colors.scrollbar_thumb_hover = rgb(0x829bb9).into();
+        theme.colors.scrollbar_thumb = rgb(0xc4cad8).into();
+        theme.colors.scrollbar_thumb_hover = rgb(0x959fb5).into();
         theme.colors.input = rgb(ui::BORDER).into();
         theme.colors.title_bar = rgb(0xffffff).into();
         theme.colors.title_bar_border = rgb(ui::BORDER).into();
         theme.colors.secondary = rgb(ui::SURFACE).into();
-        theme.colors.secondary_hover = rgb(0xe7eef8).into();
+        theme.colors.secondary_hover = rgb(0xe8ebf2).into();
         theme.colors.secondary_active = rgb(ui::TINT).into();
         theme.colors.secondary_foreground = rgb(ui::TEXT).into();
         theme.colors.primary = rgb(ui::ACCENT).into();
         theme.colors.ring = rgb(ui::ACCENT).into();
-        theme.colors.primary_hover = rgb(0x0d55c7).into();
-        theme.colors.primary_active = rgb(0x0a47aa).into();
+        theme.colors.primary_hover = rgb(ui::PRIMARY).into();
+        theme.colors.primary_active = rgb(0x002682).into();
         theme.colors.primary_foreground = rgb(0xffffff).into();
         let modifier = if cfg!(target_os = "macos") {
             "cmd"

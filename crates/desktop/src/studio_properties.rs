@@ -1,4 +1,17 @@
 use super::*;
+use crate::branding;
+use gpui_component::checkbox::Checkbox;
+fn group_title(text: &'static str) -> Div {
+    div()
+        .mt_1()
+        .pt_3()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(13.))
+        .child(text)
+}
+
 use labelize_printer_core::design::ObjectStyle;
 
 impl Studio {
@@ -34,53 +47,114 @@ impl Studio {
             return div();
         };
         let style = &o.style;
+        let measure = |idx, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .debug_selector(move || format!("measurement-label-{idx}"))
+                        .w(px(if self.language == Language::English {
+                            42.
+                        } else {
+                            16.
+                        }))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("measurement-value-{idx}"))
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.input(idx)),
+                )
+        };
         let mut content = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
-                panel_heading(IconName::Inspector, self.t(Text::ObjectProperties))
+                div()
+                    .flex()
                     .flex_wrap()
-                    .child(div().text_color(rgb(MUTED)).child(self.object_name(o.kind))),
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        gpui_component::Icon::new(Self::object_glyph(o.kind))
+                            .size(px(16.))
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.t(Text::ObjectProperties)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(format!("· {}", self.object_name(o.kind))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.t(Text::Selection)),
+                    ),
             )
-            .child(self.field(9, self.t(Text::Name)))
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(
-                row()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.t(Text::Name)),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.input(9)))
                     .child(
                         Button::new("object-visible")
+                            .ghost()
                             .small()
-                            .compact()
-                            .flex_1()
                             .icon(if style.visible {
                                 IconName::Eye
                             } else {
                                 IconName::EyeOff
                             })
-                            .label(if style.visible {
-                                self.t(Text::Visible)
-                            } else {
-                                self.t(Text::Hidden)
-                            })
+                            .tooltip(self.t(Text::ToggleVisibility))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(i) = s.selected {
-                                    s.layer_flag(i, false, w, cx);
+                                    s.layer_flag(i, false, w, cx)
                                 }
                             })),
                     )
                     .child(
                         Button::new("object-lock")
+                            .ghost()
                             .small()
-                            .compact()
-                            .flex_1()
                             .selected(style.locked)
-                            .label(if style.locked {
-                                self.t(Text::Unlock)
+                            .icon(if style.locked {
+                                Glyph::Locked
                             } else {
-                                self.t(Text::Lock)
+                                Glyph::Unlocked
                             })
+                            .tooltip(self.t(if style.locked {
+                                Text::Unlock
+                            } else {
+                                Text::Lock
+                            }))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(i) = s.selected {
-                                    s.layer_flag(i, true, w, cx);
+                                    s.layer_flag(i, true, w, cx)
                                 }
                             })),
                     ),
@@ -93,15 +167,12 @@ impl Studio {
                         .child(self.t(Text::UnlockHelp)),
                 )
             })
+            .child(section(self.t(Text::DimensionsAndPosition)))
+            .child(field_row().child(measure(2, "X")).child(measure(3, "Y")))
             .child(
                 field_row()
-                    .child(self.field(2, "X · mm"))
-                    .child(self.field(3, "Y · mm")),
-            )
-            .child(
-                field_row()
-                    .child(self.field(4, self.t(Text::WidthMm)))
-                    .child(self.field(5, self.t(Text::HeightMm))),
+                    .child(measure(4, self.t(Text::ObjectWidth)))
+                    .child(measure(5, self.t(Text::ObjectHeight))),
             )
             .child(section(self.t(Text::Rotation)))
             .child(
@@ -126,19 +197,38 @@ impl Studio {
         if o.kind.has_content() {
             content = content
                 .child(
-                    Button::new("bind-variable")
-                        .small()
-                        .selected(o.variable)
-                        .disabled(style.locked)
-                        .label(self.t(Text::BindVariables))
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            if let Err(e) = s.edit_design(w, cx, |d, i| {
-                                d.set_variable(i, !d.objects[i].variable)?;
-                                Ok(i)
-                            }) {
-                                s.fail(format!("{e:#}"), cx);
-                            }
-                        })),
+                    div()
+                        .mt_1()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.t(Text::ContentAndVariables)),
+                        )
+                        .child(
+                            div().debug_selector(|| "bind-variable".into()).child(
+                                Checkbox::new("bind-variable")
+                                    .small()
+                                    .checked(o.variable)
+                                    .disabled(style.locked)
+                                    .label(self.t(Text::BindVariables))
+                                    .on_click(cx.listener(|s, checked: &bool, w, cx| {
+                                        if let Err(e) = s.edit_design(w, cx, |d, i| {
+                                            d.set_variable(i, *checked)?;
+                                            Ok(i)
+                                        }) {
+                                            s.fail(format!("{e:#}"), cx);
+                                        }
+                                    })),
+                            ),
+                        ),
                 )
                 .child(self.field(
                     8,
@@ -149,37 +239,32 @@ impl Studio {
                     },
                 ));
             if o.variable {
-                content = content.child(section(self.t(Text::SampleValues)));
+                if self.sample_inputs.len() != 1 {
+                    content = content.child(section(self.t(Text::SampleValues)));
+                }
                 for (name, input) in &self.sample_inputs {
                     content = content.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_xs().child(name.clone()))
-                            .child(Input::new(input).disabled(self.loading)),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                if self.sample_inputs.len() == 1 {
+                                    format!("{} ({name})", self.t(Text::SampleValues))
+                                } else {
+                                    name.clone()
+                                },
+                            ))
+                            .child(
+                                Input::new(input)
+                                    .small()
+                                    .h(px(28.))
+                                    .font_family(branding::MONO)
+                                    .disabled(self.loading),
+                            ),
                     );
                 }
             }
-        }
-        if o.kind == ObjectKind::Text
-            || (o.kind.is_barcode() && style.human_readable && !o.kind.is_matrix())
-        {
-            content = content
-                .child(self.field(6, self.t(Text::FontSize)))
-                .child(section(self.t(Text::Font)))
-                .child(self.style_choices(
-                    "object-font",
-                    style.font,
-                    [
-                        (TextFont::Document, self.t(Text::DocumentFont)),
-                        (TextFont::Monospace, self.t(Text::MonoFont)),
-                        (TextFont::BoldMonospace, self.t(Text::MonoBoldFont)),
-                        (TextFont::CondensedBold, self.t(Text::CondensedBoldFont)),
-                    ],
-                    |s, v| s.font = v,
-                    cx,
-                ));
         }
         if o.kind == ObjectKind::Text {
             content = content
@@ -248,9 +333,12 @@ impl Studio {
         }
         if o.kind.is_barcode() {
             content = content
-                .child(section(self.t(Text::BarcodeSettings)))
-                .child(self.field(12, self.t(Text::ModuleWidth)))
-                .child(self.field(13, self.t(Text::QuietZone)))
+                .child(group_title(self.t(Text::BarcodeSettings)))
+                .child(
+                    field_row()
+                        .child(self.field(12, self.t(Text::ModuleWidth)))
+                        .child(self.field(13, self.t(Text::QuietZone))),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -264,16 +352,18 @@ impl Studio {
                         .child(self.t(Text::WholeDots)),
                 );
             if !o.kind.is_matrix() {
-                content = content.child(self.style_choices(
-                    "barcode-caption",
-                    style.human_readable,
-                    [
-                        (false, self.t(Text::HideCaption)),
-                        (true, self.t(Text::ShowCaption)),
-                    ],
-                    |s, v| s.human_readable = v,
-                    cx,
-                ));
+                content = content.child(
+                    div().debug_selector(|| "barcode-caption".into()).child(
+                        Checkbox::new("barcode-caption")
+                            .small()
+                            .checked(style.human_readable)
+                            .disabled(style.locked)
+                            .label(self.t(Text::ShowCaption))
+                            .on_click(cx.listener(|s, checked: &bool, w, cx| {
+                                s.change_style(w, cx, |st| st.human_readable = *checked)
+                            })),
+                    ),
+                );
             }
             match o.kind {
                 ObjectKind::Qr => {
@@ -328,6 +418,26 @@ impl Studio {
                 _ => {}
             }
         }
+        if o.kind == ObjectKind::Text
+            || (o.kind.is_barcode() && style.human_readable && !o.kind.is_matrix())
+        {
+            content = content
+                .child(group_title(self.t(Text::ObjectAppearance)))
+                .child(self.field(6, self.t(Text::FontSize)))
+                .child(section(self.t(Text::Font)))
+                .child(self.style_choices(
+                    "object-font",
+                    style.font,
+                    [
+                        (TextFont::Document, self.t(Text::DocumentFont)),
+                        (TextFont::Monospace, self.t(Text::MonoFont)),
+                        (TextFont::BoldMonospace, self.t(Text::MonoBoldFont)),
+                        (TextFont::CondensedBold, self.t(Text::CondensedBoldFont)),
+                    ],
+                    |s, v| s.font = v,
+                    cx,
+                ));
+        }
         if o.kind == ObjectKind::Text || o.kind == ObjectKind::Image || o.kind.is_barcode() {
             content = content
                 .child(section(self.t(Text::ContentAlignment)))
@@ -369,7 +479,7 @@ impl Studio {
                 |s, v| s.background = v,
                 cx,
             ))
-            .child(section(self.t(Text::AlignToLabel)))
+            .child(group_title(self.t(Text::AlignToLabel)))
             .child(
                 div().grid().grid_cols(3).gap_1().children(
                     [

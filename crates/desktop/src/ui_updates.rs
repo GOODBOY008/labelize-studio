@@ -639,7 +639,7 @@ impl PrinterApp {
             );
             page = page.child(release);
         }
-        page.child(self.engine_update_card(compact, cx))
+        page
     }
     pub(super) fn apply_engine_status(
         &mut self,
@@ -656,6 +656,7 @@ impl PrinterApp {
             self.updates.engine_offer = None;
             self.updates.engine_checked = false;
             self.studio.update(cx, |s, cx| s.engine_changed(window, cx));
+            self.refresh_recent(window, cx);
         }
         self.updates.engine_status = Some(status);
         true
@@ -675,7 +676,11 @@ impl PrinterApp {
         }
         cx.notify();
     }
-    fn engine_update_card(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn engine_update_card(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let idle = self.updates.engine_phase == Phase::Idle
             && self.updates.phase != Phase::Preparing
             && self.updates.recovery.is_none();

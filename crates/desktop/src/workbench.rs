@@ -1,5 +1,6 @@
 use crate::{
     i18n::{Language, Message, Text},
+    icons::Glyph,
     studio::Studio,
     studio_worker::Preview,
     ui::{self, ACCENT, BORDER, MUTED, SURFACE, TEXT, TINT},
@@ -18,10 +19,10 @@ use labelize_printer::{
 use labelize_printer_core::{
     design::DesignDocument,
     document::{self, DocumentKind},
-    AppPaths, OutputFormat, Settings,
+    AppPaths, Settings,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -49,6 +50,7 @@ pub struct Workbench {
     tabs: Vec<Entity<Studio>>,
     active: Option<String>,
     pub recent: Vec<PathBuf>,
+    pub recent_info: BTreeMap<PathBuf, session::RecentInfo>,
     pub setup_dismissed: bool,
     store: Arc<SessionStore>,
     queue: Arc<PreviewQueue<Preview>>,
@@ -85,6 +87,7 @@ impl Workbench {
             let _ = this.update_in(cx, |s, window, cx| {
                 s.restoring = false;
                 s.recent = workspace.recent;
+                s.recent_info = workspace.recent_info;
                 s.setup_dismissed = workspace.setup_dismissed;
                 let active = workspace.active;
                 for draft in workspace.tabs {
@@ -124,6 +127,7 @@ impl Workbench {
             tabs: Vec::new(),
             active: None,
             recent: Vec::new(),
+            recent_info: BTreeMap::new(),
             setup_dismissed: false,
             store,
             queue: Arc::new(PreviewQueue::new()),
@@ -204,9 +208,12 @@ impl Workbench {
             .find(|t| Some(&t.read(cx).id) == self.active.as_ref())
             .cloned()
     }
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    fn schedule_save(&mut self) {
         self.sequence += 1;
         self.save_due = Some(Instant::now() + Duration::from_secs(1));
+    }
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.schedule_save();
         self.last_saved = false;
         cx.notify();
     }
@@ -215,7 +222,32 @@ impl Workbench {
             tabs: self.tabs.iter().map(|t| t.read(cx).snapshot(cx)).collect(),
             active: self.active.clone(),
             recent: self.recent.clone(),
+            recent_info: self.recent_info.clone(),
             setup_dismissed: self.setup_dismissed,
+        }
+    }
+    fn remember_open(&mut self, path: PathBuf, kind: DocumentKind) {
+        session::remember_recent(&mut self.recent, path);
+        self.recent_info.retain(|key, _| self.recent.contains(key));
+        self.recent_info.insert(
+            self.recent[0].clone(),
+            session::RecentInfo {
+                opened: chrono::Utc::now().timestamp(),
+                kind,
+                preview: None,
+            },
+        );
+    }
+    fn capture_preview(&mut self, doc: &Studio) {
+        let Some(info) = doc.file.as_ref().and_then(|p| self.recent_info.get_mut(p)) else {
+            return;
+        };
+        let Some(summary) = doc.saved_preview_summary() else {
+            return;
+        };
+        if info.kind == doc.kind() && info.preview != Some(summary) {
+            info.preview = Some(summary);
+            self.schedule_save();
         }
     }
     fn insert(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
@@ -239,10 +271,15 @@ impl Workbench {
             if s.versions.get(&id) != Some(&version) {
                 s.versions.insert(id, version);
                 if let Some(path) = file {
-                    session::remember_recent(&mut s.recent, path);
+                    if !s.recent.contains(&path) {
+                        s.remember_open(path, doc.kind());
+                    } else {
+                        session::remember_recent(&mut s.recent, path);
+                    }
                 }
                 s.changed(cx);
             }
+            s.capture_preview(tab.read(cx));
             // Invalidate only for the visible document. Root schedules one
             // frame after notifications; refreshing here would bypass it and
             // can leave GPUI 0.2.2 painting a scene with evicted textures.
@@ -442,7 +479,13 @@ impl Workbench {
             .iter()
             .find(|t| t.read(cx).file.as_ref() == Some(&path))
         {
-            let id = tab.read(cx).id.clone();
+            let doc = tab.read(cx);
+            let id = doc.id.clone();
+            self.remember_open(path, doc.kind());
+            self.capture_preview(doc);
+            if self.active.as_ref() == Some(&id) {
+                self.changed(cx);
+            }
             self.activate(&id, window, cx);
             return;
         }
@@ -481,9 +524,8 @@ impl Workbench {
                 s.loading.remove(&path);
                 match result {
                     Ok(draft) => {
-                        session::remember_recent(&mut s.recent, path);
+                        s.remember_open(path, draft.kind);
                         s.insert(draft, w, cx);
-                        s.changed(cx);
                     }
                     Err(e) => {
                         let message = if e.is::<document::UnsupportedBarTender>() {
@@ -547,151 +589,315 @@ impl Workbench {
         let compact = narrow || short;
         let intro = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap_2()
+            .gap_3()
+            .when(narrow, |d| d.flex_col())
+            .when(!narrow, |d| d.items_center())
             .child(
                 div()
-                    .text_size(px(if compact { 21. } else { 27. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.t(Text::StartWithLabel)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.t(Text::OpenOrDesignHint)),
+                    .min_w_0()
+                    .when(!narrow, |d| d.flex_1())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(crate::branding::DISPLAY)
+                            .text_size(px(14.))
+                            .child(self.t(Text::StartWithLabel)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.t(Text::OnDevice)),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .mt(if compact { px(4.) } else { px(12.) })
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
                     .child(
                         Button::new("empty-open")
-                            .primary()
+                            .outline()
+                            .small()
+                            .h(px(32.))
                             .icon(IconName::FolderOpen)
-                            .label(self.t(Text::OpenFileDialog))
+                            .label(self.t(Text::OpenFile))
                             .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
                     )
                     .child(
                         Button::new("empty-new")
                             .debug_selector(|| "empty-new".into())
+                            .small()
+                            .h(px(32.))
+                            .primary()
                             .icon(IconName::Plus)
                             .label(self.t(Text::NewDesign))
                             .disabled(self.restoring)
                             .on_click(cx.listener(|s, _, w, cx| s.new_design(w, cx))),
                     ),
-            )
-            .child(
-                div()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("ZPL · EPL · TSPL · CPCL · DPL · .labelize.json"),
             );
-        div()
-            .id("empty-workspace-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let drop_zone = div()
+            .id("start-drop-zone")
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .py(if compact { px(10.) } else { px(18.) })
+            .px_2()
+            .rounded(px(6.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(0x8694ae))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(TINT)).border_color(rgb(ACCENT)))
+            .drag_over::<ExternalPaths>(|d, _, _, _| d.bg(rgb(TINT)).border_color(rgb(ACCENT)))
+            .on_click(cx.listener(|s, _, w, cx| s.open(w, cx)))
+            .when(!short, |d| d.child(label_illustration()))
+            .child(div().text_size(px(13.)).child(self.t(Text::DropFiles)))
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(828.))
-                    .mx_auto()
-                    .px(if compact { px(16.) } else { px(32.) })
-                    .py(if compact { px(16.) } else { px(48.) })
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
+                div().flex().flex_wrap().justify_center().gap_1().children(
+                    [
+                        "ZPL",
+                        "EPL",
+                        "TSPL",
+                        "CPCL",
+                        "DPL",
+                        ".prn",
+                        ".labelize.json",
+                    ]
+                    .into_iter()
+                    .map(|name| {
                         div()
-                            .flex()
-                            .items_center()
-                            .p(if compact { px(18.) } else { px(32.) })
-                            .rounded_lg()
+                            .px_2()
+                            .font_family(crate::branding::MONO)
+                            .py(px(1.))
+                            .text_xs()
+                            .rounded_sm()
                             .border_1()
                             .border_color(rgb(BORDER))
                             .bg(rgb(0xffffff))
-                            .child(intro)
-                            .when(!compact, |d| d.child(label_illustration())),
+                            .text_color(rgb(MUTED))
+                            .when(name == ".labelize.json", |d| {
+                                d.bg(rgb(TINT)).text_color(rgb(ui::PRIMARY))
+                            })
+                            .child(name)
+                    }),
+                ),
+            );
+        let card = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_3()
+            .p(if compact { px(12.) } else { px(16.) })
+            .rounded(px(8.))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(intro)
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(drop_zone);
+        let mut recent = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .h(px(44.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(rgb(SURFACE))
+                    .child(
+                        Icon::new(Glyph::History)
+                            .size(px(16.))
+                            .text_color(rgb(MUTED)),
                     )
                     .child(
                         div()
-                            .mt_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
+                            .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                Icon::new(IconName::FolderOpen)
-                                    .size(px(16.))
-                                    .text_color(rgb(ACCENT)),
-                            )
                             .child(self.t(Text::RecentFiles)),
                     )
-                    .child(ui::recent_list(
-                        &self.recent,
-                        self.language,
-                        cx,
-                        Self::open_path,
-                    )),
+                    .when(!self.recent.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(ui::file_count(self.language, self.recent.len())),
+                        )
+                    })
+                    .when(self.recent.len() > 3, |d| {
+                        d.child(
+                            Button::new("all-recent")
+                                .small()
+                                .ghost()
+                                .text_color(rgb(ACCENT))
+                                .label(self.t(Text::AllRecent))
+                                .on_click(|_, w, cx| {
+                                    w.dispatch_action(Box::new(ui::ShowRecent), cx)
+                                }),
+                        )
+                    }),
+            );
+        if self.recent.is_empty() {
+            recent = recent.child(
+                div()
+                    .p_4()
+                    .text_color(rgb(MUTED))
+                    .text_sm()
+                    .child(self.t(Text::RecentEmptyHint)),
+            );
+        }
+        for (index, path) in self.recent.iter().take(3).enumerate() {
+            let file = path.clone();
+            recent = recent.child(
+                ui::file_row(
+                    index,
+                    path,
+                    self.language,
+                    self.recent_info.get(path),
+                    ui::FileRow::Start,
+                    !narrow,
+                )
+                .child(
+                    Icon::new(IconName::ArrowRight)
+                        .size(px(14.))
+                        .text_color(rgb(MUTED)),
+                )
+                .on_click(cx.listener(move |s, _, w, cx| s.open_path(file.clone(), w, cx))),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(ui::CANVAS))
+            .child(ui::canvas_grid())
+            .child(
+                div()
+                    .id("empty-workspace-scroll")
+                    .debug_selector(|| "start-scroll".into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .p(if compact { px(12.) } else { px(24.) })
+                    .child(
+                        div()
+                            .debug_selector(|| "start-cards".into())
+                            .flex_shrink_0()
+                            .my_auto()
+                            .w_full()
+                            .max_w(px(760.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(card)
+                            .child(recent),
+                    ),
             )
+    }
+
+    pub fn status(&self, narrow: bool, cx: &App) -> Div {
+        let busy = self.restoring || !self.loading.is_empty();
+        let status = if self.restoring {
+            Text::RestoringWorkspaceProgress
+        } else if !self.loading.is_empty() {
+            Text::OpeningFilesProgress
+        } else if self.last_saved {
+            Text::WorkspaceSaved
+        } else {
+            Text::DraftAutosave
+        };
+        let label = self.t(status);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_3()
+            .overflow_hidden()
+            .when_some(self.active_tab(cx), |d, tab| {
+                d.child(tab.read(cx).page_info(narrow))
+            })
+            .when(self.session_error.is_none(), |d| {
+                d.child(
+                    div()
+                        .id("draft-status")
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Icon::new(if busy {
+                                IconName::LoaderCircle
+                            } else if self.last_saved {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::Info
+                            })
+                            .size(px(13.))
+                            .text_color(rgb(ACCENT)),
+                        )
+                        .when(!narrow || busy || self.is_empty(), |d| {
+                            d.child(div().min_w_0().truncate().child(label))
+                        })
+                        .tooltip(move |w, cx| Tooltip::new(label).build(w, cx)),
+                )
+            })
     }
 }
 
-// A sample label in the same selection frame as the designer. Pure decoration,
-// drawn with the workspace palette without loading a document or running the engine.
+// A folded paper label is a screen-space affordance, never exported label ink.
 fn label_illustration() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |bounds, _, window, _| {
             let rect =
                 |x, y, w, h| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-            for x in (12..228).step_by(16) {
-                for y in (8..156).step_by(16) {
-                    window.paint_quad(fill(rect(x as f32, y as f32, 2., 2.), rgb(0xd5e5fc)));
-                }
-            }
-            window.paint_quad(fill(rect(58., 40., 148., 100.), rgb(TINT)).corner_radii(px(8.)));
             window.paint_quad(quad(
-                rect(44., 24., 148., 100.),
-                px(7.),
+                rect(2., 1., 36., 46.),
+                px(2.),
                 rgb(0xffffff),
                 px(1.),
-                rgb(ACCENT),
+                rgb(0xb0bdd5),
                 BorderStyle::Solid,
             ));
-            for x in [44., 192.] {
-                for y in [24., 124.] {
-                    window.paint_quad(quad(
-                        rect(x - 3., y - 3., 7., 7.),
-                        px(1.),
-                        rgb(0xffffff),
-                        px(1.),
-                        rgb(ACCENT),
-                        BorderStyle::Solid,
-                    ));
-                }
+            for i in 0..11 {
+                window.paint_quad(fill(
+                    rect(26., 2. + i as f32, i as f32 + 1., 1.),
+                    rgb(ACCENT),
+                ));
             }
-            window.paint_quad(fill(rect(60., 42., 60., 7.), rgb(ACCENT)).corner_radii(px(2.)));
-            window.paint_quad(fill(rect(60., 56., 85., 4.), rgb(0xb3cbee)).corner_radii(px(2.)));
-            let mut x = 60.;
-            for width in [
-                3., 1., 4., 2., 2., 1., 4., 3., 1., 2., 3., 1., 1., 4., 2., 1., 3., 2., 3., 1., 4.,
-                1., 2., 4., 1., 2., 3., 2.,
-            ] {
-                window.paint_quad(fill(rect(x, 76., width, 30.), rgb(TEXT)));
-                x += width + 2.;
+            for (y, w) in [(17., 17.), (21., 24.)] {
+                window.paint_quad(fill(rect(8., y, w, 1.5), rgb(MUTED)));
+            }
+            let mut x = 8.;
+            for width in [1., 2., 1., 1., 3., 1., 2., 1., 1., 2.] {
+                window.paint_quad(fill(rect(x, 28., width, 11.), rgb(TEXT)));
+                x += width + 1.;
             }
         },
     )
-    .w(px(224.))
-    .h(px(160.))
+    .w(px(40.))
+    .h(px(48.))
     .flex_shrink_0()
 }
 
@@ -700,8 +906,7 @@ impl Render for Workbench {
         let narrow = window.viewport_size().width < px(700.);
         let short = window.viewport_size().height < px(500.);
         let active = self.active_tab(cx);
-        let tab_height = px(if short { 32. } else { 40. });
-        let toolbar_height = px(if short { 36. } else { 46. });
+        let tab_height = px(if short { 32. } else { 36. });
         // GPUI scroll_to_item uses the previous frame's overflow and bounds.
         // A restored workspace can populate the entire strip on its first frame.
         if self.tabs.len() > 1 && self.tab_scroll.bounds().size.width == px(0.) {
@@ -721,12 +926,14 @@ impl Render for Workbench {
         }
         let tabs = div()
             .id("document-tabs-scroll")
-            .flex_1()
+            .flex_initial()
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
             .flex()
+            .items_center()
+            .gap_1()
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                 let doc = tab.read(cx);
                 let id = doc.id.clone();
@@ -737,27 +944,31 @@ impl Render for Workbench {
                     .file
                     .as_ref()
                     .map_or_else(|| title.clone(), |p| p.to_string_lossy().into_owned());
-                // Keep the distinctive part of long design names visible. The
-                // tooltip and document menu still show the complete filename.
-                let label = title
-                    .strip_suffix(".labelize.json")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or(title);
+                let label = if narrow || title.chars().count() > 27 {
+                    title
+                        .strip_suffix(".labelize.json")
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&title)
+                        .to_owned()
+                } else {
+                    title
+                };
                 div()
                     .id(("document-tab", i))
+                    .debug_selector(move || format!("document-tab-{i}"))
                     .tooltip(move |w, cx| Tooltip::new(path.clone()).max_w(px(400.)).build(w, cx))
                     .flex_shrink_0()
-                    .h_full()
-                    .min_w(px(140.))
-                    .max_w(px(228.))
-                    .px_3()
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .min_w(px(136.))
+                    .max_w(px(240.))
+                    .px_2()
                     .flex()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if current { rgb(ACCENT) } else { rgb(SURFACE) })
+                    .border_1()
+                    .border_color(if current { rgb(BORDER) } else { rgb(SURFACE) })
                     .text_color(rgb(if current { TEXT } else { MUTED }))
                     .when(current, |d| {
                         d.bg(rgb(0xffffff)).font_weight(FontWeight::MEDIUM)
@@ -766,11 +977,27 @@ impl Render for Workbench {
                         d.hover(|d| d.bg(rgb(TINT)).text_color(rgb(TEXT)))
                     })
                     .child(
-                        Icon::new(doc.file.as_deref().map_or(IconName::Frame, ui::file_icon))
-                            .size(px(15.))
-                            .text_color(rgb(if current { ACCENT } else { MUTED })),
+                        Icon::new(if doc.kind() == DocumentKind::Design {
+                            Glyph::Design
+                        } else {
+                            Glyph::Document
+                        })
+                        .size(px(15.))
+                        .text_color(rgb(if current {
+                            ACCENT
+                        } else {
+                            MUTED
+                        })),
                     )
-                    .child(div().text_sm().min_w_0().truncate().flex_1().child(label))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_family(crate::branding::MONO)
+                            .min_w_0()
+                            .truncate()
+                            .flex_1()
+                            .child(label),
+                    )
                     .when(doc.dirty, |d| {
                         d.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
                     })
@@ -788,6 +1015,7 @@ impl Render for Workbench {
                     .on_click(cx.listener(move |s, _, w, cx| s.activate(&id, w, cx)))
             }));
         let tabbar = div()
+            .px_2()
             .h(tab_height)
             .flex()
             .items_center()
@@ -798,6 +1026,7 @@ impl Render for Workbench {
             .child(tabs)
             .child(
                 Button::new("new-tab")
+                    .debug_selector(|| "new-tab".into())
                     .small()
                     .ghost()
                     .icon(IconName::Plus)
@@ -818,10 +1047,20 @@ impl Render for Workbench {
                         cx.notify();
                     })),
             );
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap_1()
+        let tabbar = tabbar
+            .child(div().flex_1())
+            .when(
+                window.viewport_size().width >= px(1100.) && self.tabs.len() <= 4,
+                |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .mr_3()
+                            .child(self.t(Text::DraftScope)),
+                    )
+                },
+            )
             .child(
                 Button::new("open-label")
                     .small()
@@ -831,41 +1070,6 @@ impl Render for Workbench {
                     .when(!narrow, |b| b.label(self.t(Text::OpenFile)))
                     .on_click(cx.listener(|s, _, w, cx| s.open(w, cx))),
             )
-            .child(
-                Button::new("new-design")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .tooltip(self.t(Text::NewDesign))
-                    .when(!narrow, |b| b.label(self.t(Text::NewDesign)))
-                    .disabled(self.restoring)
-                    .on_click(cx.listener(|s, _, w, cx| s.new_design(w, cx))),
-            )
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(rgb(BORDER)))
-            .child(
-                Button::new("save-label")
-                    .small()
-                    .ghost()
-                    .label(self.t(Text::Save))
-                    .disabled(active.as_ref().is_none_or(|t| t.read(cx).is_saving()))
-                    .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
-            );
-        let format = active
-            .as_ref()
-            .map_or(OutputFormat::Pdf, |t| t.read(cx).format());
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .h(toolbar_height)
-            .px_3()
-            .flex_shrink_0()
-            .bg(rgb(0xffffff))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(actions)
-            .child(div().flex_1())
             .child(
                 Button::new("document-menu")
                     .small()
@@ -878,20 +1082,6 @@ impl Render for Workbench {
                         s.documents_menu = false;
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("export-document")
-                    .small()
-                    .h(px(30.))
-                    .icon(IconName::ArrowDown)
-                    .primary()
-                    .label(match format {
-                        OutputFormat::Pdf => self.t(Text::ExportPdf),
-                        OutputFormat::Png => self.t(Text::ExportPng),
-                        OutputFormat::Zpl => self.t(Text::ExportZpl),
-                    })
-                    .disabled(active.as_ref().is_none_or(|t| !t.read(cx).can_export()))
-                    .on_click(cx.listener(|s, _, w, cx| s.export(w, cx))),
             );
         let mut root = div()
             .track_focus(&self.focus)
@@ -910,7 +1100,7 @@ impl Render for Workbench {
             .flex_col()
             .min_h_0()
             .min_w_0()
-            .when(active.is_some(), |d| d.child(tabbar).child(toolbar));
+            .when(active.is_some(), |d| d.child(tabbar));
         if let Some(error) = &self.session_error {
             root = root.child(
                 div()
@@ -992,62 +1182,10 @@ impl Render for Workbench {
                     ),
             );
         }
-        let page_info = active.as_ref().map(|tab| tab.read(cx).page_info());
         if let Some(active) = active {
             root = root.child(div().flex_1().min_h_0().min_w_0().child(active));
         } else {
             root = root.child(self.start_page(narrow, short, cx));
-        }
-        let busy = self.restoring || !self.loading.is_empty();
-        let status = if self.restoring {
-            self.t(Text::RestoringWorkspaceProgress)
-        } else if !self.loading.is_empty() {
-            self.t(Text::OpeningFilesProgress)
-        } else if self.last_saved {
-            self.t(Text::WorkspaceSaved)
-        } else {
-            self.t(Text::DraftAutosave)
-        };
-        if page_info.is_some() || busy {
-            root = root.child(
-                div()
-                    .h(px(28.))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .bg(rgb(0xffffff))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .when_some(page_info, |d, info| d.child(info))
-                    .child(div().flex_1())
-                    .when(self.session_error.is_none(), |d| {
-                        d.child(
-                            div()
-                                .id("draft-status")
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Icon::new(if busy {
-                                        IconName::LoaderCircle
-                                    } else if self.last_saved {
-                                        IconName::CircleCheck
-                                    } else {
-                                        IconName::Info
-                                    })
-                                    .size(px(13.)),
-                                )
-                                .when(!narrow || busy, |d| d.child(status))
-                                .when(narrow && !busy, |d| {
-                                    d.tooltip(move |w, cx| Tooltip::new(status).build(w, cx))
-                                }),
-                        )
-                    }),
-            );
         }
         if self.menu || self.documents_menu {
             root = root.child(div().absolute().inset_0().occlude().on_mouse_down(
@@ -1062,11 +1200,7 @@ impl Render for Workbench {
             let mut menu = div()
                 .id("workspace-menu")
                 .absolute()
-                .top(if self.documents_menu {
-                    tab_height
-                } else {
-                    tab_height + toolbar_height
-                })
+                .top(tab_height)
                 .right(px(12.))
                 .w(px(260.))
                 .max_h((window.viewport_size().height - px(150.)).min(px(320.)))
@@ -1206,6 +1340,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn plus_follows_short_tab_strips_and_fit_only_resets_the_active_document(
+        cx: &mut TestAppContext,
+    ) {
+        let (_directory, workbench, cx) = small_workspace(cx);
+        cx.simulate_resize(size(px(1300.), px(900.)));
+        cx.update(|w, cx| {
+            workbench.update(cx, |s, cx| {
+                for zoom in [1.2, 0.7] {
+                    let mut draft = super::Draft::new(Default::default());
+                    draft.zoom = Some(zoom);
+                    s.insert(draft, w, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let last = cx.debug_bounds("document-tab-1").unwrap();
+        let plus = cx.debug_bounds("new-tab").unwrap();
+        assert!(
+            plus.left() >= last.right() - px(1.) && plus.left() - last.right() < px(10.),
+            "{last:?}, {plus:?}"
+        );
+        click(cx, "zoom-fit");
+        let session = cx.update(|_, cx| workbench.read(cx).snapshot(cx));
+        assert_eq!(session.tabs[0].zoom, Some(1.2));
+        assert_eq!(session.tabs[1].zoom, None);
+    }
+
+    #[gpui::test]
     fn wheel_scroll_reaches_output_folder_in_docked_inspector(cx: &mut TestAppContext) {
         let (_directory, workbench, cx) = small_workspace(cx);
         cx.simulate_resize(size(px(1092.), px(786.)));
@@ -1246,5 +1408,161 @@ mod tests {
                 assert!(!drawer_open(cx));
             }
         }
+    }
+
+    fn click(cx: &mut VisualTestContext, id: &'static str) {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn start_and_inspector_fit_both_languages(cx: &mut TestAppContext) {
+        let (directory, workbench, cx) = small_workspace(cx);
+        // Content area of the default 1280 × 820 macOS window.
+        cx.simulate_resize(size(px(1280.), px(786.)));
+        cx.run_until_parked();
+        let start = cx.debug_bounds("start-scroll").unwrap();
+        let cards = cx.debug_bounds("start-cards").unwrap();
+        assert!((cards.center().y - start.center().y).abs() < px(2.));
+        cx.update(|w, cx| {
+            workbench.update(cx, |s, cx| {
+                let mut draft =
+                    super::Draft::open_file(Default::default(), super::DocumentKind::Zpl);
+                draft.design = None;
+                draft.selected = None;
+                draft.source = b"^XA^FO20,10^FDlabel^FS^XZ".to_vec();
+                s.insert(draft, w, cx);
+            })
+        });
+        for &lang in Language::ALL {
+            cx.update(|_, cx| workbench.update(cx, |s, cx| s.set_language(lang, cx)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("document-inspector-scroll").unwrap();
+            let width = cx.debug_bounds("document-field-0").unwrap();
+            let height = cx.debug_bounds("document-field-1").unwrap();
+            assert!(
+                width.size.width >= px(100.) && width.right() < height.left(),
+                "{width:?} {height:?}"
+            );
+            assert!(height.size.width >= px(100.) && height.right() <= panel.right());
+            let pdf = cx.debug_bounds("export-format-0").unwrap();
+            assert!(pdf.size.width >= px(100.), "{pdf:?}");
+            let export = cx.debug_bounds("export-document").unwrap();
+            assert!(panel.bottom() <= export.top() && export.bottom() <= px(786.));
+            let destination = cx.debug_bounds("document-output-path").unwrap();
+            assert!(
+                destination.bottom() <= panel.bottom() && destination.top() >= panel.top(),
+                "{destination:?} {panel:?}"
+            );
+            click(cx, "source-mode");
+            assert!(cx.update(|_, cx| workbench.read(cx).snapshot(cx).tabs[0].source_mode));
+            click(cx, "preview-mode");
+            assert!(!cx.update(|_, cx| workbench.read(cx).snapshot(cx).tabs[0].source_mode));
+        }
+        click(cx, "document-paper-1");
+        click(cx, "document-dpmm-12");
+        click(cx, "export-format-1");
+        assert!(cx.debug_bounds("document-png-scale-3").is_none());
+        click(cx, "document-render-mode-1");
+        click(cx, "document-png-scale-3");
+        let workspace = cx.update(|_, cx| workbench.read(cx).snapshot(cx));
+        let store = super::SessionStore::new(directory.path().to_owned());
+        store.save(1, workspace).unwrap();
+        let (mut restored, warnings) = store.load();
+        assert!(warnings.is_empty());
+        let draft = restored.tabs.remove(0);
+        assert_eq!(draft.options.dpmm, 12);
+        assert_eq!(
+            draft.options.render_mode,
+            labelize_printer_core::RenderMode::Vector
+        );
+        assert_eq!(draft.options.png_scale, 3);
+        assert_eq!(
+            draft.options.format,
+            labelize_printer_core::OutputFormat::Png
+        );
+        assert_eq!(
+            draft.options.job_policy.paper,
+            labelize_printer_core::engine::protocol::PaperMode::Fixed
+        );
+    }
+
+    #[gpui::test]
+    fn measurement_labels_and_zoom_actions_fit_both_languages(cx: &mut TestAppContext) {
+        let (_directory, workbench, cx) = small_workspace(cx);
+        cx.simulate_resize(size(px(1440.), px(1024.)));
+        cx.run_until_parked();
+        click(cx, "empty-new");
+        for &lang in Language::ALL {
+            cx.update(|_, cx| workbench.update(cx, |s, cx| s.set_language(lang, cx)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("document-inspector-scroll").unwrap();
+            for (key, value) in [
+                ("measurement-label-2", "measurement-value-2"),
+                ("measurement-label-3", "measurement-value-3"),
+                ("measurement-label-4", "measurement-value-4"),
+                ("measurement-label-5", "measurement-value-5"),
+            ] {
+                let label = cx.debug_bounds(key).unwrap();
+                let field = cx.debug_bounds(value).unwrap();
+                assert!(
+                    label.right() <= field.left() && label.size.height < px(23.),
+                    "{label:?} / {field:?}"
+                );
+                assert!(field.size.width >= px(70.) && field.right() <= panel.right());
+                if lang == Language::English {
+                    assert!(label.size.width >= px(40.));
+                }
+            }
+            let fit = cx.debug_bounds("zoom-fit").unwrap();
+            let actual = cx.debug_bounds("zoom-actual").unwrap();
+            assert!(fit.right() < actual.left());
+        }
+    }
+
+    #[gpui::test]
+    fn barcode_tools_layers_and_history_use_the_active_design(cx: &mut TestAppContext) {
+        use labelize_printer_core::design::ObjectKind;
+        let (_directory, workbench, cx) = small_workspace(cx);
+        cx.simulate_resize(size(px(1224.), px(738.)));
+        cx.run_until_parked();
+        click(cx, "empty-new");
+        let objects = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                workbench.read(cx).snapshot(cx).tabs[0]
+                    .design
+                    .take()
+                    .unwrap()
+                    .objects
+            })
+        };
+        let initial = objects(cx);
+        assert!(cx.debug_bounds("add-barcode-0").is_none());
+        click(cx, "barcode-menu");
+        for id in ["add-barcode-0", "add-barcode-6", "add-barcode-9"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!(bounds.size.width > px(80.), "{bounds:?}");
+        }
+        let expanded = cx.debug_bounds("layer-0").unwrap();
+        click(cx, "add-barcode-6");
+        assert!(cx.debug_bounds("layer-0").unwrap().top() < expanded.top());
+        assert_eq!(objects(cx).last().unwrap().kind, ObjectKind::Qr);
+        click(cx, "undo-design");
+        assert_eq!(objects(cx), initial);
+        click(cx, "redo-design");
+        let last = objects(cx).len() - 1;
+        assert_eq!(last, 1);
+        click(cx, "layer-visible-1");
+        assert!(!objects(cx)[last].style.visible);
+        click(cx, "layer-lock-1");
+        assert!(objects(cx)[last].style.locked);
+        click(cx, "layer-0");
+        assert_eq!(
+            cx.update(|_, cx| workbench.read(cx).snapshot(cx).tabs[0].selected),
+            Some(0)
+        );
     }
 }

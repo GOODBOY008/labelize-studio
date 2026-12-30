@@ -28,6 +28,8 @@ for package in tomllib.loads((root/'Cargo.lock').read_text(encoding='utf-8'))['p
         shutil.copyfile(directory / notice_path, dest)
     notices = '; '.join(path.as_posix() for path in notice_paths) or 'See upstream repository'
     rows.append(f"| {name} | {info.get('license') or 'See bundled license'} | {notices} |")
+shutil.copyfile(root / 'crates/desktop/fonts/OFL.txt', out / 'Studio-fonts-OFL.txt')
+rows.append('| Instrument Sans, Red Hat Display, Red Hat Mono | OFL-1.1 | Studio-fonts-OFL.txt |')
 for source, name in [(root/'.cache/pappl-1.4.12/LICENSE','PAPPL-1.4.12.txt'),
                      (root/'.cache/openssl-3.5.9/LICENSE.txt','OpenSSL-3.5.9.txt'),
                      (root/'vendor/gpui/PATCH.md','GPUI-patch.md'),
