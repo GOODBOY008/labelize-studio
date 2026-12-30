@@ -573,6 +573,7 @@
     "QualityIntersection": "相交区域 · %{width} × %{height} 点",
     "QualityOccluded": "%{symbol}（打印元素 %{element}）的条纹或码点被覆盖，可能无法扫码。",
     "QualityOther": "与打印元素 %{number} 重叠",
+    "QualityQuietClipped": "%{symbol}（打印元素 %{element}）的静区超出纸张范围。",
     "QualityQuiet": "%{symbol}（打印元素 %{element}）的静区内有其他墨迹，请检查间距。",
     "QualityUncertain": "%{symbol}（打印元素 %{element}）与其他图形重叠，请检查对比度。",
     "ReportBarcode": "条码",

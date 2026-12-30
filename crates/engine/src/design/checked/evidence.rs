@@ -263,6 +263,9 @@ fn add(
     if let Some(d) = s.body_change {
         page.findings.push(QualityFinding::Occluded(impact(d)));
     }
+    if let Some(d) = s.quiet_clipping {
+        page.findings.push(QualityFinding::QuietClipped(impact(d)));
+    }
     if let Some(d) = s.quiet_change {
         page.findings.push(QualityFinding::QuietZone(impact(d)));
     }

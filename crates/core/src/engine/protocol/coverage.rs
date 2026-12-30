@@ -390,7 +390,7 @@ impl DesignCoverage {
                         uncertain.insert(v.element);
                         v.element
                     }
-                    Q::QuietZone(v) | Q::Caption(v) => v.element,
+                    Q::QuietZone(v) | Q::QuietClipped(v) | Q::Caption(v) => v.element,
                     Q::Approximate { element, .. } => *element,
                 };
                 ensure!(

@@ -161,10 +161,11 @@ impl Language {
                     ],
                 ));
             }
-            Occluded(b) | QuietZone(b) | Caption(b) | Uncertain(b) => {
+            Occluded(b) | QuietZone(b) | QuietClipped(b) | Caption(b) | Uncertain(b) => {
                 let kind = match finding {
                     Occluded(_) => Text::QualityOccluded,
                     QuietZone(_) => Text::QualityQuiet,
+                    QuietClipped(_) => Text::QualityQuietClipped,
                     Caption(_) => Text::QualityCaption,
                     _ => Text::QualityUncertain,
                 };
@@ -216,7 +217,7 @@ impl Language {
         }
         let element = match finding {
             Approximate { element, .. } => *element,
-            Occluded(b) | QuietZone(b) | Caption(b) | Uncertain(b) => b.element,
+            Occluded(b) | QuietZone(b) | QuietClipped(b) | Caption(b) | Uncertain(b) => b.element,
         };
         if let Some(source) = self.field_label(page, element) {
             lines.insert(0, source);
