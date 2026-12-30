@@ -330,7 +330,9 @@ pub fn preview_detailed(
             output: JobOutput::Preview,
             expected_report_id: None,
         };
-        let reply = if let Some(digest) = map_sha256.as_deref() {
+        let reply = if kind == DocumentKind::Design {
+            client.design_output(&request, cancel)?
+        } else if let Some(digest) = map_sha256.as_deref() {
             if checked_binding {
                 client.bound_output(&request, digest, cancel)?
             } else {

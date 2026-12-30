@@ -386,6 +386,76 @@ mod tests {
         }
     }
     #[test]
+    fn direct_design_preview_and_export_share_one_report() -> Result<()> {
+        use labelize_printer_core::{OutputFormat, RenderMode, Store};
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        for (format, mode) in [
+            (OutputFormat::Png, RenderMode::Raster),
+            (OutputFormat::Pdf, RenderMode::Vector),
+            (OutputFormat::Zpl, RenderMode::Raster),
+        ] {
+            for cover in [false, true] {
+                let design = serde_json::json!({
+                    "version": 2, "width_mm": 60, "height_mm": 40,
+                    "objects": [
+                        {"kind":"code128","x":5,"y":3,"width":35,"height":16,
+                         "text":"ABC123","font_mm":4,"stroke_mm":0.5},
+                        {"kind":"rectangle","x":5,"y":3,"width":35,"height":16,
+                         "text":"","font_mm":4,"stroke_mm":0.5,"style":{"visible":cover,"filled":true}}
+                    ]
+                });
+                let bytes = serde_json::to_vec(&design)?;
+                let mut settings = Settings {
+                    format,
+                    render_mode: mode,
+                    width_mm: 60.,
+                    height_mm: 40.,
+                    dpmm: 8,
+                    output_dir: tmp.path().join("files"),
+                    ..Default::default()
+                };
+                let shown = preview(
+                    &paths,
+                    bytes.clone(),
+                    DocumentKind::Design,
+                    settings.clone(),
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                )?;
+                assert_eq!(shown.pages.len(), 1);
+                let analysis = shown
+                    .analysis
+                    .as_ref()
+                    .expect("missing design preview evidence");
+                assert_eq!(analysis.version, 5);
+                assert_eq!(analysis.damaged_barcodes(), usize::from(cover));
+                settings.job_policy.clock_unix_ms =
+                    shown.report.as_ref().unwrap().policy.clock_unix_ms;
+                assert!(settings.job_policy.clock_unix_ms.is_some());
+                let prepared = preflight(
+                    &paths,
+                    ExportInput::Source {
+                        bytes,
+                        preview_engine: Some(shown.engine),
+                    },
+                    DocumentKind::Design,
+                    settings,
+                    "design".into(),
+                )?;
+                assert_eq!(
+                    prepared.report.as_ref().unwrap().report_id,
+                    analysis.report_id
+                );
+            }
+        }
+        assert!(store.jobs(1)?.is_empty());
+        assert!(!tmp.path().join("files").exists());
+        Ok(())
+    }
+
+    #[test]
     fn frozen_preflight_explains_all_warnings_in_both_languages_and_never_queues_on_cancel(
     ) -> Result<()> {
         use labelize_printer_core::{engine::protocol::PaperMode, OutputFormat, Store};
