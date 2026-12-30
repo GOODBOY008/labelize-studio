@@ -24,6 +24,7 @@ use std::{
 };
 
 pub struct Preview {
+    pub kind: DocumentKind,
     pub directory: Arc<tempfile::TempDir>,
     pub pages: Vec<PreviewPage>,
     pub template: Option<TemplateReport>,
@@ -130,6 +131,7 @@ pub fn preview(
         None
     };
     Ok(Preview {
+        kind,
         directory: Arc::new(directory),
         pages: bundle.pages,
         binding,

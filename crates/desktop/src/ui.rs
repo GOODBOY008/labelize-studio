@@ -1,8 +1,17 @@
+#[path = "ui_jobs.rs"]
+mod jobs_ui;
+#[path = "ui_recent.rs"]
+mod recent_ui;
+#[path = "ui_settings.rs"]
+mod settings_ui;
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod tests;
 #[path = "ui_updates.rs"]
 mod update_ui;
-use crate::branding;
 use crate::i18n::{Language, Message, Preferences, Text};
 use crate::worker::{self, Activity, Event, Work};
+use crate::{branding, icons::Glyph};
 use gpui::{prelude::*, *};
 #[cfg(windows)]
 use gpui_component::select::{Select, SelectEvent, SelectState};
@@ -46,20 +55,64 @@ actions!(
     ]
 );
 
-pub(crate) const ACCENT: u32 = 0x1363df;
-pub(crate) const TINT: u32 = 0xe8f1ff;
-pub(crate) const TEXT: u32 = 0x172b46;
-pub(crate) const MUTED: u32 = 0x536982;
-pub(crate) const BORDER: u32 = 0xdce5ef;
-pub(crate) const SURFACE: u32 = 0xf3f7fc;
+pub(crate) const PRIMARY: u32 = 0x0037b0;
+pub(crate) const ACCENT: u32 = 0x1d4ed8;
+pub(crate) const TINT: u32 = 0xe8eeff;
+pub(crate) const TEXT: u32 = 0x161822;
+pub(crate) const MUTED: u32 = 0x4b5063;
+pub(crate) const BORDER: u32 = 0xe2e4ec;
+pub(crate) const SURFACE: u32 = 0xf8f9fc;
+pub(crate) const SUBTLE: u32 = 0xf1f3f8;
+pub(crate) const CANVAS: u32 = 0xf4f6fa;
+pub(crate) const SUCCESS: u32 = 0x047857;
+pub(crate) const WARNING: u32 = 0xb45309;
+pub(crate) const ERROR: u32 = 0xba1a1a;
+pub(crate) const RAIL: f32 = 56.;
+const NAV_WIDTH: f32 = 200.;
 
-pub(crate) fn sidebar_width(width: Pixels) -> Pixels {
-    // Keep enough space for the canvas when both designer panels are docked.
-    if width < px(1120.) {
-        px(56.)
+fn sidebar_width(width: Pixels, editing: bool, expanded: bool) -> Pixels {
+    if width < px(1000.) || editing && (!expanded || width < px(1120.)) {
+        px(RAIL)
     } else {
-        px(188.)
+        px(NAV_WIDTH)
     }
+}
+
+pub(crate) fn status_bar() -> Div {
+    div()
+        .h(px(28.))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .bg(rgb(0xffffff))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .overflow_hidden()
+}
+
+pub(crate) fn canvas_grid() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            // Decoration stays in screen space, outside the rendered label.
+            for y in (8..f32::from(bounds.size.height) as usize).step_by(16) {
+                for x in (8..f32::from(bounds.size.width) as usize).step_by(16) {
+                    let origin = bounds.origin + point(px(x as f32), px(y as f32));
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(px(2.), px(2.))),
+                        rgb(0xc7d2e6),
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,10 +122,18 @@ enum Page {
     Setup,
     Settings,
     Updates,
+    Engine,
     Jobs,
 }
 
 impl Page {
+    fn is_settings(self) -> bool {
+        matches!(
+            self,
+            Self::Setup | Self::Settings | Self::Updates | Self::Engine
+        )
+    }
+
     fn title(self, language: Language) -> &'static str {
         match self {
             Self::Studio => language.text(Text::Studio),
@@ -80,6 +141,7 @@ impl Page {
             Self::Setup => language.text(Text::Setup),
             Self::Settings => language.text(Text::Settings),
             Self::Updates => language.text(Text::SoftwareUpdate),
+            Self::Engine => language.text(Text::LabelizeEngine),
             Self::Jobs => language.text(Text::Jobs),
         }
     }
@@ -91,6 +153,7 @@ impl Page {
             Self::Setup => language.text(Text::SetupDescription),
             Self::Settings => language.text(Text::SettingsDescription),
             Self::Updates => language.text(Text::SoftwareUpdateDescription),
+            Self::Engine => language.text(Text::EngineUpdateHelp),
             Self::Jobs => language.text(Text::JobsDescription),
         }
     }
@@ -99,6 +162,7 @@ impl Page {
 pub struct PrinterApp {
     studio: Entity<crate::workbench::Workbench>,
     page: Page,
+    expand_editor_nav: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
     logo: Arc<Image>,
@@ -122,7 +186,8 @@ pub struct PrinterApp {
     paths: AppPaths,
     held_preview: Option<tempfile::TempDir>,
     jobs_search: Entity<InputState>,
-    expanded_job: Option<String>,
+    recent: recent_ui::Recent,
+    job_view: jobs_ui::JobView,
 }
 
 /// A shared scrollable confirmation keeps all affected pages and the
@@ -170,16 +235,37 @@ pub(crate) fn show_input_snapshot<T: 'static>(
     .detach();
 }
 
+enum CapturedInput<'a> {
+    Text {
+        position: labelize_printer_core::document::SourcePosition,
+        before: &'a str,
+        after: &'a str,
+    },
+    Binary(String),
+}
+
 fn input_excerpt(data: &[u8], digest: &str, offset: usize) -> Option<String> {
+    match captured_input(data, digest, offset)? {
+        CapturedInput::Text { before, after, .. } => Some(format!("{before}▏{after}")),
+        CapturedInput::Binary(hex) => Some(hex),
+    }
+}
+
+// One verification path for the editor dialog and the job detail panel.
+fn captured_input<'a>(data: &'a [u8], digest: &str, offset: usize) -> Option<CapturedInput<'a>> {
     use labelize_printer_core::{document::SourcePosition, engine::protocol::JobReportV2};
     if offset > data.len() || JobReportV2::input_digest(data) != digest {
         return None;
     }
-    if SourcePosition::at(data, offset).is_some() {
+    if let Some(position) = SourcePosition::at(data, offset) {
         let s = std::str::from_utf8(data).ok()?;
         let start = s.ceil_char_boundary(offset.saturating_sub(320));
         let end = s.floor_char_boundary((offset + 320).min(s.len()));
-        return Some(format!("{}▏{}", &s[start..offset], &s[offset..end]));
+        return Some(CapturedInput::Text {
+            position,
+            before: &s[start..offset],
+            after: &s[offset..end],
+        });
     }
     let start = offset.saturating_sub(64);
     let end = (offset + 64).min(data.len());
@@ -188,7 +274,7 @@ fn input_excerpt(data: &[u8], digest: &str, offset: usize) -> Option<String> {
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>();
     bytes.insert(offset - start, "▏".into());
-    Some(bytes.join(" "))
+    Some(CapturedInput::Binary(bytes.join(" ")))
 }
 
 fn review_body(detail: String, height: Pixels, scroll: &ScrollHandle) -> impl IntoElement {
@@ -301,20 +387,68 @@ impl PrinterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let worker = worker::spawn(paths.clone());
+        Self::with_worker(paths, font, preferences, worker, window, cx)
+    }
+
+    fn with_worker(
+        paths: AppPaths,
+        font: Font,
+        preferences: Preferences,
+        (commands, events): (mpsc::Sender<Work>, async_channel::Receiver<Event>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let jobs_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(preferences.language.text(Text::FilterJobs))
         });
-        cx.observe(&jobs_search, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(
+            &jobs_search,
+            |s, _, e: &gpui_component::input::InputEvent, cx| {
+                if matches!(e, gpui_component::input::InputEvent::Change) {
+                    s.job_view.select(None);
+                    s.scroll.set_offset(Point::default());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let preferences_path = paths.root.join("desktop.json");
         let draft = Settings::default();
         let output_dir = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(draft.output_dir.to_string_lossy().into_owned())
         });
+        cx.subscribe(
+            &output_dir,
+            |_, _, event: &gpui_component::input::InputEvent, cx| {
+                use gpui_component::input::InputEvent;
+                if matches!(
+                    event,
+                    InputEvent::Focus | InputEvent::Blur | InputEvent::Change
+                ) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let width =
             cx.new(|cx| InputState::new(window, cx).default_value(draft.width_mm.to_string()));
         let height =
             cx.new(|cx| InputState::new(window, cx).default_value(draft.height_mm.to_string()));
+        for input in [&width, &height] {
+            cx.subscribe(
+                input,
+                |app, _, event: &gpui_component::input::InputEvent, cx| {
+                    if app.page.is_settings()
+                        && matches!(event, gpui_component::input::InputEvent::Change)
+                    {
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
+        }
         #[cfg(windows)]
         let driver = {
             let state = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx));
@@ -335,9 +469,18 @@ impl PrinterApp {
         });
         // Root owns frame invalidation. Avoid extra immediate window refreshes
         // at every ancestor of a document notification.
-        cx.observe(&studio, |s, _, cx| {
+        cx.observe_in(&studio, window, |s, _, w, cx| {
+            if s.page == Page::Recent {
+                s.sync_recent(w, cx);
+            }
             if matches!(s.page, Page::Studio | Page::Recent) {
                 cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |s, w, cx| {
+            if s.page == Page::Recent {
+                s.sync_recent(w, cx);
             }
         })
         .detach();
@@ -353,7 +496,6 @@ impl PrinterApp {
             }
         })
         .detach();
-        let (commands, events) = worker::spawn(paths.clone());
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if cx
@@ -370,6 +512,7 @@ impl PrinterApp {
         Self {
             studio,
             page: Page::Studio,
+            expand_editor_nav: false,
             focus,
             scroll: ScrollHandle::default(),
             logo: branding::logo(),
@@ -393,7 +536,8 @@ impl PrinterApp {
             paths,
             held_preview: None,
             jobs_search,
-            expanded_job: None,
+            recent: Default::default(),
+            job_view: Default::default(),
         }
     }
 
@@ -432,6 +576,7 @@ impl PrinterApp {
                     studio.set_language(language, cx);
                     cx.notify();
                 });
+                self.focus.focus(window);
                 window.refresh();
             }
             Err(error) => {
@@ -482,6 +627,7 @@ impl PrinterApp {
                         .map(|snapshot| {
                             self.apply_snapshot(snapshot, updates_settings, window, cx);
                             if activity == Activity::Test {
+                                self.job_view.select(None);
                                 self.change_page(Page::Jobs, window, cx);
                             }
                             match activity {
@@ -576,13 +722,28 @@ impl PrinterApp {
             });
             self.sync_driver_resolution();
         }
+        if self.snapshot.as_ref().is_some_and(|old| {
+            (old.job_filter, old.job_offset) != (snapshot.job_filter, snapshot.job_offset)
+        }) {
+            self.job_view.select(None);
+        }
+        self.job_view.reconcile(&snapshot);
+        let refresh_recent = self.page == Page::Recent
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|prev| prev.settings != snapshot.settings);
         self.snapshot = Some(snapshot);
         self.connection_error = None;
+        if refresh_recent {
+            self.refresh_recent(window, cx);
+        }
     }
 
     fn change_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            self.sync_recent(window, cx);
             self.studio
                 .update(cx, |s, cx| s.set_visible(page == Page::Studio, window, cx));
             self.focus.focus(window);
@@ -836,89 +997,131 @@ impl PrinterApp {
         }
     }
 
-    fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = width == px(56.);
-        let current_language = self.preferences.language;
+    fn sidebar(&self, width: Pixels, can_expand: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = width == px(RAIL);
+        let language = self.preferences.language;
         let app = cx.weak_entity();
+        let held = self.snapshot.as_ref().map_or(0, |s| s.held_count);
         let mut nav = div()
+            .debug_selector(|| "navigation".into())
             .w(width)
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .p_2()
+            .px_2()
             .gap_1()
+            .pb_2()
             .bg(rgb(0xffffff))
             .border_r_1()
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .h(px(if compact { 48. } else { 68. }))
+                    .h(px(48.))
+                    .mb_1()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
                     .when(compact, |d| d.justify_center())
-                    .child(img(self.logo.clone()).size(px(32.)).flex_shrink_0())
+                    .child(img(self.logo.clone()).size(px(24.)).flex_shrink_0())
                     .when(!compact, |d| {
                         d.child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Labelize Studio"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(MUTED))
-                                        .child(self.text(Text::WorkspaceTagline)),
-                                ),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(branding::DISPLAY)
+                                .child("Labelize Studio"),
                         )
                     }),
             );
         for (index, page, icon) in [
-            (0, Page::Studio, IconName::LayoutDashboard),
-            (1, Page::Recent, IconName::FolderOpen),
-            (2, Page::Jobs, IconName::Inbox),
+            (0, Page::Studio, Icon::new(IconName::LayoutDashboard)),
+            (1, Page::Recent, Icon::new(Glyph::History)),
+            (2, Page::Jobs, Icon::new(Glyph::Jobs)),
         ] {
+            let title = page.title(language);
+            let needs_attention = page == Page::Jobs && held > 0;
             nav = nav.child(
-                nav_button(("nav", index as usize), compact, self.page == page)
-                    .icon(icon)
-                    .tooltip(page.title(self.preferences.language))
-                    .when(!compact, |b| b.label(page.title(self.preferences.language)))
-                    .on_click(cx.listener(move |app, _, w, cx| app.change_page(page, w, cx))),
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        nav_button(("nav", index as usize), compact, self.page == page, title)
+                            .debug_selector(move || format!("nav-{index}"))
+                            .tooltip(if needs_attention {
+                                format!("{} · {} ({held})", title, self.text(Text::HeldJobs))
+                            } else {
+                                title.to_owned()
+                            })
+                            .icon(icon)
+                            .on_click(cx.listener(move |s, _, w, cx| s.change_page(page, w, cx))),
+                    )
+                    .when(needs_attention && !compact, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "pending-count".into())
+                                .absolute()
+                                .right_2()
+                                .top(px(6.))
+                                .h(px(20.))
+                                .min_w(px(20.))
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_family(branding::MONO)
+                                .rounded_sm()
+                                .bg(rgb(0xfffbeb))
+                                .text_color(rgb(WARNING))
+                                .child(held.to_string()),
+                        )
+                    })
+                    .when(needs_attention && compact, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right_1()
+                                .top_1()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(rgb(WARNING)),
+                        )
+                    }),
             );
         }
-        nav = nav.child(div().flex_1());
-        let ready = self.printer_ready();
-        let status = self.text(if ready {
-            Text::PrinterReady
-        } else if self.printer_enabled() {
-            Text::PrinterNotReady
-        } else {
-            Text::PrinterOff
-        });
-        nav = nav
-            .child(
-                nav_button("printer-status", compact, false)
-                    .tooltip(format!("{} · {}", self.text(Text::SystemPrinter), status))
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(if ready {
-                        0x1ba57d
+        nav.child(div().flex_1())
+            .when(can_expand, |d| {
+                d.child(
+                    nav_button(
+                        "toggle-navigation",
+                        compact,
+                        false,
+                        self.text(Text::CollapseNavigation),
+                    )
+                    .icon(if compact {
+                        IconName::PanelLeftOpen
                     } else {
-                        0x95a6bc
-                    })))
-                    .when(!compact, |b| {
-                        b.child(div().text_xs().text_color(rgb(MUTED)).child(status))
+                        IconName::PanelLeftClose
                     })
-                    .on_click(cx.listener(|app, _, w, cx| app.change_page(Page::Setup, w, cx))),
-            )
+                    .tooltip(self.text(if compact {
+                        Text::ExpandNavigation
+                    } else {
+                        Text::CollapseNavigation
+                    }))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.expand_editor_nav = !s.expand_editor_nav;
+                        cx.notify();
+                    })),
+                )
+            })
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(language_picker(
-                current_language,
+                language,
                 compact,
                 self.modal,
                 move |language, window, cx| {
@@ -929,14 +1132,77 @@ impl PrinterApp {
                 nav_button(
                     "nav-settings",
                     compact,
-                    matches!(self.page, Page::Setup | Page::Settings | Page::Updates),
+                    self.page.is_settings(),
+                    self.text(Text::Settings),
                 )
-                .icon(IconName::Settings2)
+                .debug_selector(|| "nav-settings".into())
+                .icon(IconName::Settings)
                 .tooltip(self.text(Text::Settings))
-                .when(!compact, |b| b.label(self.text(Text::Settings)))
-                .on_click(cx.listener(|app, _, w, cx| app.change_page(Page::Settings, w, cx))),
-            );
-        nav
+                .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Settings, w, cx))),
+            )
+    }
+
+    fn status(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let narrow = width < px(700.);
+        let ready = self.printer_ready();
+        let (label, color) = if self.connection_error.is_some() {
+            (Text::Disconnected, ERROR)
+        } else if !self.connected() {
+            (Text::Connecting, MUTED)
+        } else if ready {
+            (Text::PrinterReady, SUCCESS)
+        } else if self.printer_enabled() {
+            (Text::PrinterNotReady, WARNING)
+        } else {
+            (Text::LocalExports, SUCCESS)
+        };
+        let mut bar = status_bar();
+        if self.page == Page::Studio {
+            bar = bar.child(self.studio.read(cx).status(width < px(1020.), cx));
+        } else {
+            let language = self.preferences.language;
+            let summary = match self.page {
+                Page::Jobs => {
+                    let total = self.snapshot.as_ref().map_or(0, |s| s.job_total);
+                    if total == 1 {
+                        self.text(Text::OneJob).to_string()
+                    } else {
+                        language.format(Text::RecordCount, &[("count", &total.to_string())])
+                    }
+                }
+                Page::Recent => format!(
+                    "{} · {}",
+                    self.text(Text::RecentFiles),
+                    file_count(language, self.studio.read(cx).recent.len())
+                ),
+                Page::Settings => self.text(Text::DefaultScope).to_owned(),
+                _ => self.page.title(language).to_owned(),
+            };
+            bar = bar.child(div().flex_1().truncate().child(summary));
+        }
+        let text = self.text(label);
+        let setup = self.text(Text::SystemPrinter);
+        bar.child(
+            div()
+                .id("printer-status")
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(format!("{setup} · {text}")).build(w, cx)
+                })
+                .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                .when(
+                    width >= px(900.) && self.connected() && self.connection_error.is_none(),
+                    |d| {
+                        d.child(self.text(Text::Connected))
+                            .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
+                    },
+                )
+                .when(!narrow || self.page != Page::Studio, |d| d.child(text))
+                .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Setup, w, cx))),
+        )
     }
 
     fn refresh_button(&self, cx: &mut Context<Self>) -> Button {
@@ -950,319 +1216,6 @@ impl PrinterApp {
             })
             .disabled(self.busy())
             .on_click(cx.listener(|app, _, _, cx| app.send(Work::Refresh, cx)))
-    }
-
-    fn form(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let disabled = self.busy() || self.snapshot.is_none();
-        let format_row = [
-            ("pdf", OutputFormat::Pdf, self.text(Text::PdfFormat)),
-            ("png", OutputFormat::Png, self.text(Text::PngFormat)),
-        ]
-        .into_iter()
-        .fold(button_row(), |row, (id, format, label)| {
-            row.child(
-                choice_button(id, self.draft.format == format)
-                    .outline()
-                    .label(label)
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.draft.format = format;
-                        cx.notify();
-                    })),
-            )
-        });
-        #[cfg(windows)]
-        let fixed_resolution = self.driver_resolution();
-        #[cfg(not(windows))]
-        let fixed_resolution: Option<i32> = None;
-        let dpi_row = [(8, "203 dpi / 8 dpmm"), (12, "300 dpi / 12 dpmm")]
-            .into_iter()
-            .fold(button_row(), |row, (dpmm, label)| {
-                row.child(
-                    choice_button(("dpmm", dpmm as usize), self.draft.dpmm == dpmm)
-                        .outline()
-                        .label(label)
-                        .disabled(disabled || fixed_resolution.is_some())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.draft.dpmm = dpmm;
-                            cx.notify();
-                        })),
-                )
-            });
-        let dir = div()
-            .flex()
-            .min_w_0()
-            .gap_2()
-            .when(compact, |this| this.flex_col().items_start())
-            .when(!compact, |this| this.items_center())
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .when(!compact, |this| this.flex_1())
-                    .child(Input::new(&self.output_dir).disabled(disabled)),
-            )
-            .child(
-                Button::new("browse")
-                    .label(self.text(Text::Browse))
-                    .disabled(disabled)
-                    .on_click(cx.listener(|app, _, window, cx| app.choose_directory(window, cx))),
-            );
-        card(compact)
-            .child(section_title(self.text(Text::FilesAndLabels)))
-            .child(field(self.text(Text::OutputFormat), format_row))
-            .child(field(
-                self.text(Text::RenderMode),
-                button_row().children(
-                    [
-                        (RenderMode::Raster, Text::RasterMode),
-                        (RenderMode::Vector, Text::VectorMode),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (mode, label))| {
-                        choice_button(("default-render-mode", i), self.draft.render_mode == mode)
-                            .outline()
-                            .label(self.text(label))
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.draft.render_mode = mode;
-                                cx.notify();
-                            }))
-                    }),
-                ),
-            ))
-            .child(
-                button_row().child(
-                    choice_button("default-antialias", self.draft.antialias)
-                        .outline()
-                        .disabled(disabled)
-                        .label(self.text(if self.draft.antialias {
-                            Text::AntialiasOn
-                        } else {
-                            Text::AntialiasOff
-                        }))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.draft.antialias = !app.draft.antialias;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .when(
-                self.draft.render_mode == RenderMode::Vector
-                    && self.draft.format == OutputFormat::Png,
-                |panel| {
-                    panel.child(field(
-                        self.text(Text::PngScale),
-                        button_row().children((1..=4u32).map(|scale| {
-                            choice_button(
-                                ("default-png-scale", scale as usize),
-                                self.draft.png_scale == scale,
-                            )
-                            .outline()
-                            .label(format!("{scale}×"))
-                            .disabled(disabled)
-                            .on_click(cx.listener(
-                                move |app, _, _, cx| {
-                                    app.draft.png_scale = scale;
-                                    cx.notify();
-                                },
-                            ))
-                        })),
-                    ))
-                },
-            )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(self.text(
-                if self.draft.render_mode == RenderMode::Vector {
-                    Text::VectorDescription
-                } else {
-                    Text::AntialiasDescription
-                },
-            )))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.text(Text::RenderDefaultsDescription)),
-            )
-            .child(field(self.text(Text::OutputFolder), dir))
-            .child(field(
-                self.text(Text::LabelSize),
-                button_row()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .child(Input::new(&self.width).disabled(disabled)),
-                    )
-                    .child("×")
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .child(Input::new(&self.height).disabled(disabled)),
-                    ),
-            ))
-            .child(field(self.text(Text::ZplResolution), dpi_row))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(if fixed_resolution.is_some() {
-                        self.text(Text::DriverResolution)
-                    } else {
-                        self.text(Text::MediaDescription)
-                    }),
-            )
-            .when(self.page == Page::Setup || self.printer_enabled(), |form| {
-                form.child(
-                    button_row().child(
-                        choice_button("autostart", self.draft.autostart)
-                            .outline()
-                            .label(if self.draft.autostart {
-                                self.text(Text::AutostartOn)
-                            } else {
-                                self.text(Text::AutostartOff)
-                            })
-                            .disabled(disabled)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.draft.autostart = !app.draft.autostart;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
-    }
-
-    fn setup(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let backend = if self.connected() && !self.printer_enabled() {
-            self.text(Text::LocalExports)
-        } else if self.printer_ready() {
-            self.text(Text::PrinterReady)
-        } else if self.printer_enabled() {
-            self.text(Text::PrinterNotReady)
-        } else if self.connection_error.is_some() {
-            self.text(Text::Disconnected)
-        } else {
-            self.text(Text::Connecting)
-        };
-        let queue = if self.queue_installed() {
-            self.text(Text::QueueAdded)
-        } else {
-            self.text(Text::QueueMissing)
-        };
-        #[allow(unused_mut)]
-        let mut status = card(compact)
-            .child(section_title(self.text(Text::SystemPrinter)))
-            .child(
-                button_row()
-                    .items_center()
-                    .child(badge(
-                        backend,
-                        if self.printer_ready() {
-                            0x17603d
-                        } else {
-                            MUTED
-                        },
-                    ))
-                    .child(badge(queue, MUTED))
-                    .child(self.refresh_button(cx)),
-            );
-        #[cfg(windows)]
-        {
-            let no_drivers = self
-                .snapshot
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.platform.windows_drivers.is_empty());
-            if no_drivers {
-                status = status
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(self.text(Text::InstallDriver)),
-                    )
-                    .child(
-                        button_row().child(
-                            Button::new("download-driver")
-                                .label(self.text(Text::DownloadDriver))
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    if let Err(error) = open::that_detached(
-                                        labelize_printer_core::platform::DRIVER_URL,
-                                    ) {
-                                        app.notice = Some(Err(Message::WithDetail(
-                                            Text::DriverDownloadError,
-                                            error.to_string(),
-                                        )));
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    );
-            } else {
-                status = status
-                    .child(field(
-                        self.text(Text::ZplDriver),
-                        Select::new(&self.driver)
-                            .placeholder(self.text(Text::SelectDriver))
-                            .w_full()
-                            .disabled(self.busy()),
-                    ))
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(
-                        if self.draft.windows_driver.is_some() && self.driver_resolution().is_none()
-                        {
-                            self.text(Text::ChooseResolution)
-                        } else {
-                            self.text(Text::DisableStatusCheck)
-                        },
-                    ));
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .min_w_0()
-            .child(status)
-            .child(self.form(compact, cx))
-    }
-
-    fn settings(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .min_w_0()
-            .child(self.form(compact, cx))
-            .when(!self.printer_enabled(), |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child(self.text(Text::LocalExportHint)),
-                )
-            })
-            .when(self.printer_enabled(), |this| {
-                this.child(
-                    card(compact)
-                        .child(section_title(self.text(Text::SystemQueue)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(self.text(Text::BackgroundPrinting)),
-                        )
-                        .child(
-                            button_row().child(
-                                Button::new("remove-queue")
-                                    .label(self.text(Text::RemovePrinter))
-                                    .disabled(self.busy() || !self.connected())
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.confirm_remove(window, cx)
-                                    })),
-                            ),
-                        ),
-                )
-            })
     }
 
     fn open_job_report(
@@ -1440,689 +1393,244 @@ impl PrinterApp {
         .detach();
         cx.notify();
     }
-
-    fn jobs(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let jobs = self
-            .snapshot
-            .as_ref()
-            .map_or(&[][..], |snapshot| snapshot.jobs.as_slice());
-        let (selected, offset, total, held) = self
-            .snapshot
-            .as_ref()
-            .map(|s| (s.job_filter, s.job_offset, s.job_total, s.held_count))
-            .unwrap_or_default();
-        let mut list = div().min_w_0().flex().flex_col().gap_3().child(
-            button_row().child(
-                Button::new("test-job")
-                    .primary()
-                    .label(if self.activity == Some(Activity::Test) {
-                        self.text(Text::Submitting)
-                    } else {
-                        self.text(Text::TestZpl)
-                    })
-                    .disabled(self.busy() || !self.connected())
-                    .on_click(cx.listener(|app, _, _, cx| app.send(Work::Test(None), cx))),
-            ),
-        );
-        list = list.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(220.)).child(Input::new(&self.jobs_search)))
-                .children(
-                    [
-                        (JobFilter::All, self.text(Text::All).to_string()),
-                        (JobFilter::Active, self.text(Text::InProgress).to_string()),
-                        (
-                            JobFilter::Held,
-                            format!("{} · {held}", self.text(Text::HeldJobs)),
-                        ),
-                        (JobFilter::Saved, self.text(Text::Saved).to_string()),
-                        (JobFilter::Failed, self.text(Text::Failed).to_string()),
-                    ]
-                    .into_iter()
-                    .map(|(filter, label)| {
-                        choice_button(("jobs-filter", filter as usize), selected == filter)
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.send(Work::Browse(filter, 0), cx);
-                                cx.notify();
-                            }))
-                    }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(self.text(Text::SearchThisPage)),
-                ),
-        );
-        if total > jobs.len() {
-            let end = offset + jobs.len();
-            list = list.child(
-                button_row()
-                    .child(
-                        Button::new("newer-jobs")
-                            .small()
-                            .label(self.text(Text::NewerJobs))
-                            .disabled(offset == 0 || self.busy())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.send(Work::Browse(selected, offset.saturating_sub(100)), cx)
-                            })),
-                    )
-                    .child(self.preferences.language.format(
-                        Text::JobPageRange,
-                        &[
-                            ("first", &(offset + 1).to_string()),
-                            ("last", &end.to_string()),
-                            ("total", &total.to_string()),
-                        ],
-                    ))
-                    .child(
-                        Button::new("older-jobs")
-                            .small()
-                            .label(self.text(Text::OlderJobs))
-                            .disabled(end >= total || self.busy())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.send(Work::Browse(selected, end), cx)
-                            })),
-                    ),
-            );
-        }
-        if jobs.is_empty() && selected != JobFilter::All {
-            list = list.child(self.text(Text::NoMatchingJobs));
-        } else if jobs.is_empty() {
-            list = list.child(
-                card(compact)
-                    .child(section_title(self.text(Text::NoJobs)))
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child(if self.queue_installed() {
-                                self.text(Text::PrintFirstJob)
-                            } else {
-                                self.text(Text::SetupFirstJob)
-                            }),
-                    ),
-            );
-        }
-        let query = self.jobs_search.read(cx).value().to_lowercase();
-        let mut shown = 0;
-        for job in jobs {
-            if !job.title.to_lowercase().contains(&query) && !job.id.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            shown += 1;
-            let (label, color) = match job.state {
-                JobState::Receiving => (self.text(Text::Receiving), MUTED),
-                JobState::Queued => (self.text(Text::Queued), MUTED),
-                JobState::Processing => (self.text(Text::Processing), ACCENT),
-                JobState::Committing => (self.text(Text::Committing), ACCENT),
-                JobState::Held => (
-                    self.text(match job.lifecycle.hold {
-                        Some(labelize_printer_core::HoldReason::Approval) => Text::AwaitingApproval,
-                        Some(labelize_printer_core::HoldReason::VerifyDelivery) => {
-                            Text::VerifyDelivery
-                        }
-                        _ => Text::JobPaused,
-                    }),
-                    0x995b08,
-                ),
-                JobState::Cancelled => (self.text(Text::JobCancelled), MUTED),
-                JobState::Saved => (self.text(Text::Saved), 0x17603d),
-                JobState::Failed => (self.text(Text::Failed), 0xa22a34),
-            };
-            let source = if job.source == "test" {
-                self.text(Text::TestSource)
-            } else {
-                match &job.input {
-                    PrintJobInput::Zpl { .. } => "ZPL",
-                    PrintJobInput::LabelFile {
-                        language: DocumentKind::Design,
-                        ..
-                    } => self.text(Text::DesignSource),
-                    PrintJobInput::LabelFile { language, .. } => language.name(),
-                    PrintJobInput::RasterPages { .. } => self.text(Text::SystemPrint),
-                }
-            };
-            let time = chrono::DateTime::parse_from_rfc3339(&job.created_at)
-                .map(|time| {
-                    time.with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_else(|_| job.created_at.clone());
-            let detail = if job.page_count == 0 {
-                format!("{time} · {source}")
-            } else {
-                format!(
-                    "{time} · {source} · {}",
-                    self.preferences.language.page_count(job.page_count)
-                )
-            };
-            let mut row = card(true)
-                .p_3()
-                .id(SharedString::from(job.id.clone()))
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(job.title.clone()),
-                        )
-                        .child(badge(label, color)),
-                )
-                .child(div().text_sm().text_color(rgb(MUTED)).child(detail));
-            if self.expanded_job.as_deref() == Some(&job.id) {
-                row = row.child(
-                    div().text_xs().text_color(rgb(MUTED)).child(
-                        self.preferences
-                            .language
-                            .format(Text::JobId, &[("id", &job.id)]),
-                    ),
-                );
-                if let Some(intent) = &job.lifecycle.intent {
-                    row = row.child(div().text_xs().child(format!(
-                        "{} · {}",
-                        job.updated_at,
-                        self.preferences.language.format(
-                            Text::JobAttemptEvidence,
-                            &[
-                                ("attempt", &job.attempts.to_string()),
-                                ("pages", &intent.page_count.to_string()),
-                                ("count", &intent.file_count.to_string())
-                            ]
-                        )
-                    )));
-                    if job.state == JobState::Held {
-                        let files = (0..intent.file_count.min(labelize_printer_core::MAX_PAGES))
-                            .filter_map(|i| job.file_name(i).ok())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        row = row
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .id("expected-files")
-                                    .max_h(px(160.))
-                                    .overflow_y_scroll()
-                                    .child(files),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(intent.receipt_sha256.clone()),
-                            );
-                    }
-                }
-                for record in &job.lifecycle.decisions {
-                    let action = match record.decision {
-                        Decision::Approve => record
-                            .confirmation
-                            .as_ref()
-                            .map_or(Text::AcceptWarning, |c| review_labels(c.consent).1),
-                        Decision::Cancel => Text::CancelJob,
-                        Decision::RetryCurrent => Text::UseCurrentEngine,
-                        Decision::ResumeOriginal => Text::ResumeOriginal,
-                        Decision::ConfirmDelivered => Text::MarkDelivered,
-                        Decision::Reissue => Text::ReissueJob,
-                    };
-                    row = row.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{} · {}",
-                        record.at,
-                        self.text(action)
-                    )));
-                }
-                for file in &job.output_files {
-                    row = row.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(file.to_string_lossy().into_owned()),
-                    );
-                }
-            }
-            if let Some(problem) = &job.lifecycle.problem {
-                let language = self.preferences.language;
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(color))
-                        .child(language.job_problem(problem, false)),
-                );
-            } else if let Some(error) = &job.error {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(color))
-                        .child(self.preferences.language.diagnostic(error)),
-                );
-            }
-            let details_id = job.id.clone();
-            let mut controls = button_row().child(
-                Button::new("job-details")
-                    .small()
-                    .ghost()
-                    .label(self.text(Text::Details))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.expanded_job = if s.expanded_job.as_ref() == Some(&details_id) {
-                            None
-                        } else {
-                            Some(details_id.clone())
-                        };
-                        cx.notify();
-                    })),
-            );
-            if let Some(problem) = &job.lifecycle.problem {
-                let language = self.preferences.language;
-                if let Some(range) = &problem.failure.bytes {
-                    let offset = range.start;
-                    let original = job.clone();
-                    let digest = problem.input_sha256.clone();
-                    controls = controls.child(
-                        Button::new("inspect-job-snapshot")
-                            .label(self.text(Text::JobSourceSnapshot))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let paths = app.paths.clone();
-                                let original = original.clone();
-                                show_input_snapshot(
-                                    move || {
-                                        let (path, _) = original
-                                            .label_input(&paths)?
-                                            .ok_or_else(|| anyhow::anyhow!("Missing job input"))?;
-                                        labelize_printer_core::document::read_input(&path)
-                                    },
-                                    digest.clone(),
-                                    offset,
-                                    language,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-            }
-            if let Some(reference) = job.lifecycle.report.as_ref().filter(|r| {
-                r.summary.affected_pages > 0 || r.required_consent() != Consent::NoWarnings
-            }) {
-                let color = if reference.required_consent().high_risk() {
-                    0xa22a34
-                } else if reference.required_consent() == Consent::Warnings {
-                    0x734103
-                } else {
-                    ACCENT
-                };
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(color))
-                        .child(self.preferences.language.report_summary(reference)),
-                );
-                let selected = job.clone();
-                controls = controls.child(
-                    Button::new("report-details")
-                        .label(self.text(Text::ReportDetails))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.open_job_report(&selected, false, w, cx)
-                        })),
-                );
-            }
-            if let Some(file) = job.output_files.first() {
-                let file = file.clone();
-                if let Some(folder) = file.parent().map(Path::to_path_buf) {
-                    controls = controls.child(
-                        Button::new("folder")
-                            .label(self.text(Text::OpenFolder))
-                            .on_click(cx.listener(move |app, _, _, cx| app.open_path(&folder, cx))),
-                    );
-                }
-                controls = controls.child(
-                    Button::new("open")
-                        .label(if job.output_files.len() > 1 {
-                            self.text(Text::OpenFirstPage)
-                        } else {
-                            self.text(Text::OpenFile)
-                        })
-                        .on_click(cx.listener(move |app, _, _, cx| app.open_path(&file, cx))),
-                );
-            }
-            if job.state == JobState::Held {
-                let key = job.lifecycle.hold;
-                let actions = match key {
-                    Some(HoldReason::Dependency) => Some([
-                        (Decision::ResumeOriginal, Text::ResumeOriginal),
-                        (Decision::RetryCurrent, Text::UseCurrentEngine),
-                    ]),
-                    Some(HoldReason::VerifyDelivery) => Some([
-                        (Decision::ConfirmDelivered, Text::MarkDelivered),
-                        (Decision::Reissue, Text::ReissueJob),
-                    ]),
-                    _ => None,
-                };
-                if let Some(actions) = actions {
-                    if key == Some(HoldReason::VerifyDelivery) {
-                        row = row.child(
-                            div()
-                                .text_sm()
-                                .child(self.text(Text::MissingDeliveryEvidence)),
-                        );
-                    }
-                    if let Some(engine) = &job.engine {
-                        row = row.child(div().text_xs().child(engine.package_id()));
-                    }
-                    if let Ok(path) = job.destination() {
-                        row = row.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(path.to_string_lossy().into_owned()),
-                        );
-                    }
-                    let parent = job.settings.output_dir.clone();
-                    controls = controls.child(
-                        Button::new("inspect-destination")
-                            .small()
-                            .label(self.text(Text::OpenFolder))
-                            .on_click(cx.listener(move |s, _, _, cx| s.open_path(&parent, cx))),
-                    );
-                    for (index, (decision, label)) in actions.into_iter().enumerate() {
-                        if decision == Decision::ResumeOriginal && job.needs_fresh_review() {
-                            continue;
-                        }
-                        let held = job.clone();
-                        controls = controls.child(
-                            Button::new(("resolve", index))
-                                .label(self.text(label))
-                                .disabled(self.busy())
-                                .on_click(cx.listener(move |s, _, window, cx| {
-                                    s.confirm_job(&held, decision, window, cx)
-                                })),
-                        );
-                    }
-                }
-                if key == Some(HoldReason::Approval) {
-                    if !job.lifecycle.warnings.is_empty() {
-                        row = row.child(
-                            div().text_xs().text_color(rgb(0x734103)).child(
-                                self.preferences
-                                    .language
-                                    .print_warnings(&job.lifecycle.warnings),
-                            ),
-                        );
-                    }
-                    let (label, action) = if job.needs_fresh_review() {
-                        row = row.child(div().text_xs().child(self.text(Text::LegacyReview)));
-                        (Text::UseCurrentEngine, Decision::RetryCurrent)
-                    } else {
-                        (
-                            job.lifecycle
-                                .report
-                                .as_ref()
-                                .map_or(Text::AcceptWarning, |r| {
-                                    review_labels(r.required_consent()).1
-                                }),
-                            Decision::Approve,
-                        )
-                    };
-                    let preview = job.clone();
-                    let approve = job.clone();
-                    controls = controls
-                        .child(
-                            Button::new("preview-held")
-                                .label(self.text(Text::RefreshJobPreview))
-                                .disabled(self.busy())
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.preview_held_job(preview.clone(), cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("accept-approximation")
-                                .primary()
-                                .label(self.text(label))
-                                .disabled(self.busy())
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.confirm_job(&approve, action, w, cx)
-                                })),
-                        );
-                }
-                if matches!(key, Some(HoldReason::Approval | HoldReason::Dependency)) {
-                    let cancel = job.clone();
-                    controls = controls.child(
-                        Button::new("cancel-job")
-                            .label(self.text(Text::CancelJob))
-                            .disabled(self.busy())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.confirm_job(&cancel, Decision::Cancel, w, cx)
-                            })),
-                    );
-                }
-            }
-            if job.state == JobState::Failed && job.transport_complete {
-                let id = job.id.clone();
-                controls = controls.child(
-                    Button::new("retry")
-                        .label(self.text(Text::Retry))
-                        .disabled(self.busy() || !self.connected())
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.send(Work::Retry(id.clone()), cx)),
-                        ),
-                );
-            }
-            list = list.child(row.child(controls));
-        }
-        if shown == 0 && !jobs.is_empty() {
-            list = list.child(
-                div()
-                    .p_6()
-                    .text_color(rgb(MUTED))
-                    .child(self.text(Text::NoMatchingJobs)),
-            );
-        }
-        list
-    }
-
-    fn footer(&self, padding: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        let disabled = self.busy() || !self.connected();
-        let mut actions = button_row().justify_end();
-        match self.page {
-            Page::Setup => {
-                actions = actions
-                    .child(
-                        Button::new("test-setup")
-                            .label(if self.activity == Some(Activity::Test) {
-                                self.text(Text::Submitting)
-                            } else {
-                                self.text(Text::SaveAndTest)
-                            })
-                            .disabled(disabled)
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.submit_form(Activity::Test, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("install")
-                            .primary()
-                            .label(if self.activity == Some(Activity::Install) {
-                                self.text(Text::Configuring)
-                            } else if self.printer_enabled() {
-                                self.text(Text::RepairPrinter)
-                            } else {
-                                self.text(Text::AddPrinter)
-                            })
-                            .disabled(!self.can_install())
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.submit_form(Activity::Install, cx)),
-                            ),
-                    );
-            }
-            Page::Settings => {
-                actions = actions
-                    .child(
-                        Button::new("open-output")
-                            .label(self.text(Text::OpenOutputFolder))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let path = PathBuf::from(app.output_dir.read(cx).value().as_str());
-                                app.open_path(&path, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label(if self.activity == Some(Activity::Save) {
-                                self.text(Text::Saving)
-                            } else {
-                                self.text(Text::SaveSettings)
-                            })
-                            .disabled(disabled)
-                            .on_click(
-                                cx.listener(|app, _, _, cx| app.submit_form(Activity::Save, cx)),
-                            ),
-                    );
-            }
-            Page::Studio | Page::Recent | Page::Jobs | Page::Updates => {}
-        }
-        div()
-            .flex()
-            .justify_center()
-            .flex_shrink_0()
-            .bg(rgb(0xffffff))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(if self.page == Page::Studio {
-                        1240.
-                    } else {
-                        900.
-                    }))
-                    .px(padding)
-                    .py_3()
-                    .child(actions),
-            )
-    }
 }
 
-pub(crate) fn file_icon(path: &Path) -> IconName {
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-    {
-        IconName::Frame
+pub(crate) fn file_count(language: Language, count: usize) -> String {
+    if count == 1 {
+        language.text(Text::OneFile).to_string()
     } else {
-        IconName::File
+        language.format(Text::FileCount, &[("count", &count.to_string())])
     }
 }
 
-pub(crate) fn recent_list<T: 'static>(
-    files: &[PathBuf],
-    language: Language,
-    cx: &Context<T>,
-    open: impl Fn(&mut T, PathBuf, &mut Window, &mut Context<T>) + Clone + 'static,
-) -> AnyElement {
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .p_1()
-        .rounded_lg()
-        .bg(rgb(0xffffff))
-        .border_1()
-        .border_color(rgb(BORDER));
-    if files.is_empty() {
-        list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .p_5()
-                .text_sm()
-                .child(Icon::new(IconName::Inbox).size(px(18.)))
-                .text_color(rgb(MUTED))
-                .child(language.text(Text::RecentEmptyHint)),
-        );
+// Prefer whole trailing components. Keep the suffix of an oversized
+// filename, including its extension. Commands and tooltips use the full path.
+pub(crate) fn path_label(path: &Path, limit: usize) -> String {
+    let label = path.to_string_lossy();
+    let length = label.chars().count();
+    if length <= limit {
+        return label.into_owned();
     }
-    for (i, path) in files.iter().cloned().enumerate() {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let open = open.clone();
-        let full_path = SharedString::from(path.to_string_lossy().into_owned());
-        list = list.child(
+    if limit == 0 {
+        return String::new();
+    }
+    let mut components = path.components();
+    while components.next().is_some() {
+        let rest = components.as_path();
+        if rest.as_os_str().is_empty() {
+            break;
+        }
+        if rest.to_string_lossy().chars().count() + 2 <= limit {
+            return Path::new("…").join(rest).to_string_lossy().into_owned();
+        }
+    }
+    let tail = label.chars().skip(length - limit + 1);
+    std::iter::once('…').chain(tail).collect()
+}
+
+pub(crate) enum FileRow {
+    Start,
+    Browse { selected: bool },
+}
+
+fn opened_at(language: Language, opened: i64, today: chrono::NaiveDate) -> Option<String> {
+    let local = chrono::DateTime::from_timestamp(opened, 0)?.with_timezone(&chrono::Local);
+    let day = match (today - local.date_naive()).num_days() {
+        0 => language.text(Text::Today).to_owned(),
+        1 => language.text(Text::Yesterday).to_owned(),
+        _ => local.format("%m-%d").to_string(),
+    };
+    Some(format!("{day} {}", local.format("%H:%M")))
+}
+
+pub(crate) fn file_row(
+    index: usize,
+    path: &Path,
+    language: Language,
+    info: Option<&labelize_printer::session::RecentInfo>,
+    mode: FileRow,
+    show_time: bool,
+) -> Stateful<Div> {
+    let start = matches!(mode, FileRow::Start);
+    let selected = matches!(mode, FileRow::Browse { selected: true });
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let full_path = path.to_string_lossy().into_owned();
+    let folder = path_label(path.parent().unwrap_or(path), if start { 46 } else { 32 });
+    let format = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let design = info.map_or(format == "JSON", |i| i.kind == DocumentKind::Design);
+    let kind = if design {
+        language.text(Text::DesignSource).to_owned()
+    } else if start && !format.is_empty() && format.len() <= 5 {
+        format
+    } else {
+        language.text(Text::PrintCommands).to_owned()
+    };
+    let time = info
+        .filter(|_| show_time)
+        .and_then(|i| opened_at(language, i.opened, chrono::Local::now().date_naive()));
+    let mut tooltip = full_path;
+    let media = info.and_then(|i| i.preview).map(|m| {
+        let dimensions = format!(
+            "{} × {} mm",
+            crate::studio::number(m.width_mm),
+            crate::studio::number(m.height_mm)
+        );
+        let details = format!(
+            "{dimensions} · {} · {} dpmm",
+            language.page_count(m.pages),
+            m.dpmm
+        );
+        tooltip.push_str(&format!(
+            "\n{} · {details}",
+            language.text(Text::LastPreview)
+        ));
+        if start {
+            details
+        } else {
+            dimensions
+        }
+    });
+    let icon = Icon::new(if design { Glyph::Design } else { Glyph::Code });
+    let badge = div()
+        .text_xs()
+        .px_1()
+        .rounded_sm()
+        .flex_shrink_0()
+        .bg(rgb(if design || selected { TINT } else { SUBTLE }))
+        .text_color(rgb(if design || selected { PRIMARY } else { MUTED }))
+        .child(kind);
+    div()
+        .id(("recent", index))
+        .debug_selector(move || format!("recent-{index}"))
+        .px(if start { px(16.) } else { px(12.) })
+        .py_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(if selected { 0xf2f5ff } else { 0xffffff }))
+        .relative()
+        .when(selected, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(rgb(ACCENT)),
+            )
+        })
+        .hover(|d| d.bg(rgb(TINT)))
+        .when(start, |d| {
+            d.child(
+                div()
+                    .size(px(32.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(rgb(if design { TINT } else { SUBTLE }))
+                    .child(
+                        Icon::new(if design {
+                            Glyph::Design
+                        } else {
+                            Glyph::Document
+                        })
+                        .size(px(16.))
+                        .text_color(rgb(ACCENT)),
+                    ),
+            )
+        })
+        .child(
             div()
-                .id(("recent", i))
-                .rounded_md()
-                .px_3()
-                .py_2()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(TINT)))
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
-                        .size(px(34.))
                         .flex()
-                        .flex_shrink_0()
                         .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .bg(rgb(TINT))
-                        .child(
-                            Icon::new(file_icon(&path))
-                                .size(px(17.))
-                                .text_color(rgb(ACCENT)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .gap_2()
                         .min_w_0()
+                        .when(!start, |d| {
+                            d.child(icon.size(px(15.)).text_color(rgb(ACCENT)))
+                        })
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(13.))
+                                .font_family(branding::MONO)
+                                .min_w_0()
                                 .truncate()
                                 .child(name),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .truncate()
-                                .child(full_path.clone()),
-                        ),
+                        .when(!start, |d| d.child(div().flex_1()))
+                        .when(start || show_time, |d| d.child(badge)),
                 )
-                .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(full_path.clone())
-                        .max_w(px(400.))
-                        .build(w, cx)
-                })
-                .child(Icon::new(IconName::ChevronRight).text_color(rgb(MUTED)))
-                .on_click(cx.listener(move |s, _, w, cx| open(s, path.clone(), w, cx))),
-        );
-    }
-    list.into_any_element()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .w_full()
+                        .child(div().min_w_0().flex_1().truncate().child(folder))
+                        .when_some(media.filter(|_| show_time), |d, text| {
+                            d.child(
+                                div()
+                                    .font_family(branding::MONO)
+                                    .text_xs()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(text),
+                            )
+                        })
+                        .when_some(time, |d, time| d.child(div().flex_shrink_0().child(time))),
+                ),
+        )
+        .tooltip(move |w, cx| {
+            gpui_component::tooltip::Tooltip::new(tooltip.clone())
+                .max_w(px(480.))
+                .build(w, cx)
+        })
 }
 
 fn button_row() -> Div {
     div().flex().flex_wrap().min_w_0().gap_2()
+}
+
+fn scroll_area(id: &'static str, handle: &ScrollHandle, body: impl IntoElement) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .relative()
+        .child(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .child(body),
+        )
+        .vertical_scrollbar(handle)
 }
 
 fn card(compact: bool) -> Div {
@@ -2133,7 +1641,7 @@ fn card(compact: bool) -> Div {
         .flex_col()
         .gap_4()
         .p(if compact { px(14.) } else { px(20.) })
-        .rounded(px(12.))
+        .rounded(px(8.))
         .bg(rgb(0xffffff))
         .border_1()
         .border_color(rgb(BORDER))
@@ -2159,16 +1667,32 @@ fn choice_button(id: impl Into<ElementId>, selected: bool) -> Button {
     })
 }
 
-fn nav_button(id: impl Into<ElementId>, compact: bool, selected: bool) -> Button {
+fn nav_button(
+    id: impl Into<ElementId>,
+    compact: bool,
+    selected: bool,
+    title: &'static str,
+) -> Button {
     Button::new(id)
         .ghost()
         .w_full()
-        .h(px(36.))
+        .h(px(32.))
+        .rounded(px(6.))
         .when(compact, |b| b.px_0().justify_center())
-        .when(!compact, |b| b.px_3().justify_start())
+        .when(!compact, |b| {
+            b.px_2().justify_start().child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(relative(1.))
+                    .child(title),
+            )
+        })
+        .text_color(rgb(MUTED))
         .selected(selected)
         .when(selected, |b| {
-            b.text_color(rgb(ACCENT)).font_weight(FontWeight::SEMIBOLD)
+            b.bg(rgb(TINT))
+                .text_color(rgb(PRIMARY))
+                .font_weight(FontWeight::SEMIBOLD)
         })
 }
 
@@ -2178,10 +1702,11 @@ fn language_picker(
     disabled: bool,
     choose: impl Fn(Language, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    nav_button("switch-language", compact, false)
+    let picker = nav_button("switch-language", compact, false, current.name())
         .icon(IconName::Globe)
-        .tooltip(current.text(Text::InterfaceLanguage))
-        .when(!compact, |button| button.label(current.name()))
+        .when(compact, |b| {
+            b.tooltip(current.text(Text::InterfaceLanguage))
+        })
         .disabled(disabled)
         .dropdown_menu(move |mut menu, _, _| {
             for &language in Language::ALL {
@@ -2193,6 +1718,20 @@ fn language_picker(
                 );
             }
             menu
+        });
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(picker)
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right_2()
+                    .top_2()
+                    .text_color(rgb(MUTED))
+                    .child(Icon::new(IconName::ChevronsUpDown).size(px(16.))),
+            )
         })
 }
 
@@ -2222,10 +1761,12 @@ fn banner(text: String, error: bool) -> Div {
 
 impl Render for PrinterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_width = sidebar_width(window.viewport_size().width);
+        let width = window.viewport_size().width;
+        let editing = self.page == Page::Studio && !self.studio.read(cx).is_empty();
+        let nav_width = sidebar_width(width, editing, self.expand_editor_nav);
         let narrow = window.viewport_size().width < px(700.);
         let mut content = div().flex_1().min_w_0().min_h_0().flex().flex_col();
-        if self.page != Page::Updates
+        if !matches!(self.page, Page::Updates | Page::Engine)
             && (self.updates.offer.is_some()
                 || self.updates.engine_offer.is_some()
                 || self.updates.recovery.is_some())
@@ -2250,9 +1791,15 @@ impl Render for PrinterApp {
                             .small()
                             .ghost()
                             .label(self.text(Text::ViewUpdate))
-                            .on_click(
-                                cx.listener(|s, _, w, cx| s.change_page(Page::Updates, w, cx)),
-                            ),
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                let target =
+                                    if s.updates.offer.is_none() && s.updates.recovery.is_none() {
+                                        Page::Engine
+                                    } else {
+                                        Page::Updates
+                                    };
+                                s.change_page(target, w, cx)
+                            })),
                     ),
             );
         }
@@ -2367,113 +1914,98 @@ impl Render for PrinterApp {
                     .child(self.studio.clone()),
             );
         } else {
-            let page_content = match self.page {
-                Page::Recent => recent_list(
-                    &self.studio.read(cx).recent,
-                    self.preferences.language,
-                    cx,
-                    Self::open_document,
-                ),
-                Page::Setup => self.setup(narrow, cx).into_any_element(),
-                Page::Settings => self.settings(narrow, cx).into_any_element(),
-                Page::Updates => self.update_page(narrow, cx).into_any_element(),
-                Page::Jobs => self.jobs(narrow, cx).into_any_element(),
-                Page::Studio => unreachable!(),
+            let language = self.preferences.language;
+            let title = if self.page.is_settings() {
+                self.text(Text::Settings)
+            } else {
+                self.page.title(language)
             };
-            let mut body = div()
-                .w_full()
-                .max_w(px(1100.))
-                .min_w_0()
-                .p(if narrow { px(16.) } else { px(28.) })
+            let header = div()
                 .flex()
-                .flex_col()
-                .gap_4()
+                .flex_shrink_0()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .h(px(if window.viewport_size().height < px(500.) {
+                    36.
+                } else {
+                    48.
+                }))
+                .bg(rgb(0xffffff))
+                .border_b_1()
+                .border_color(rgb(BORDER))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.page.title(self.preferences.language)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(self.page.description(self.preferences.language)),
-                        ),
-                );
-            if matches!(self.page, Page::Setup | Page::Settings | Page::Updates) {
-                body = body.child(
-                    button_row().children(
-                        [
-                            ("settings-output-tab", Page::Settings, Text::OutputDefaults),
-                            ("settings-printer-tab", Page::Setup, Text::SystemPrinter),
-                            ("settings-update-tab", Page::Updates, Text::SoftwareUpdate),
-                        ]
-                        .into_iter()
-                        .map(|(id, page, title)| {
-                            choice_button(id, self.page == page)
-                                .ghost()
-                                .when(narrow, |b| b.small().compact())
-                                .label(self.text(title))
-                                .on_click(
-                                    cx.listener(move |s, _, w, cx| s.change_page(page, w, cx)),
-                                )
-                        }),
-                    ),
-                );
-            }
-            if let Some(notice) = &self.notice {
-                body = body.child(match notice {
-                    Ok(s) => banner(s.display(self.preferences.language), false),
-                    Err(s) => banner(s.display(self.preferences.language), true),
+                        .text_size(px(14.))
+                        .font_family(branding::DISPLAY)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .when(!narrow, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(MUTED))
+                            .child(self.page.description(language)),
+                    )
+                })
+                .when(width >= px(1120.), |d| {
+                    let hint = match self.page {
+                        Page::Recent => Text::RecentLimit,
+                        Page::Settings => Text::LocalSettings,
+                        _ => Text::LocalOnly,
+                    };
+                    d.child(div().flex_1()).child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .flex_shrink_0()
+                            .child(self.text(hint)),
+                    )
                 });
+            content = content.child(header);
+            if let Some(notice) = &self.notice {
+                content = content.child(
+                    div()
+                        .id("page-message")
+                        .max_h(px(66.))
+                        .overflow_y_scroll()
+                        .child(match notice {
+                            Ok(s) => banner(s.display(language), false),
+                            Err(s) => banner(s.display(language), true),
+                        }),
+                );
             }
             if self.connection_error.is_some() {
-                body = body
-                    .child(banner(self.text(Text::ReconnectDescription).into(), true))
-                    .child(self.refresh_button(cx));
+                content = content.child(
+                    button_row()
+                        .items_center()
+                        .bg(rgb(0xfef2f2))
+                        .px_3()
+                        .py_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .flex_1()
+                                .text_color(rgb(ERROR))
+                                .child(self.text(Text::ReconnectDescription)),
+                        )
+                        .child(self.refresh_button(cx)),
+                );
             }
-            if self.page == Page::Setup {
-                if let Some(snapshot) = &self.snapshot {
-                    for note in snapshot
-                        .platform
-                        .notes
-                        .iter()
-                        .filter(|n| !n.starts_with("Install the official ZDesigner"))
-                    {
-                        body = body.child(banner(self.preferences.language.diagnostic(note), true));
-                    }
-                }
-            }
-            content = content.child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("page-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .justify_center()
-                                    .child(body.child(page_content)),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.scroll),
-            );
-            if matches!(self.page, Page::Setup | Page::Settings) {
-                content = content.child(self.footer(px(16.), cx));
-            }
+            let available = width - nav_width;
+            content = match self.page {
+                Page::Recent => content.child(self.recent_page(available, cx)),
+                Page::Jobs => content.child(self.jobs(
+                    available,
+                    window.viewport_size().height < px(540.),
+                    cx,
+                )),
+                Page::Studio => unreachable!(),
+                _ => content.child(self.settings_page(available, cx)),
+            };
         }
         div()
             .size_full()
@@ -2483,8 +2015,8 @@ impl Render for PrinterApp {
             .flex_col()
             .bg(rgb(SURFACE))
             .font(self.font.clone())
-            .text_size(px(14.))
-            .line_height(relative(1.45))
+            .text_size(px(13.))
+            .line_height(relative(1.4))
             .text_color(rgb(TEXT))
             .key_context("LabelizePrinter")
             .track_focus(&self.focus)
@@ -2560,9 +2092,10 @@ impl Render for PrinterApp {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(self.sidebar(nav_width, cx))
+                    .child(self.sidebar(nav_width, editing && width >= px(1120.), cx))
                     .child(content),
             )
+            .child(self.status(width, cx))
             .children(Root::render_dialog_layer(window, cx))
     }
 }

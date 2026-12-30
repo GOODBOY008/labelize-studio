@@ -1,7 +1,8 @@
 use crate::{
     i18n::{Language, Message, Text},
+    icons::Glyph,
     studio_worker::{self, Preview},
-    ui::{sidebar_width, ScrollPageDown, ScrollPageUp, ACCENT, BORDER, MUTED, SURFACE, TEXT, TINT},
+    ui::{self, ScrollPageDown, ScrollPageUp, ACCENT, BORDER, MUTED, SURFACE, TEXT, TINT},
 };
 use anyhow::{ensure, Context as _, Result};
 use gpui::{prelude::*, *};
@@ -109,6 +110,7 @@ pub struct Studio {
     source_mode: bool,
     inspector_open: bool,
     layers_open: bool,
+    barcodes_open: bool,
     canvas_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     layers_scroll: ScrollHandle,
@@ -232,6 +234,7 @@ impl Studio {
             source_mode: !parameter_mode && draft.source_mode,
             inspector_open: parameter_mode && window.viewport_size().width < px(700.),
             layers_open: false,
+            barcodes_open: false,
             canvas_scroll: ScrollHandle::default(),
             inspector_scroll: ScrollHandle::default(),
             layers_scroll: ScrollHandle::default(),
@@ -263,8 +266,8 @@ impl Studio {
             self.editor.update(cx, |e, cx| e.focus(window, cx));
         }
     }
-    pub fn format(&self) -> OutputFormat {
-        self.options.format
+    pub fn kind(&self) -> DocumentKind {
+        self.kind
     }
     pub fn is_saving(&self) -> bool {
         self.saving
@@ -277,6 +280,19 @@ impl Studio {
             .as_ref()
             .filter(|preview| !self.stale && !preview.pages.is_empty())
     }
+    pub fn saved_preview_summary(&self) -> Option<session::PreviewSummary> {
+        if self.dirty || self.parameter_mode || self.loading || self.preview_error.is_some() {
+            return None;
+        }
+        let preview = self.fresh_preview().filter(|p| p.problem.is_none())?;
+        let first = preview.pages.first()?;
+        Some(session::PreviewSummary {
+            width_mm: first.width_mm,
+            height_mm: first.height_mm,
+            pages: preview.pages.len(),
+            dpmm: self.options.dpmm,
+        })
+    }
     pub fn can_export(&self) -> bool {
         (self.stale || self.preview.as_ref().is_none_or(|p| p.problem.is_none()))
             && !self.submitting
@@ -286,6 +302,8 @@ impl Studio {
     }
     pub fn snapshot(&self, cx: &App) -> Draft {
         let mut d = Draft::new(self.options.clone());
+        // New documents reset the paper policy, saved tabs retain the user's choice.
+        d.options.job_policy = self.options.job_policy;
         d.id = self.id.clone();
         d.file = self.file.clone();
         d.fingerprint = self.fingerprint.clone();
@@ -719,22 +737,9 @@ impl Studio {
         let Some(display) = self.display.take() else {
             return;
         };
-        // A window may present its previous scene again before drawing a new
-        // one. Evicting immediately leaves those sprites pointing at freed GPU
-        // textures (MetalAtlas::texture panic). Evict at the next frame boundary
-        // and force that same frame to rebuild, including any reactivated image.
-        let window = self.window_handle;
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| {
-                window.on_next_frame(move |window, _| {
-                    for image in display.images() {
-                        let _ = window.drop_image(image.clone());
-                    }
-                    window.refresh();
-                });
-            });
-        });
+        retire_images(display, self.window_handle, cx);
     }
+
     fn forget_preview(&self) {
         if let Some(preview) = &self.preview {
             self.images
@@ -1408,6 +1413,18 @@ impl Studio {
             self.render_preview(window, cx);
         }
     }
+    fn object_glyph(kind: ObjectKind) -> Glyph {
+        match kind {
+            ObjectKind::Text => Glyph::Text,
+            ObjectKind::Rectangle => Glyph::Rectangle,
+            ObjectKind::Ellipse => Glyph::Ellipse,
+            ObjectKind::Line => Glyph::Line,
+            ObjectKind::Image => Glyph::Image,
+            ObjectKind::Qr | ObjectKind::DataMatrix | ObjectKind::Aztec => Glyph::Qr,
+            _ => Glyph::Barcode,
+        }
+    }
+
     fn object_name(&self, kind: ObjectKind) -> &'static str {
         match kind {
             ObjectKind::Text => self.t(Text::ObjectText),
@@ -1427,8 +1444,21 @@ impl Studio {
             ObjectKind::Image => self.t(Text::ObjectImage),
         }
     }
+    fn input(&self, index: usize) -> impl IntoElement {
+        let locked =
+            (2..17).contains(&index) && self.selected_object().is_some_and(|o| o.style.locked);
+        Input::new(&self.fields[index])
+            .small()
+            .h(px(28.))
+            .when(!matches!(index, 8 | 9), |d| {
+                d.font_family(crate::branding::MONO).text_size(px(13.))
+            })
+            .disabled(self.loading || locked)
+    }
+
     fn field(&self, index: usize, label: &'static str) -> Div {
         div()
+            .debug_selector(move || format!("document-field-{index}"))
             .flex()
             .flex_col()
             .gap_1()
@@ -1442,11 +1472,7 @@ impl Studio {
                     .text_color(rgb(MUTED))
                     .child(label),
             )
-            .child(Input::new(&self.fields[index]).disabled(
-                self.loading
-                    || (2..17).contains(&index)
-                        && self.selected_object().is_some_and(|o| o.style.locked),
-            ))
+            .child(self.input(index))
     }
     fn selected_object(&self) -> Option<&DesignObject> {
         self.design
@@ -1598,6 +1624,22 @@ impl Studio {
     }
 }
 
+pub(crate) fn retire_images(display: Arc<PreviewImages>, window: AnyWindowHandle, cx: &mut App) {
+    // A window may present its previous scene again before drawing a new
+    // one. Evicting immediately leaves those sprites pointing at freed GPU
+    // textures (MetalAtlas::texture panic). Evict at the next frame boundary
+    // and force that same frame to rebuild, including any reactivated image.
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                for image in display.images() {
+                    let _ = window.drop_image(image.clone());
+                }
+                window.refresh();
+            });
+        });
+    });
+}
 const PIXELS_PER_MM: f32 = 96. / 25.4;
 
 fn fit_zoom(viewport: Size<Pixels>, width_mm: f32, height_mm: f32, padding: f32) -> f32 {
@@ -1613,27 +1655,7 @@ fn zoom_step(current: f32, delta: f32) -> Option<f32> {
     ((next - current) * delta > 0.).then_some(next)
 }
 
-fn canvas_grid() -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            // Screen-space guide only. It never enters the page or exported image.
-            for y in (12..f32::from(bounds.size.height) as usize).step_by(24) {
-                for x in (12..f32::from(bounds.size.width) as usize).step_by(24) {
-                    let origin = bounds.origin + point(px(x as f32), px(y as f32));
-                    window.paint_quad(fill(
-                        Bounds::new(origin, size(px(1.5), px(1.5))),
-                        rgb(0xcddcec),
-                    ));
-                }
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-}
-
-fn number(value: f64) -> String {
+pub(crate) fn number(value: f64) -> String {
     let s = format!("{value:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -1648,7 +1670,7 @@ fn row() -> Div {
     div().flex().flex_wrap().gap_2().min_w_0()
 }
 fn field_row() -> Div {
-    div().grid().grid_cols(2).gap_2().w_full().min_w_0()
+    div().grid().grid_cols(2).gap_2().min_w_0()
 }
 /// Open the command responsible for the highest risk on this physical page.
 /// The byte range always refers to the frozen job, including after template fill.
@@ -1732,7 +1754,7 @@ fn panel_heading(icon: IconName, title: &'static str) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .text_xs()
+        .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT))
         .child(
@@ -1745,12 +1767,13 @@ fn panel_heading(icon: IconName, title: &'static str) -> Div {
 
 fn segments() -> Div {
     div()
-        .w_full()
         .flex()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(8.))
-        .bg(rgb(SURFACE))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(ui::SUBTLE))
 }
 
 fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
@@ -1758,7 +1781,8 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: b
         .small()
         .ghost()
         .px_0()
-        .rounded(px(5.))
+        .text_xs()
+        .rounded(px(4.))
         .flex_1()
         .min_w_0()
         .label(label)
@@ -1767,7 +1791,7 @@ fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: b
             b.bg(rgb(0xffffff))
                 .border_color(rgb(BORDER))
                 .text_color(rgb(ACCENT))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
         })
 }
 
@@ -1823,14 +1847,18 @@ impl Studio {
         )
     }
 
-    fn paper_controls(&self, cx: &mut Context<Self>) -> Div {
+    fn selected_paper_mode(&self) -> PaperMode {
+        match self.options.job_policy.paper {
+            PaperMode::Compatible if self.kind == DocumentKind::Epl => PaperMode::Fixed,
+            PaperMode::Compatible => PaperMode::Follow,
+            mode => mode,
+        }
+    }
+
+    fn paper_controls(&self, gap: Pixels, cx: &mut Context<Self>) -> Div {
         let paper = self.options.job_policy.paper;
         let legacy_epl = self.kind == DocumentKind::Epl && paper == PaperMode::Compatible;
-        let selected = match paper {
-            PaperMode::Compatible if legacy_epl => PaperMode::Fixed,
-            PaperMode::Compatible => PaperMode::Follow,
-            other => other,
-        };
+        let selected = self.selected_paper_mode();
         let help = if legacy_epl {
             Text::LegacyMediaHelp
         } else if paper == PaperMode::Fixed {
@@ -1841,7 +1869,8 @@ impl Studio {
         let mut controls = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(gap)
+            .child(section(self.t(Text::PaperPolicy)))
             .child(
                 segments().children(
                     [
@@ -1852,6 +1881,7 @@ impl Studio {
                     .enumerate()
                     .map(|(i, (mode, label))| {
                         segment(("document-paper", i), self.t(label), selected == mode)
+                            .debug_selector(move || format!("document-paper-{i}"))
                             .small()
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.options.job_policy.paper != mode {
@@ -1905,48 +1935,137 @@ impl Studio {
                 }
                 text.to_string()
             };
-            controls = controls.child(div().text_xs().text_color(rgb(ACCENT)).child(
-                self.language.format(
-                    Text::PaperDimensions,
-                    &[
-                        ("width", &number(page.width_mm)),
-                        ("height", &number(page.height_mm)),
-                        (
-                            "source_w",
-                            &source(page.width_source, page.declared_width_mm),
-                        ),
-                        (
-                            "source_h",
-                            &source(page.height_source, page.declared_height_mm),
-                        ),
-                    ],
-                ),
-            ));
+            if page.width_source == page.height_source && page.width_source != MediaSource::Fixed {
+                let value = |title: &'static str, text: String| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(SURFACE))
+                        .text_xs()
+                        .child(div().text_color(rgb(MUTED)).child(title))
+                        .child(div().font_family(crate::branding::MONO).child(text))
+                };
+                let label = self.t(match page.width_source {
+                    MediaSource::Declared => Text::AxisDeclared,
+                    MediaSource::Inherited => Text::AxisInherited,
+                    _ => Text::AxisFallback,
+                });
+                let language = if self.parameter_mode {
+                    self.template_language.name()
+                } else {
+                    self.kind.name()
+                };
+                controls = controls.child(
+                    field_row()
+                        .debug_selector(|| "current-page-media".into())
+                        .child(value(self.t(Text::InputLanguage), language.to_string()))
+                        .child(value(
+                            label,
+                            format!("{}×{} mm", number(page.width_mm), number(page.height_mm)),
+                        )),
+                );
+            } else {
+                controls = controls.child(
+                    div()
+                        .min_h(px(56.))
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(self.language.format(
+                            Text::PaperDimensions,
+                            &[
+                                ("width", &number(page.width_mm)),
+                                ("height", &number(page.height_mm)),
+                                (
+                                    "source_w",
+                                    &source(page.width_source, page.declared_width_mm),
+                                ),
+                                (
+                                    "source_h",
+                                    &source(page.height_source, page.declared_height_mm),
+                                ),
+                            ],
+                        )),
+                );
+            }
+        } else if self.stale && self.preview_error.is_none() {
+            // A new render must not move the controls under the pointer or
+            // present the previous page's dimensions as current.
+            controls = controls.child(
+                div()
+                    .h(px(56.))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.t(Text::UpdatingPreview)),
+            );
         }
         controls
     }
 
-    fn inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn inspector(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let follow = self.design.is_none() && self.selected_paper_mode() == PaperMode::Follow;
+        // Keep the destination visible at the default window height without
+        // shrinking hit targets or moving the export button into the scroll area.
+        let compact = self.design.is_none() && height < 900.;
+        let gap = px(if compact { 4. } else { 8. });
         let mut content = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
+            .gap(gap)
+            .p_3()
+            .when(compact, |d| d.py_2())
+            .when(
+                !self.parameter_mode && self.selected_object().is_some(),
+                |panel| {
+                    panel
+                        .child(self.object_properties(cx))
+                        .child(div().h(px(1.)).bg(rgb(BORDER)))
+                },
+            )
+            .when(self.parameter_mode, |panel| {
+                panel
+                    .child(self.record_panel())
+                    .child(div().h(px(1.)).bg(rgb(BORDER)))
+            })
             .child(panel_heading(IconName::File, self.t(Text::PageSettings)))
             .when(self.design.is_none(), |panel| {
-                panel.child(self.paper_controls(cx))
+                panel.child(self.paper_controls(gap, cx))
             })
             .child(
                 field_row()
-                    .child(self.field(0, self.t(Text::WidthMm)))
-                    .child(self.field(1, self.t(Text::HeightMm))),
+                    .child(self.field(
+                        0,
+                        self.t(if follow {
+                            Text::DefaultWidth
+                        } else {
+                            Text::WidthMm
+                        }),
+                    ))
+                    .child(self.field(
+                        1,
+                        self.t(if follow {
+                            Text::DefaultHeight
+                        } else {
+                            Text::HeightMm
+                        }),
+                    )),
             )
+            .child(section(self.t(Text::Resolution)))
             .child(segments().children([8, 12].into_iter().map(|dpmm| {
                 segment(
                     ("document-dpmm", dpmm as usize),
                     format!("{dpmm} dpmm"),
                     self.options.dpmm == dpmm,
                 )
+                .debug_selector(move || format!("document-dpmm-{dpmm}"))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if s.options.dpmm != dpmm {
                         s.options.dpmm = dpmm;
@@ -1954,9 +2073,7 @@ impl Studio {
                     }
                 }))
             })));
-        if self.parameter_mode {
-            content = content.child(self.record_panel());
-        } else if self.design.is_none() {
+        if !self.parameter_mode && self.design.is_none() {
             content = content.child(
                 segments().children(DocumentKind::LANGUAGES.into_iter().enumerate().map(
                     |(i, kind)| {
@@ -1978,11 +2095,6 @@ impl Studio {
                 )),
             );
         }
-        if !self.parameter_mode && self.selected_object().is_some() {
-            content = content
-                .child(div().h(px(1.)).bg(rgb(BORDER)))
-                .child(self.object_properties(cx));
-        }
         if self
             .design
             .as_ref()
@@ -1992,10 +2104,24 @@ impl Studio {
         }
         content = content
             .child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(panel_heading(
-                IconName::ArrowDown,
-                self.t(Text::ExportSection),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(panel_heading(
+                        IconName::ArrowDown,
+                        self.t(Text::ExportSection),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.t(Text::TabOutputHelp)),
+                    ),
+            )
             .when(self.design.is_some(), |panel| {
                 panel.child(
                     Button::new("export-print-template")
@@ -2005,6 +2131,7 @@ impl Studio {
                         .on_click(cx.listener(|s, _, w, cx| s.export_template(w, cx))),
                 )
             })
+            .child(section(self.t(Text::OutputFormat)))
             .child(
                 segments().children(
                     [
@@ -2020,6 +2147,7 @@ impl Studio {
                     .enumerate()
                     .map(|(i, (format, label))| {
                         segment(("export-format", i), label, self.options.format == format)
+                            .debug_selector(move || format!("export-format-{i}"))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.options.format == format {
                                     return;
@@ -2051,7 +2179,7 @@ impl Studio {
                     }),
             )
             .when(self.options.format != OutputFormat::Zpl, |panel| {
-                panel.child(self.render_controls(cx))
+                panel.child(self.render_controls(gap, cx))
             })
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(
@@ -2074,15 +2202,25 @@ impl Studio {
             )
             .child(
                 div()
-                    .text_size(px(13.))
-                    .overflow_hidden()
-                    .child(self.options.output_dir.to_string_lossy().into_owned()),
-            )
-            .child(
-                div()
+                    .rounded(px(5.))
+                    .p_2()
+                    .bg(rgb(SURFACE))
+                    .id("document-output-path")
+                    .debug_selector(|| "document-output-path".into())
+                    .tooltip({
+                        let folder = self.options.output_dir.to_string_lossy().into_owned();
+                        move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(folder.clone())
+                                .max_w(px(480.))
+                                .build(w, cx)
+                        }
+                    })
+                    .border_1()
+                    .border_color(rgb(BORDER))
                     .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(self.t(Text::TabOutputHelp)),
+                    .font_family(crate::branding::MONO)
+                    .overflow_hidden()
+                    .child(ui::path_label(&self.options.output_dir, 32)),
             );
         if self.file.as_ref().is_some_and(|p| !p.exists()) {
             content = content
@@ -2102,11 +2240,11 @@ impl Studio {
         scrolling_panel("document-inspector-scroll", &self.inspector_scroll, content)
     }
 
-    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_controls(&self, gap: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(gap)
             .min_w_0()
             .child(
                 div()
@@ -2147,6 +2285,7 @@ impl Studio {
                             self.t(label),
                             self.options.render_mode == mode,
                         )
+                        .debug_selector(move || format!("document-render-mode-{i}"))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.options.render_mode != mode {
                                 s.options.render_mode = mode;
@@ -2168,6 +2307,7 @@ impl Studio {
                                 format!("{scale}×"),
                                 self.options.png_scale == scale,
                             )
+                            .debug_selector(move || format!("document-png-scale-{scale}"))
                             .on_click(cx.listener(
                                 move |s, _, _, cx| {
                                     if s.options.png_scale != scale {
@@ -2194,14 +2334,20 @@ impl Studio {
             )
     }
     fn layers(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .pr_4()
-            .child(panel_heading(IconName::Plus, self.t(Text::AddObject)));
-        let mut tools = field_row().gap(px(6.));
+        let selected_kind = self.selected_object().map(|o| o.kind);
+        let tool = |glyph: Glyph, title: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .relative()
+                .min_w(px(56.))
+                .child(gpui_component::Icon::new(glyph).size(px(16.)))
+                .child(div().text_xs().child(title))
+        };
+        let mut tools = div().w_full().grid().grid_cols(3).gap_1();
         for (i, kind) in [
             ObjectKind::Text,
             ObjectKind::Rectangle,
@@ -2214,8 +2360,23 @@ impl Studio {
             tools = tools.child(
                 Button::new(("add-object", i))
                     .small()
-                    .compact()
-                    .label(self.object_name(kind))
+                    .h(px(54.))
+                    .outline()
+                    .px_0()
+                    .min_w_0()
+                    .when(selected_kind == Some(kind), |b| {
+                        b.text_color(rgb(ACCENT))
+                            .bg(rgb(TINT))
+                            .border_color(rgb(ACCENT))
+                    })
+                    .child(tool(
+                        Self::object_glyph(kind),
+                        if kind == ObjectKind::Ellipse {
+                            self.t(Text::CompactEllipse)
+                        } else {
+                            self.object_name(kind)
+                        },
+                    ))
                     .on_click(cx.listener(move |s, _, w, cx| s.add(kind, w, cx))),
             );
         }
@@ -2223,54 +2384,131 @@ impl Studio {
             .child(
                 Button::new("add-image")
                     .small()
-                    .compact()
-                    .label(self.t(Text::AddImage))
+                    .h(px(54.))
+                    .outline()
+                    .px_0()
+                    .min_w_0()
+                    .when(selected_kind == Some(ObjectKind::Image), |b| {
+                        b.text_color(rgb(ACCENT))
+                            .bg(rgb(TINT))
+                            .border_color(rgb(ACCENT))
+                    })
+                    .child(tool(Glyph::Image, self.t(Text::AddImage)))
                     .disabled(self.loading)
                     .on_click(cx.listener(|s, _, w, cx| s.pick_file(1, w, cx))),
             )
             .child(
-                Button::new("import-font")
+                Button::new("barcode-menu")
+                    .debug_selector(|| "barcode-menu".into())
                     .small()
+                    .h(px(54.))
+                    .outline()
                     .px_0()
-                    .label(self.t(Text::ImportFont))
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|s, _, w, cx| s.pick_file(2, w, cx))),
+                    .min_w_0()
+                    .selected(self.barcodes_open)
+                    .when(
+                        self.barcodes_open || selected_kind.is_some_and(|k| k.is_barcode()),
+                        |b| {
+                            b.text_color(rgb(ACCENT))
+                                .bg(rgb(TINT))
+                                .border_color(rgb(ACCENT))
+                        },
+                    )
+                    .tooltip(self.t(Text::Barcodes))
+                    .child(
+                        tool(Glyph::Barcode, self.t(Text::BarcodeTool)).child(
+                            div().absolute().top_0().right_0().child(
+                                gpui_component::Icon::new(if self.barcodes_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(11.)),
+                            ),
+                        ),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.barcodes_open = !s.barcodes_open;
+                        cx.notify();
+                    })),
             );
-        content =
-            content
-                .child(tools)
+        let mut content = div().w_full().flex().flex_col().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(self.t(Text::ImportCjkFont)),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section(self.t(Text::AddObject)))
+                        .child(
+                            Button::new("import-font")
+                                .xsmall()
+                                .h_6()
+                                .ghost()
+                                .text_color(rgb(ACCENT))
+                                .label(self.t(Text::ImportFont))
+                                .tooltip(self.t(Text::ImportCjkFont))
+                                .disabled(self.loading)
+                                .on_click(cx.listener(|s, _, w, cx| s.pick_file(2, w, cx))),
+                        ),
                 )
-                .child(div().h(px(1.)).bg(rgb(BORDER)))
-                .child(panel_heading(IconName::Frame, self.t(Text::Barcodes)))
-                .child(
-                    field_row().gap(px(6.)).children(
-                        ObjectKind::BARCODES
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, kind)| {
-                                Button::new(("add-barcode", i))
-                                    .small()
-                                    .compact()
-                                    .label(self.object_name(kind))
-                                    .on_click(cx.listener(move |s, _, w, cx| s.add(kind, w, cx)))
-                            }),
-                    ),
-                )
-                .child(div().h(px(1.)).bg(rgb(BORDER)));
+                .child(tools)
+                .when(self.barcodes_open, |d| {
+                    d.child(
+                        field_row()
+                            .gap_1()
+                            .p_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .children(ObjectKind::BARCODES.into_iter().enumerate().map(
+                                |(i, kind)| {
+                                    Button::new(("add-barcode", i))
+                                        .debug_selector(move || format!("add-barcode-{i}"))
+                                        .small()
+                                        .px_0()
+                                        .ghost()
+                                        .label(self.object_name(kind))
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.barcodes_open = false;
+                                            s.add(kind, w, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                }),
+        );
         if let Some(d) = &self.design {
             content = content.child(
-                panel_heading(IconName::GalleryVerticalEnd, self.t(Text::Layers)).child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child(d.objects.len().to_string()),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(34.))
+                    .px_3()
+                    .gap_1()
+                    .bg(rgb(SURFACE))
+                    .border_y_1()
+                    .border_color(rgb(BORDER))
+                    .child(section(self.t(Text::Layers)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("({})", d.objects.len())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.t(Text::FrontToBack)),
+                    ),
             );
-            let mut layers = div().flex().flex_col().gap_1();
+            let mut layers = div().flex().flex_col();
             for (i, o) in d.objects.iter().enumerate().rev() {
                 let kind = self.object_name(o.kind);
                 let name = if o.style.name.is_empty() {
@@ -2285,10 +2523,24 @@ impl Studio {
                         .items_center()
                         .gap_1()
                         .min_w_0()
-                        .rounded_md()
-                        .when(selected, |d| d.bg(rgb(TINT)))
+                        .h(px(34.))
+                        .px_1()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .when(selected, |d| {
+                            d.bg(rgb(TINT)).relative().child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(rgb(ACCENT)),
+                            )
+                        })
                         .child(
                             Button::new(("layer", i))
+                                .debug_selector(move || format!("layer-{i}"))
                                 .ghost()
                                 .small()
                                 .compact()
@@ -2305,11 +2557,13 @@ impl Studio {
                                 } else {
                                     format!("{name} · {kind}")
                                 })
-                                .child(div().truncate().text_size(px(13.)).child(name))
+                                .icon(Self::object_glyph(o.kind))
+                                .child(div().min_w_0().truncate().text_xs().child(name))
                                 .on_click(cx.listener(move |s, _, w, cx| s.select(i, w, cx))),
                         )
                         .child(
                             Button::new(("layer-visible", i))
+                                .debug_selector(move || format!("layer-visible-{i}"))
                                 .small()
                                 .ghost()
                                 .icon(if o.style.visible {
@@ -2324,14 +2578,13 @@ impl Studio {
                         )
                         .child(
                             Button::new(("layer-lock", i))
-                                .xsmall()
-                                .h_6()
-                                .w(px(52.))
+                                .debug_selector(move || format!("layer-lock-{i}"))
+                                .small()
                                 .ghost()
-                                .label(if o.style.locked {
-                                    self.t(Text::Unlock)
+                                .icon(if o.style.locked {
+                                    Glyph::Locked
                                 } else {
-                                    self.t(Text::Lock)
+                                    Glyph::Unlocked
                                 })
                                 .selected(o.style.locked)
                                 .when(o.style.locked, |b| b.text_color(rgb(ACCENT)))
@@ -2347,6 +2600,12 @@ impl Studio {
             }
         }
         scrolling_panel("document-layers-scroll", &self.layers_scroll, content)
+    }
+    fn set_zoom(&mut self, scale: Option<f32>, cx: &mut Context<Self>) {
+        self.zoom = scale;
+        self.canvas_scroll.set_offset(Point::default());
+        self.persist_version += 1;
+        cx.notify();
     }
     fn zoom_button(&self, increase: bool, zoom: f32, cx: &mut Context<Self>) -> Button {
         let (id, icon, label, delta) = if increase {
@@ -2368,7 +2627,7 @@ impl Studio {
             }))
     }
 
-    pub fn page_info(&self) -> Div {
+    pub fn page_info(&self, narrow: bool) -> Div {
         let pages = self.preview.as_ref().map_or(&[][..], |p| &p.pages[..]);
         let dimensions = pages.get(self.page).map_or_else(
             || {
@@ -2395,6 +2654,7 @@ impl Studio {
             .min_w_0()
             .child(
                 div()
+                    .flex_shrink_0()
                     .px_1()
                     .rounded_sm()
                     .bg(rgb(TINT))
@@ -2410,16 +2670,210 @@ impl Studio {
                         self.kind.name().to_owned()
                     }),
             )
-            .child(div().flex_1().truncate().child(dimensions))
+            .child(
+                div()
+                    .min_w_0()
+                    .font_family(crate::branding::MONO)
+                    .truncate()
+                    .child(dimensions),
+            )
+            .when_some(
+                self.selected_object()
+                    .filter(|_| !self.parameter_mode && !narrow),
+                |d, o| {
+                    d.child(
+                        div()
+                            .pl_2()
+                            .border_l_1()
+                            .border_color(rgb(BORDER))
+                            .truncate()
+                            .child(format!(
+                                "{} · {} × {} mm  (X {}, Y {})",
+                                self.object_name(o.kind),
+                                number(o.width),
+                                number(o.height),
+                                number(o.x),
+                                number(o.y)
+                            )),
+                    )
+                },
+            )
             .when(pages.len() > 1, |d| {
                 d.child(
                     div()
                         .pl_2()
                         .border_l_1()
                         .border_color(rgb(BORDER))
+                        .flex_shrink_0()
                         .child(format!("{} / {}", self.page + 1, pages.len())),
                 )
             })
+    }
+
+    fn export_button(&self, icon_only: bool, cx: &mut Context<Self>) -> Button {
+        let title = self.t(match self.options.format {
+            OutputFormat::Pdf => Text::ExportPdf,
+            OutputFormat::Png => Text::ExportPng,
+            OutputFormat::Zpl => Text::ExportZpl,
+        });
+        Button::new("export-document")
+            .debug_selector(|| "export-document".into())
+            .primary()
+            .small()
+            .icon(IconName::ArrowDown)
+            .tooltip(title)
+            .when(!icon_only, |b| b.label(title))
+            .disabled(!self.can_export())
+            .on_click(cx.listener(|s, _, w, cx| s.export(w, cx)))
+    }
+
+    fn choose_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.page == page || self.preview.as_ref().is_none_or(|p| page >= p.pages.len()) {
+            return;
+        }
+        self.page = page;
+        self.persist_version += 1;
+        self.canvas_scroll.set_offset(Point::default());
+        self.show_page(cx);
+        cx.notify();
+    }
+
+    fn page_strip(&self, count: usize, vertical: bool, short: bool, cx: &mut Context<Self>) -> Div {
+        let compact = short && !vertical;
+        let pager = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("previous-page")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ChevronLeft)
+                    .disabled(self.page == 0)
+                    .on_click(
+                        cx.listener(|s, _, _, cx| s.choose_page(s.page.saturating_sub(1), cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .child(format!("{} / {count}", self.page + 1)),
+            )
+            .child(
+                Button::new("next-page")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ChevronRight)
+                    .disabled(self.page + 1 >= count)
+                    .on_click(cx.listener(|s, _, _, cx| s.choose_page(s.page + 1, cx))),
+            );
+        let mut rail = div()
+            .flex()
+            .flex_shrink_0()
+            .gap_1()
+            .items_center()
+            .bg(rgb(SURFACE))
+            .border_color(rgb(BORDER))
+            .when(vertical, |d| {
+                d.w(px(136.)).h_full().flex_col().border_r_1().py_2().child(
+                    div()
+                        .w_full()
+                        .pl_3()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} ({count})", self.t(Text::PageList))),
+                )
+            })
+            .when(!vertical, |d| {
+                d.w_full()
+                    .h(px(if compact { 34. } else { 76. }))
+                    .justify_center()
+                    .border_t_1()
+            });
+        let mut items = div()
+            .id("page-thumbnails")
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .gap_1()
+            .when(vertical, |d| d.flex_1().flex_col().overflow_y_scroll())
+            .when(!vertical, |d| d.overflow_x_scroll());
+        // The cache keeps only a sliding window of five thumbnails. Always
+        // leave the previous/next controls outside the scrolling window.
+        for (index, image) in self
+            .display
+            .iter()
+            .flat_map(|d| &d.thumbnails)
+            .filter(|(i, _)| *i < count)
+        {
+            let i = *index;
+            let current = i == self.page;
+            let page = &self.preview.as_ref().expect("page count checked").pages[i];
+            let name = if vertical {
+                format!(
+                    "{} · {}×{}",
+                    i + 1,
+                    number(page.width_mm),
+                    number(page.height_mm)
+                )
+            } else {
+                (i + 1).to_string()
+            };
+            items = items.child(
+                div()
+                    .id(("page-thumbnail", i))
+                    .debug_selector(move || format!("page-thumbnail-{i}"))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .w(px(if vertical {
+                        118.
+                    } else if compact {
+                        28.
+                    } else {
+                        44.
+                    }))
+                    .h(px(if vertical {
+                        132.
+                    } else if compact {
+                        26.
+                    } else {
+                        66.
+                    }))
+                    .p_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if current { ACCENT } else { BORDER }))
+                    .bg(rgb(if current { TINT } else { 0xffffff }))
+                    .cursor_pointer()
+                    .hover(|d| d.border_color(rgb(ACCENT)))
+                    .when(!compact, |d| {
+                        d.child(
+                            img(image.clone())
+                                .w(px(if vertical { 94. } else { 32. }))
+                                .h(px(if vertical { 96. } else { 40. }))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(if current { ui::PRIMARY } else { MUTED }))
+                            .font_family(crate::branding::MONO)
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| s.choose_page(i, cx))),
+            );
+        }
+        rail = rail.child(items).child(pager);
+        rail
     }
 
     fn preview_canvas(&self, zoom: f32, padding: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -2616,9 +3070,11 @@ impl Render for Studio {
         let width = f32::from(window.viewport_size().width);
         let narrow = width < 700.;
         let wide = width >= 1000.;
-        let inspector_width = 260.;
-        let layers_width = 224.;
-        let sidebar = f32::from(sidebar_width(window.viewport_size().width));
+        let inspector_width = 288.;
+        let layers_width = 228.;
+        // Only the first frame uses this estimate. The canvas below measures
+        // its actual constraints, including the user-expandable navigation.
+        let sidebar = ui::RAIL;
         let canvas_width = width
             - sidebar
             - if narrow { 0. } else { inspector_width }
@@ -2644,6 +3100,8 @@ impl Render for Studio {
             })
         });
         let page_count = self.preview.as_ref().map_or(0, |p| p.pages.len());
+        let multi_page = page_count > 1 && !self.source_mode;
+        let page_rail = multi_page && wide && self.design.is_none();
         let analysis = self.fresh_preview().and_then(|p| p.analysis.as_ref());
         let page_facts = analysis.and_then(|r| r.pages.get(self.page));
         let integrity = analysis
@@ -2695,7 +3153,7 @@ impl Render for Studio {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(if short { 36. } else { 44. }))
+            .h(px(if short { 36. } else { 40. }))
             .px_2()
             .flex_shrink_0()
             .bg(rgb(0xffffff))
@@ -2705,9 +3163,10 @@ impl Render for Studio {
         if let Some(design) = &self.design {
             let can_preview =
                 self.parameter_mode || design.objects.iter().any(|o| o.variable && o.style.visible);
-            let compact = canvas_width < 460.;
+            let compact = width < 970.;
             modes = modes.child(
                 Button::new("parameter-preview")
+                    .debug_selector(|| "parameter-preview".into())
                     .small()
                     .compact()
                     .tooltip(self.t(if can_preview {
@@ -2716,6 +3175,7 @@ impl Render for Studio {
                         Text::BindVisibleField
                     }))
                     .when(compact, |b| b.icon(IconName::Eye))
+                    .when(wide, |b| b.outline().icon(Glyph::Code))
                     .when(!compact, |b| b.label(self.t(Text::ParameterPreview)))
                     .selected(self.parameter_mode)
                     .disabled(!can_preview)
@@ -2731,7 +3191,7 @@ impl Render for Studio {
                         .ghost()
                         .icon(IconName::GalleryVerticalEnd)
                         .compact()
-                        .label(self.t(Text::Layers))
+                        .when(width >= 880., |b| b.label(self.t(Text::Layers)))
                         .tooltip(self.t(Text::AddObject))
                         .selected(self.layers_open)
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -2742,48 +3202,58 @@ impl Render for Studio {
                         })),
                 );
             }
-            modes = modes
+            modes = div()
+                .flex()
+                .items_center()
+                .gap_1()
                 .child(
                     Button::new("undo-design")
+                        .debug_selector(|| "undo-design".into())
                         .small()
                         .ghost()
                         .icon(IconName::Undo2)
                         .tooltip(self.t(Text::Undo))
+                        .when(wide, |b| b.label(self.t(Text::Undo)))
                         .disabled(self.undo.is_empty())
                         .on_click(cx.listener(|s, _, w, cx| s.history(false, w, cx))),
                 )
                 .child(
                     Button::new("redo-design")
+                        .debug_selector(|| "redo-design".into())
                         .small()
                         .ghost()
                         .icon(IconName::Redo2)
                         .tooltip(self.t(Text::Redo))
+                        .when(wide, |b| b.label(self.t(Text::Redo)))
                         .disabled(self.redo.is_empty())
                         .on_click(cx.listener(|s, _, w, cx| s.history(true, w, cx))),
-                );
+                )
+                .child(modes);
         } else if self.design.is_none() && !self.parameter_mode {
             modes = segments()
-                .w(px(158.))
+                .w(px(if wide { 178. } else { 158. }))
                 .items_center()
                 .child(
-                    segment("preview-mode", self.t(Text::Preview), !self.source_mode).on_click(
-                        cx.listener(|s, _, w, cx| {
+                    segment("preview-mode", self.t(Text::Preview), !self.source_mode)
+                        .debug_selector(|| "preview-mode".into())
+                        .when(wide, |b| b.icon(IconName::Eye))
+                        .on_click(cx.listener(|s, _, w, cx| {
                             s.focus.focus(w);
                             s.source_mode = false;
                             s.persist_version += 1;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .child(
-                    segment("source-mode", self.t(Text::Source), self.source_mode).on_click(
-                        cx.listener(|s, _, w, cx| {
+                    segment("source-mode", self.t(Text::Source), self.source_mode)
+                        .debug_selector(|| "source-mode".into())
+                        .when(wide, |b| b.icon(Glyph::Code))
+                        .on_click(cx.listener(|s, _, w, cx| {
                             s.source_mode = true;
                             s.focus_editor(w, cx);
                             s.persist_version += 1;
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 );
         }
         let zoom = div()
@@ -2791,29 +3261,54 @@ impl Render for Studio {
             .items_center()
             .gap_1()
             .when(!self.source_mode, |d| {
-                d.child(self.zoom_button(false, current_zoom, cx))
-                    .child(
-                        Button::new("zoom-fit")
-                            .small()
-                            .ghost()
-                            .compact()
-                            .min_w(px(56.))
-                            .icon(IconName::Frame)
-                            .tooltip(self.t(Text::FitToCanvas))
-                            .when(self.zoom.is_none(), |b| b.text_color(rgb(ACCENT)))
-                            .label(if self.display.is_some() {
-                                format!("{:.0}%", current_zoom * 100.)
-                            } else {
-                                self.t(Text::Fit).to_owned()
-                            })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.zoom = None;
-                                s.canvas_scroll.set_offset(Point::default());
-                                s.persist_version += 1;
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.zoom_button(true, current_zoom, cx))
+                let fit = Button::new("zoom-fit")
+                    .debug_selector(|| "zoom-fit".into())
+                    .small()
+                    .compact()
+                    .icon(Glyph::Fit)
+                    .tooltip(self.t(Text::FitToCanvas))
+                    .when(wide, |b| {
+                        b.outline().h(px(28.)).label(self.t(Text::FitWindow))
+                    })
+                    .when(!wide, |b| b.ghost())
+                    .when(self.zoom.is_none(), |b| b.text_color(rgb(ACCENT)))
+                    .on_click(cx.listener(|s, _, _, cx| s.set_zoom(None, cx)));
+                let actual = Button::new("zoom-actual")
+                    .debug_selector(|| "zoom-actual".into())
+                    .small()
+                    .ghost()
+                    .compact()
+                    .min_w(px(48.))
+                    .font_family(crate::branding::MONO)
+                    .text_xs()
+                    .tooltip(self.t(Text::ActualSize))
+                    .disabled(self.display.is_none())
+                    .label(if self.display.is_some() {
+                        format!("{:.0}%", current_zoom * 100.)
+                    } else {
+                        "—".into()
+                    })
+                    .on_click(cx.listener(|s, _, _, cx| s.set_zoom(Some(1.), cx)));
+                d.when(wide, |d| {
+                    d.mx_1()
+                        .gap_2()
+                        .child(div().h(px(18.)).w(px(1.)).bg(rgb(BORDER)))
+                })
+                .child(fit)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .when(wide, |d| {
+                            d.rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .h(px(28.))
+                        })
+                        .child(self.zoom_button(false, current_zoom, cx))
+                        .child(actual)
+                        .child(self.zoom_button(true, current_zoom, cx)),
+                )
             })
             .when(narrow, |d| {
                 d.child(
@@ -2832,7 +3327,66 @@ impl Render for Studio {
                         })),
                 )
             });
-        toolbar = toolbar.child(modes).child(zoom);
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .when(!self.parameter_mode, |d| {
+                d.child(
+                    Button::new("save-label")
+                        .debug_selector(|| "save-label".into())
+                        .small()
+                        .outline()
+                        .icon(Glyph::Save)
+                        .tooltip(self.t(Text::Save))
+                        .when(!narrow, |b| b.label(self.t(Text::Save)))
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
+                )
+            })
+            .when(self.design.is_some() || narrow, |d| {
+                d.child(self.export_button(narrow, cx))
+            });
+        let updating =
+            !self.source_mode && self.display.is_some() && (self.stale || self.image_loading);
+        toolbar = toolbar
+            .child(modes)
+            .child(zoom)
+            .child(div().flex_1())
+            .when(updating && width >= 700., |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(gpui_component::Icon::new(IconName::LoaderCircle).size(px(13.)))
+                        .when(width >= 970., |d| d.child(self.t(Text::UpdatingPreview))),
+                )
+            })
+            .when(!updating && width >= 970., |d| {
+                let kind = if self.parameter_mode {
+                    self.template_language.name()
+                } else {
+                    self.kind.name()
+                };
+                let mut meta = format!("{kind} · {} dpmm", self.options.dpmm);
+                if self.design.is_none() && page_count > 0 && !self.stale {
+                    meta.push_str(&format!(" · {}", self.language.page_count(page_count)));
+                }
+                d.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_family(crate::branding::MONO)
+                        .text_color(rgb(MUTED))
+                        .child(meta),
+                )
+            })
+            .child(actions);
         let canvas = if self.source_mode && self.design.is_none() {
             if self.editable {
                 div()
@@ -2878,15 +3432,12 @@ impl Render for Studio {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(toolbar)
             // Keep the status outside the measured paper. A warning must
             // never hide the same ink the operator is being asked to inspect.
             .when(
                 self.preview_error.is_some()
                     || (print_warnings.is_some() && !self.source_mode)
-                    || (!self.source_mode
-                        && self.display.is_some()
-                        && (self.stale || self.image_loading)),
+                    || (updating && narrow),
                 |area| {
                     area.child(
                         div()
@@ -2954,8 +3505,8 @@ impl Render for Studio {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .bg(rgb(SURFACE))
-                .when(!self.source_mode, |d| d.child(canvas_grid()))
+                .bg(rgb(ui::CANVAS))
+                .when(!self.source_mode, |d| d.child(ui::canvas_grid()))
                 .child(canvas)
                 .child(
                     gpui::canvas(
@@ -2975,100 +3526,8 @@ impl Render for Studio {
                     .inset_0(),
                 ),
         );
-        if page_count > 1 && !self.source_mode {
-            let mut pages = div()
-                .h(px(if short { 32. } else { 76. }))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_2()
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(0xffffff))
-                .child(
-                    Button::new("previous-page")
-                        .small()
-                        .ghost()
-                        .icon(IconName::ChevronLeft)
-                        .disabled(self.page == 0)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.page = s.page.saturating_sub(1);
-                            s.persist_version += 1;
-                            s.show_page(cx);
-                        })),
-                );
-            for (i, image) in self
-                .display
-                .iter()
-                .flat_map(|d| &d.thumbnails)
-                .filter(|(i, _)| *i < page_count)
-            {
-                let i = *i;
-                if short {
-                    pages = pages.child(
-                        Button::new(("compact-page", i))
-                            .xsmall()
-                            .ghost()
-                            .label((i + 1).to_string())
-                            .selected(i == self.page)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.page = i;
-                                s.persist_version += 1;
-                                s.show_page(cx);
-                            })),
-                    );
-                    continue;
-                }
-                pages = pages.child(
-                    div()
-                        .id(("page-thumbnail", i))
-                        .cursor_pointer()
-                        .w(px(44.))
-                        .h(px(64.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1()
-                        .p_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(if i == self.page { ACCENT } else { BORDER }))
-                        .bg(rgb(if i == self.page { TINT } else { 0xffffff }))
-                        .hover(|d| d.border_color(rgb(ACCENT)))
-                        .child(
-                            img(image.clone())
-                                .w(px(29.))
-                                .h(px(38.))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(if i == self.page { ACCENT } else { MUTED }))
-                                .child((i + 1).to_string()),
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.page = i;
-                            s.persist_version += 1;
-                            s.show_page(cx);
-                        })),
-                );
-            }
-            pages = pages.child(
-                Button::new("next-page")
-                    .small()
-                    .ghost()
-                    .icon(IconName::ChevronRight)
-                    .disabled(self.page + 1 >= page_count)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.page += 1;
-                        s.persist_version += 1;
-                        s.show_page(cx);
-                    })),
-            );
-            center = center.child(pages);
+        if multi_page && !page_rail {
+            center = center.child(self.page_strip(page_count, false, short, cx));
         }
         let mut content = div()
             .relative()
@@ -3077,6 +3536,9 @@ impl Render for Studio {
             .min_w_0()
             .min_h_0()
             .overflow_hidden();
+        if page_rail {
+            content = content.child(self.page_strip(page_count, true, short, cx));
+        }
         if wide && self.design.is_some() && !self.parameter_mode {
             content = content.child(
                 div()
@@ -3099,7 +3561,23 @@ impl Render for Studio {
                     .border_l_1()
                     .border_color(rgb(BORDER))
                     .bg(rgb(0xffffff))
-                    .child(self.inspector(cx)),
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(self.inspector(height, cx)))
+                    .when(self.design.is_none(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(rgb(BORDER))
+                                .p(if short { px(6.) } else { px(12.) })
+                                .child(self.export_button(false, cx).w_full().h(px(if short {
+                                    30.
+                                } else {
+                                    36.
+                                }))),
+                        )
+                    }),
             );
         }
         if self.drawer_open(window) {
@@ -3161,7 +3639,7 @@ impl Render for Studio {
                                 ),
                         )
                         .child(div().flex_1().min_h_0().child(if inspector {
-                            self.inspector(cx)
+                            self.inspector(height, cx)
                         } else {
                             self.layers(cx)
                         })),
@@ -3209,6 +3687,7 @@ impl Render for Studio {
             .flex_col()
             .min_w_0()
             .min_h_0()
+            .child(toolbar)
             .child(content)
             .children(self.operation_notice(short, cx))
     }

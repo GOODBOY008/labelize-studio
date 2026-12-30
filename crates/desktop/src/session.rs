@@ -9,7 +9,7 @@ use labelize_printer_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -84,11 +84,32 @@ impl Draft {
     }
 }
 
+/// First-page media and page count from the last successful, unedited preview.
+/// Listing recent files must not re-open or re-render every path at startup.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PreviewSummary {
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub pages: usize,
+    pub dpmm: i32,
+}
+
+/// Last successful open. Older manifests carry only paths; do not substitute
+/// file modification times for an unknown open time.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct RecentInfo {
+    pub opened: i64,
+    pub kind: DocumentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewSummary>,
+}
+
 #[derive(Clone, Default)]
 pub struct Workspace {
     pub tabs: Vec<Draft>,
     pub active: Option<String>,
     pub recent: Vec<PathBuf>,
+    pub recent_info: BTreeMap<PathBuf, RecentInfo>,
     pub setup_dismissed: bool,
 }
 
@@ -98,6 +119,8 @@ struct Manifest {
     tabs: Vec<String>,
     active: Option<String>,
     recent: Vec<PathBuf>,
+    #[serde(default)]
+    recent_info: BTreeMap<PathBuf, RecentInfo>,
     #[serde(default)]
     setup_dismissed: bool,
 }
@@ -189,11 +212,15 @@ impl SessionStore {
             draft.source_blob = self.put(&draft.source, "bin")?;
             keys.push(self.put(&serde_json::to_vec(&draft)?, "json")?);
         }
+        let recent: Vec<_> = workspace.recent.into_iter().take(20).collect();
+        let mut recent_info = workspace.recent_info;
+        recent_info.retain(|path, _| recent.contains(path));
         let manifest = Manifest {
             version: 2,
             tabs: keys,
             active: workspace.active,
-            recent: workspace.recent.into_iter().take(20).collect(),
+            recent,
+            recent_info,
             setup_dismissed: workspace.setup_dismissed,
         };
         let path = self.root.join("workspace.json");
@@ -291,9 +318,13 @@ impl SessionStore {
         let mut result = Workspace {
             active: m.active,
             recent: m.recent.into_iter().take(20).collect(),
+            recent_info: m.recent_info,
             setup_dismissed: m.setup_dismissed,
             ..Workspace::default()
         };
+        result
+            .recent_info
+            .retain(|path, _| result.recent.contains(path));
         let mut ids = HashSet::new();
         for key in m.tabs {
             let load = || -> Result<Draft> {
@@ -576,6 +607,64 @@ mod tests {
         assert_eq!(recent.len(), 20);
         assert!(recent[0].ends_with("20.zpl"));
     }
+    #[test]
+    fn recent_details_are_optional_and_follow_the_twenty_retained_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(temp.path().into());
+        let mut workspace = Workspace::default();
+        for i in 0..23 {
+            let path = temp.path().join(format!("{i}.prn"));
+            workspace.recent.push(path.clone());
+            workspace.recent_info.insert(
+                path,
+                RecentInfo {
+                    opened: i,
+                    kind: DocumentKind::Epl,
+                    preview: Some(PreviewSummary {
+                        width_mm: 102.,
+                        height_mm: 152.,
+                        pages: 2,
+                        dpmm: 8,
+                    }),
+                },
+            );
+        }
+        store.save(1, workspace).unwrap();
+        let (saved, warnings) = store.load();
+        assert!(warnings.is_empty());
+        assert_eq!((saved.recent.len(), saved.recent_info.len()), (20, 20));
+        assert_eq!(saved.recent_info[&saved.recent[19]].opened, 19);
+        assert_eq!(saved.recent_info[&saved.recent[0]].kind, DocumentKind::Epl);
+        let media = saved.recent_info[&saved.recent[0]].preview.unwrap();
+        assert_eq!(
+            (media.width_mm, media.height_mm, media.pages, media.dpmm),
+            (102., 152., 2, 8)
+        );
+        let path = store.root.join("workspace.json");
+        let mut previous: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for entry in previous["recent_info"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            entry.as_object_mut().unwrap().remove("preview");
+        }
+        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        let (without_previews, warnings) = store.load();
+        assert!(warnings.is_empty());
+        assert!(without_previews
+            .recent_info
+            .values()
+            .all(|i| i.preview.is_none()));
+        previous.as_object_mut().unwrap().remove("recent_info");
+        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        let (older, warnings) = store.load();
+        assert!(warnings.is_empty());
+        assert_eq!(older.recent, saved.recent);
+        assert!(older.recent_info.is_empty());
+    }
+
     #[test]
     fn paper_mode_is_per_draft_and_recent_paths_do_not_restore_a_policy() {
         use labelize_printer_core::engine::protocol::PaperMode;
