@@ -340,8 +340,63 @@ mod tests {
         assert_eq!(m.read_masks(&path)?, data);
         fs::write(&path, b"MASK")?;
         assert!(m.read_masks(&path).is_err());
-        m.masks_len = MAX_MASK_BYTES + 1;
+        let mut full = vec![0x55; MAX_MASK_BYTES];
+        m.masks_len = full.len();
+        m.masks_sha256 = JobReportV2::input_digest(&full);
+        fs::write(&path, &full)?;
+        assert_eq!(m.read_masks(&path)?.len(), MAX_MASK_BYTES);
+        full.push(1);
+        fs::write(&path, &full)?;
         assert!(m.read_masks(&path).is_err());
+        m.masks_len = full.len();
+        m.masks_sha256 = JobReportV2::input_digest(&full);
+        assert!(m.read_masks(&path).is_err());
+        fs::write(&path, data)?;
+        m.masks_len = data.len();
+        m.masks_sha256 = JobReportV2::input_digest(data);
+        assert_eq!(m.read_masks(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_has_bounded_counts_and_private_response_sizes() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("response");
+        for limit in [1024 * 1024, 4 * 1024 * 1024] {
+            fs::write(&path, vec![b' '; limit])?;
+            assert_eq!(
+                crate::engine::read_bounded_metadata(&path, limit as u64)?.len(),
+                limit
+            );
+            fs::write(&path, vec![b' '; limit + 1])?;
+            assert!(crate::engine::read_bounded_metadata(&path, limit as u64).is_err());
+        }
+        let o = DesignObject::new(ObjectKind::Code128);
+        let mut doc = DesignDocument {
+            objects: vec![o.clone(); 100],
+            ..Default::default()
+        };
+        let inventory = SourceSymbol::inventory(&serde_json::to_vec(&doc)?)?;
+        assert_eq!(inventory.len(), 100);
+        doc.objects.push(o);
+        assert!(SourceSymbol::inventory(&serde_json::to_vec(&doc)?).is_err());
+        let page = inventory[..64]
+            .iter()
+            .cloned()
+            .map(|s| SymbolResult {
+                element: Some(s.object),
+                source: s,
+                body: BodyStatus::Intact,
+            })
+            .collect::<Vec<_>>();
+        let sha = "a".repeat(64);
+        let mut c = DesignCoverage {
+            source_sha256: sha.clone(),
+            pages: vec![page.clone(); 32],
+        };
+        c.check_inventory(&sha, &inventory[..64], 32)?;
+        c.pages.push(page);
+        assert!(c.check_inventory(&sha, &inventory[..64], 33).is_err());
         Ok(())
     }
 }
