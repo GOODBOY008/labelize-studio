@@ -8,9 +8,87 @@ use labelize_printer_core::engine::{
 #[derive(Default)]
 pub(super) struct DeviceHints {
     cache: Arc<DeviceCache>,
-    query: Option<DeviceQuery>,
-    data: Option<Arc<DeviceCapabilities>>,
+    lookup: Lookup<Arc<DeviceCapabilities>>,
     task: Option<Task<()>>,
+}
+
+const BACKOFF: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_secs(4),
+];
+
+#[derive(Default)]
+enum State<T> {
+    #[default]
+    Idle,
+    Pending,
+    Ready(T),
+    Unsupported,
+    Waiting(Instant),
+    Failed,
+    Invalid,
+}
+
+/// Owned by a single tab. The engine cache is replaced on engine activation.
+/// The ticket also distinguishes A -> B -> A changes within the same engine.
+struct Lookup<T> {
+    query: Option<DeviceQuery>,
+    ticket: u64,
+    failures: usize,
+    state: State<T>,
+}
+
+impl<T> Default for Lookup<T> {
+    fn default() -> Self {
+        Self {
+            query: None,
+            ticket: 0,
+            failures: 0,
+            state: State::Idle,
+        }
+    }
+}
+
+impl<T> Lookup<T> {
+    fn start(&mut self, query: DeviceQuery, now: Instant) -> Option<u64> {
+        if self.query != Some(query) {
+            self.query = Some(query);
+            self.failures = 0;
+        } else {
+            match self.state {
+                State::Idle => {}
+                State::Waiting(next) if now >= next => {}
+                _ => return None,
+            }
+        }
+        self.ticket = self.ticket.wrapping_add(1);
+        self.state = State::Pending;
+        Some(self.ticket)
+    }
+
+    fn finish(&mut self, ticket: u64, now: Instant, result: Result<Option<T>>) {
+        if ticket != self.ticket || !matches!(self.state, State::Pending) {
+            return;
+        }
+        self.state = match result {
+            Ok(Some(data)) => State::Ready(data),
+            Ok(None) => State::Unsupported,
+            Err(e) if DeviceCache::invalid_reply(&e) => State::Invalid,
+            Err(_) => {
+                let delay = BACKOFF.get(self.failures);
+                self.failures += 1;
+                delay.map_or(State::Failed, |d| State::Waiting(now + *d))
+            }
+        };
+    }
+
+    fn retry(&mut self) {
+        if matches!(self.state, State::Failed | State::Invalid) {
+            self.failures = 0;
+            self.state = State::Idle;
+        }
+    }
 }
 
 impl Studio {
@@ -27,40 +105,45 @@ impl Studio {
     }
 
     pub(super) fn device_hints(&self) -> Option<&DeviceCapabilities> {
-        if self.device_query() != self.hints.query {
-            return None;
+        match &self.hints.lookup.state {
+            State::Ready(data) if self.device_query() == self.hints.lookup.query => Some(data),
+            _ => None,
         }
-        self.hints.data.as_deref()
     }
 
-    /// Called by the existing workbench tick, never by a key handler.
-    /// Drop a pending response after a switch, even on A → B → A rollback.
+    /// The regular workbench tick also drives the retry clock. No per-keystroke
+    /// requests or timer tasks survive tab closure.
     pub(super) fn refresh_device_hints(&mut self, cx: &mut Context<Self>) {
         let Some(query) = self.device_query() else {
+            if self.hints.lookup.query.is_some() {
+                self.hints = DeviceHints::default();
+            }
             return;
         };
-        if self.hints.query == Some(query) {
+        let lookup = &mut self.hints.lookup;
+        let debounce = lookup.query != Some(query);
+        let Some(ticket) = lookup.start(query, Instant::now()) else {
             return;
-        }
-        self.hints.query = Some(query);
-        self.hints.data = None;
+        };
         let paths = self.paths.clone();
         let cache = self.hints.cache.clone();
         self.hints.task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(180))
-                .await;
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+            }
             let shared = cache.clone();
-            let data = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = Client::new(&paths).ok()?;
-                    shared.get(&client, query).ok().flatten()
+                    let client = Client::new(&paths)?;
+                    shared.get(&client, query)
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                if s.hints.query == Some(query) && Arc::ptr_eq(&s.hints.cache, &cache) {
-                    s.hints.data = data;
+                if Arc::ptr_eq(&s.hints.cache, &cache) {
+                    s.hints.lookup.finish(ticket, Instant::now(), result);
                     cx.notify();
                 }
             });
@@ -68,9 +151,35 @@ impl Studio {
         cx.notify();
     }
 
+    fn unavailable_hint(&self) -> &'static str {
+        self.t(match self.hints.lookup.state {
+            State::Invalid => Text::DeviceInvalidReply,
+            State::Pending | State::Waiting(_) => Text::DeviceChecking,
+            _ => Text::DeviceUnknown,
+        })
+    }
+
+    pub(super) fn retry_device_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        (self.device_query() == self.hints.lookup.query
+            && matches!(self.hints.lookup.state, State::Failed | State::Invalid))
+        .then(|| {
+            Button::new(id)
+                .small()
+                .label(self.t(Text::DeviceRetry))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.hints.lookup.retry();
+                    s.refresh_device_hints(cx);
+                }))
+        })
+    }
+
     pub(super) fn barcode_hints(&self, o: &DesignObject) -> String {
         let Some(cap) = self.device_hints().and_then(|c| c.symbol(o.kind)) else {
-            return self.t(Text::DeviceUnknown).to_owned();
+            return self.unavailable_hint().to_owned();
         };
         let mut lines = vec![self.language.format(
             Text::QuietZoneMinimum,
@@ -150,7 +259,7 @@ impl Studio {
                 .child(self.field(17, self.t(Text::DeviceFont)));
         let caps = self.device_hints();
         let hint = match caps {
-            None => self.t(Text::DeviceUnknown).to_owned(),
+            None => self.unavailable_hint().to_owned(),
             Some(c) => {
                 if let Some(path) = &c.font_path {
                     self.language.format(
@@ -179,7 +288,9 @@ impl Studio {
                 }
             }
         };
-        panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(hint));
+        panel = panel
+            .child(div().text_xs().text_color(rgb(MUTED)).child(hint))
+            .children(self.retry_device_button("retry-template-device", cx));
         if lang == TemplateLanguage::Epl {
             panel = panel.child(self.field(18, self.t(Text::LabelGap)));
             if let Some(gap) = caps.and_then(|c| c.gap_dots.as_ref()) {
@@ -400,5 +511,91 @@ impl Studio {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::{DeviceQuery, DocumentKind, Duration, Instant, Lookup, State};
+
+    const A: DeviceQuery = DeviceQuery {
+        language: DocumentKind::Zpl,
+        dpmm: 8,
+        page_height: 320,
+    };
+    const B: DeviceQuery = DeviceQuery {
+        dpmm: 12,
+        page_height: 480,
+        ..A
+    };
+
+    #[test]
+    fn transient_failure_recovers_on_the_same_query_and_stops_polling() {
+        let mut request = Lookup::default();
+        let now = Instant::now();
+        let first = request.start(A, now).unwrap();
+        assert_eq!(request.start(A, now), None);
+        request.finish(first, now, Err(anyhow::anyhow!("offline")));
+        assert_eq!(request.start(A, now + Duration::from_millis(499)), None);
+        let retry = request.start(A, now + Duration::from_millis(500)).unwrap();
+        request.finish(retry, now, Ok(Some(10)));
+        assert!(matches!(request.state, State::Ready(10)));
+        assert_eq!(request.start(A, now + Duration::from_secs(100)), None);
+    }
+
+    #[test]
+    fn retries_are_bounded_and_manual_retry_is_single_flight() {
+        let mut request = Lookup::<usize>::default();
+        let mut now = Instant::now();
+        for delay in [500, 1500, 4000] {
+            let id = request.start(A, now).unwrap();
+            request.finish(id, now, Err(anyhow::anyhow!("offline")));
+            now += Duration::from_millis(delay);
+            assert_eq!(request.start(A, now - Duration::from_millis(1)), None);
+        }
+        let last = request.start(A, now).unwrap();
+        request.finish(last, now, Err(anyhow::anyhow!("still offline")));
+        assert!(matches!(request.state, State::Failed));
+        now += Duration::from_secs(60);
+        assert_eq!(request.start(A, now), None);
+        request.retry();
+        let manual = request.start(A, now).unwrap();
+        request.retry();
+        assert_eq!(request.start(A, now), None);
+        request.finish(manual, now, Ok(Some(42)));
+        assert!(matches!(request.state, State::Ready(42)));
+    }
+
+    #[test]
+    fn unsupported_and_invalid_replies_do_not_schedule_retries() {
+        let mut request = Lookup::<usize>::default();
+        let now = Instant::now();
+        let a = request.start(A, now).unwrap();
+        request.finish(a, now, Ok(None));
+        request.retry();
+        assert!(matches!(request.state, State::Unsupported));
+        assert_eq!(request.start(A, now + Duration::from_secs(30)), None);
+        let b = request.start(B, now).unwrap();
+        request.finish(
+            b,
+            now,
+            Err(serde_json::from_str::<usize>("bad").unwrap_err().into()),
+        );
+        assert!(matches!(request.state, State::Invalid));
+        assert_eq!(request.start(B, now + Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn late_results_for_a_b_a_cannot_replace_current_data() {
+        let mut request = Lookup::default();
+        let now = Instant::now();
+        let old = request.start(A, now).unwrap();
+        let other = request.start(B, now).unwrap();
+        let latest = request.start(A, now).unwrap();
+        request.finish(old, now, Ok(Some(1)));
+        assert!(matches!(request.state, State::Pending));
+        request.finish(latest, now, Ok(Some(2)));
+        request.finish(other, now, Err(anyhow::anyhow!("offline")));
+        assert!(matches!(request.state, State::Ready(2)));
     }
 }

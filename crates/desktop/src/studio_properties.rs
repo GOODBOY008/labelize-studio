@@ -345,6 +345,7 @@ impl Studio {
                         .text_color(rgb(MUTED))
                         .child(self.barcode_hints(o)),
                 )
+                .children(self.retry_device_button("retry-symbol-device", cx))
                 .child(
                     div()
                         .text_xs()
