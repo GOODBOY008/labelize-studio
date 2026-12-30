@@ -10,6 +10,7 @@ from hashlib import sha256
 import itertools
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 from tempfile import TemporaryDirectory
@@ -98,9 +99,31 @@ def preview(host, folder, data, language, value, *, raw=False):
     return out
 
 
-def export_template(host, folder, data, language):
+def export_template(host, folder, data, language, *, damage=False):
     src, dst = folder / "in.labelize.json", folder / ("out.tpl." + language)
     src.write_bytes(data)
+    if "template_export_v1" in host.identity["capabilities"]:
+        prior = b"Keep this previous file"
+        dst.write_bytes(prior)
+        opts = ["export-template", src, "--language", language, "--output", dst, "--dpmm", "8"]
+        result = host.run(*opts)
+        if damage:
+            assert result.returncode != 0 and dst.read_bytes() == prior, (language, result.stderr)
+            token = re.search(rb"--review-id ([0-9a-f]{64}) --accept-damaged-barcodes", result.stderr)
+            assert token, result.stderr
+            approval = ["--review-id", token.group(1).decode()]
+            assert host.run(*opts, *approval, "--accept-warnings").returncode != 0
+            assert dst.read_bytes() == prior
+            other = folder / "other.tpl"
+            another = [str(other) if arg == dst else arg for arg in opts]
+            assert host.run(*another, *approval, "--accept-damaged-barcodes").returncode != 0
+            assert not other.exists()
+            result = host.run(*opts, *approval, "--accept-damaged-barcodes")
+            assert result.returncode == 0, result.stderr
+            assert host.run(*opts, *approval, "--accept-damaged-barcodes").returncode != 0
+        assert result.returncode == 0, result.stderr
+        assert not host.read("history")["jobs"]
+        return dst.read_bytes()
     req, reply = folder / "engine.json", folder / "reply.json"
     operation = dict(operation="export_template", input=str(src), output=str(dst),
                      dpmm=8, language=language)
@@ -119,7 +142,7 @@ def paired_inputs(host, fixture):
             data = design(path, "gone", hidden=flag == "hidden")
             with TemporaryDirectory(dir=host.base) as tmp:
                 folder = Path(tmp)
-                tpl = export_template(host, folder, data, language)
+                tpl = export_template(host, folder, data, language, damage=flag == "shown")
                 out = preview(host, folder, data, language, "D56789")
                 pixels.append((out / "page-1.png").read_bytes())
                 filled = (out / "filled.job").read_bytes()
@@ -128,6 +151,13 @@ def paired_inputs(host, fixture):
                 again.mkdir()
                 reopened = preview(host, again, tpl, language, "D56789", raw=True)
                 assert (reopened / "filled.job").read_bytes() == filled
+                if "template_export_v1" in host.identity["capabilities"]:
+                    proof = json.loads((out / "analysis.json").read_bytes())
+                    raw = json.loads((reopened / "analysis.json").read_bytes())
+                    assert len(proof["coverage"]["pages"][0]) == (2 if flag == "shown" else 1)
+                    assert proof["quality"]["damaged_barcodes"] == int(flag == "shown")
+                    assert "coverage" not in raw and raw["version"] == 4
+                    assert not (reopened / "symbol-masks.bin").exists()
         assert pixels[0] == pixels[1], path
 
 
