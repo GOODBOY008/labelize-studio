@@ -293,3 +293,85 @@ fn every_design_symbology_is_checked_before_a_full_cover() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn bound_artwork_cannot_disappear_or_downgrade_to_an_unchecked_job() -> Result<()> {
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(tmp.path().join("app"))?)?;
+    for (language, kind) in [
+        ("zpl", DocumentKind::Zpl),
+        ("epl", DocumentKind::Epl),
+        ("tspl", DocumentKind::Tspl),
+        ("cpcl", DocumentKind::Cpcl),
+        ("dpl", DocumentKind::Dpl),
+    ] {
+        for layer in ["clear", "gone", "hidden"] {
+            let root = tempfile::tempdir_in(tmp.path())?;
+            let dir = root.path();
+            let mut req = request(dir, OutputFormat::Png, RenderMode::Raster);
+            req.settings.width_mm = 100.;
+            req.output = JobOutput::Inspect;
+            let mut doc = serde_json::to_value(design(layer))?;
+            let mut var = doc["objects"][0].clone();
+            var["x"] = json!(57.);
+            var["style"]["visible"] = json!(true);
+            var["text"] = json!("{{side}}");
+            var["variable"] = json!(true);
+            doc["objects"].as_array_mut().unwrap().push(var);
+            doc["samples"] = json!({"side":"ABC123"});
+            let source = serde_json::to_vec(&doc)?;
+            fs::write(&req.input, &source)?;
+            let binding = dir.join("binding");
+            let manifest = dir.join("bind.json");
+            fs::write(
+                &manifest,
+                serde_json::to_vec(&json!({"kind":"design","input":req.input,
+                "settings":req.settings,"template":{"language":language,"values":{"side":"ABC123"}}}))?,
+            )?;
+            assert_eq!(
+                engine.call(
+                    Operation::BindDesignV1 {
+                        request: manifest,
+                        directory: binding.clone()
+                    },
+                    None
+                )?,
+                json!(true)
+            );
+            req.input = binding.join("filled.job");
+            req.kind = kind;
+            let file = binding.join(TEMPLATE_MAP);
+            let digest = JobReportV2::input_digest(&fs::read(&file)?);
+            let map = TemplateMap::load(&file, &digest)?;
+            let symbols = map.symbols.as_ref().unwrap();
+            assert_eq!(SourceSymbol::inventory(&source)?, symbols.inventory);
+            assert_eq!(
+                symbols.native.len(),
+                1 + usize::from(layer != "hidden" && language == "dpl")
+            );
+            let reply = engine.bound_output(&req, &digest, None)?;
+            let report = reply.report()?;
+            let coverage = report.coverage.as_ref().unwrap();
+            assert_eq!(coverage.pages[0].len(), 1 + usize::from(layer != "hidden"));
+            assert_eq!(report.damaged_barcodes(), usize::from(layer == "gone"));
+            if layer == "gone" {
+                let mut other = coverage.clone();
+                let a = other.pages[0][0].element;
+                other.pages[0][0].element = other.pages[0][1].element;
+                other.pages[0][1].element = a;
+                assert!(other.check_bound(&map, report).is_err());
+                assert!(engine.bound_job_v4(&req, &digest, None).is_err());
+                req.expected_report_id = Some(report.report_id.clone());
+                req.output = JobOutput::Render;
+                let masks = binding.join(SYMBOL_MASKS);
+                let mut packed = fs::read(&masks)?;
+                packed[0] ^= 1;
+                fs::write(&masks, &packed)?;
+                assert!(engine.bound_output(&req, &digest, None).is_err());
+                assert!(!req.directory.exists());
+            }
+        }
+    }
+    Ok(())
+}

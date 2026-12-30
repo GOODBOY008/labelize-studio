@@ -6,6 +6,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, ops::Range, path::Path};
 
+/// Reserved private placement IDs distinguish artwork from parsed records.
+pub const ARTWORK_BASE: usize = 1_000_000;
 pub const DESIGN_OUTPUT: &str = "design_output_v1";
 pub const BOUND_OUTPUT: &str = "bound_output_v1";
 pub const TEMPLATE_EXPORT: &str = "template_export_v1";
@@ -345,6 +347,41 @@ mod tests {
 }
 
 impl DesignCoverage {
+    pub fn check_bound(&self, map: &TemplateMap, report: &JobReportV2) -> Result<()> {
+        let symbols = map.symbols.as_ref().context("Missing design symbol map")?;
+        self.check_inventory(&map.source_sha256, &symbols.inventory, report.pages.len())?;
+        for (items, page) in self.pages.iter().zip(&report.pages) {
+            let layout = page.template.as_ref().context("Missing field placements")?;
+            for item in items {
+                let object = item.source.object;
+                let native = symbols.native.iter().any(|n| n.object == object);
+                if !native {
+                    ensure!(
+                        item.element == Some(ARTWORK_BASE + object),
+                        "Incorrect artwork identity"
+                    );
+                } else if let Some(id) = item.element {
+                    ensure!(id < ARTWORK_BASE, "Incorrect native barcode identity");
+                    let field = layout.source(id);
+                    if item.source.variable {
+                        let placement = field.context("Missing native field placement")?;
+                        ensure!(
+                            placement.object == Some(object)
+                                && map
+                                    .fields
+                                    .get(placement.field.wrapping_sub(1))
+                                    .is_some_and(|f| f.source.role == FieldRole::Barcode),
+                            "Wrong bound barcode placement"
+                        );
+                    } else {
+                        ensure!(field.is_none(), "Fixed barcode cannot be a variable field");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A complete count is necessary but insufficient. Every risk must also
     /// refer to the same distinct placed element (or an explicit omission).
     pub(super) fn check_results(&self, report: &JobReportV2) -> Result<()> {
@@ -361,6 +398,13 @@ impl DesignCoverage {
                         == page.omitted_barcodes,
                 "Incorrect number of checked symbols"
             );
+            if layout.template.is_none() {
+                ensure!(
+                    symbols.iter().all(|s| s.source.object <= 100
+                        && s.element == Some(ARTWORK_BASE + s.source.object)),
+                    "Incorrect direct artwork identity"
+                );
+            }
             let mut damaged = BTreeSet::new();
             let mut missing = BTreeSet::new();
             let mut uncertain = BTreeSet::new();

@@ -347,6 +347,23 @@ impl Client {
         )
     }
 
+    pub fn bound_output(
+        &self,
+        request: &protocol::JobRequestV2,
+        map_sha256: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        run_diagnostics_with_map(
+            protocol::Diagnostics::V5,
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+            Some(map_sha256),
+        )
+    }
+
     pub fn design_output(
         &self,
         request: &protocol::JobRequestV2,
@@ -651,6 +668,12 @@ fn invoke(
             "This engine cannot report device constraints"
         );
         128 * 1024
+    } else if matches!(&operation, Operation::BindDesignV1 { .. }) {
+        ensure!(
+            identity.supports_bound_output(),
+            "This design needs barcode-aware binding support"
+        );
+        1024 * 1024
     } else if matches!(&operation, Operation::BindTemplateV4 { .. }) {
         ensure!(
             identity.supports_field_origins(),
@@ -663,6 +686,13 @@ fn invoke(
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
+    } else if let Operation::RenderBoundV1 { request, .. } = &operation {
+        ensure!(
+            identity.supports_bound_output(),
+            "This bound design requires a newer engine"
+        );
+        request.validate()?;
+        4 * 1024 * 1024
     } else if let Operation::RenderDesignV1 { request } = &operation {
         ensure!(
             identity.supports_design_output()
@@ -873,6 +903,13 @@ fn run_diagnostics_with_map(
                 digest,
             )?;
             map.check_job(request, &input)?;
+            ensure!(
+                map.symbols.is_some() == (operation == protocol::Diagnostics::V5),
+                "Mismatched template evidence version"
+            );
+            if let Some(symbols) = &map.symbols {
+                symbols.read_masks(&request.input)?;
+            }
             Ok::<_, anyhow::Error>(map)
         })
         .transpose()?;
@@ -880,6 +917,10 @@ fn run_diagnostics_with_map(
         binary,
         identity,
         match operation {
+            protocol::Diagnostics::V5 if map_sha256.is_some() => Operation::RenderBoundV1 {
+                request: Box::new(request.clone()),
+                map_sha256: map_sha256.context("Missing map digest")?.into(),
+            },
             protocol::Diagnostics::V5 => Operation::RenderDesignV1 {
                 request: Box::new(request.clone()),
             },
@@ -915,7 +956,10 @@ fn run_diagnostics_with_map(
             report.template_digest() == map_sha256,
             "Missing or unexpected template field evidence"
         );
-        let explained = operation == protocol::Diagnostics::V4 && identity.supports_job_reasons();
+        let explained = matches!(
+            operation,
+            protocol::Diagnostics::V4 | protocol::Diagnostics::V5
+        ) && identity.supports_job_reasons();
         ensure!(
             report
                 .pages
@@ -925,6 +969,13 @@ fn run_diagnostics_with_map(
             "Missing or unexpected media reason"
         );
         if let Some(map) = map {
+            if map.symbols.is_some() {
+                report
+                    .coverage
+                    .as_ref()
+                    .context("Missing bound symbol evidence")?
+                    .check_bound(&map, report)?;
+            }
             for page in &report.pages {
                 page.template
                     .as_ref()

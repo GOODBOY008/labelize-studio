@@ -208,6 +208,14 @@ pub enum Operation {
         request: PathBuf,
         directory: PathBuf,
     },
+    BindDesignV1 {
+        request: PathBuf,
+        directory: PathBuf,
+    },
+    RenderBoundV1 {
+        request: Box<JobRequestV2>,
+        map_sha256: String,
+    },
     RenderDesignV1 {
         request: Box<JobRequestV2>,
     },
