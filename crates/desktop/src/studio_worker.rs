@@ -157,7 +157,12 @@ pub enum ExportInput {
         bytes: Vec<u8>,
         preview_engine: Option<Identity>,
     },
-    Filled(Arc<tempfile::TempDir>, Identity, TemplateBinding),
+    Filled(
+        Arc<tempfile::TempDir>,
+        Identity,
+        TemplateBinding,
+        DocumentKind,
+    ),
 }
 
 impl ExportInput {
@@ -170,7 +175,7 @@ impl ExportInput {
                 atomic_write(input, &bytes)?;
                 Ok(preview_engine.unwrap_or_else(|| active_engine.clone()))
             }
-            Self::Filled(preview, expected, binding) => {
+            Self::Filled(preview, expected, binding, original) => {
                 anyhow::ensure!(
                     active_engine == &expected,
                     "Labelize engine changed; refresh the parameter preview before exporting"
@@ -179,6 +184,10 @@ impl ExportInput {
                     binding.map_sha256.is_some() == expected.supports_field_origins(),
                     "Refresh the template preview to restore the field map"
                 );
+                if original == DocumentKind::Design {
+                    anyhow::ensure!(expected.supports_bound_output() && binding.map_sha256.is_some(),
+                        "This design needs a barcode-aware engine. Update or restore it and refresh the preview.");
+                }
                 if let Some(map) = binding.map_sha256.as_deref() {
                     TemplateMap::copy_checked(
                         &preview.path().join(TEMPLATE_MAP),
@@ -213,9 +222,10 @@ pub fn preflight(
     let engine = Client::new(paths)?;
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("input");
+    let bound = matches!(&source, ExportInput::Filled(_, _, _, DocumentKind::Design));
     let template = match &source {
         ExportInput::Source { .. } => None,
-        ExportInput::Filled(_, _, binding) => Some(binding.clone()),
+        ExportInput::Filled(_, _, binding, _) => Some(binding.clone()),
     };
     let identity = source.stage(&input, &engine.identity)?;
     anyhow::ensure!(
@@ -224,7 +234,11 @@ pub fn preflight(
     );
     let id = uuid::Uuid::new_v4().to_string();
     let digest = labelize_printer_core::engine::hash(&input)?;
-    let report = if kind != DocumentKind::Design {
+    let report = {
+        anyhow::ensure!(
+            kind != DocumentKind::Design || identity.supports_design_output(),
+            "Update or restore a compatible engine to check design barcodes before exporting"
+        );
         anyhow::ensure!(
             identity.supports_diagnostics_v4(),
             "Update or restore an engine with version 4 diagnostics before exporting"
@@ -241,8 +255,14 @@ pub fn preflight(
             output: JobOutput::Inspect,
             expected_report_id: None,
         };
-        let result = if let Some(map) = template.as_ref().and_then(|t| t.map_sha256.as_deref()) {
-            engine.bound_job_v4(&request, map, None)?
+        let result = if kind == DocumentKind::Design {
+            engine.design_output(&request, None)?
+        } else if let Some(map) = template.as_ref().and_then(|t| t.map_sha256.as_deref()) {
+            if bound {
+                engine.bound_output(&request, map, None)?
+            } else {
+                engine.bound_job_v4(&request, map, None)?
+            }
         } else {
             engine.job_v4(&request, None)?
         };
@@ -257,15 +277,14 @@ pub fn preflight(
             "Input changed during inspection"
         );
         Some(report.clone())
-    } else {
-        None
     };
+    let bound_design = template.clone().filter(|_| bound);
     Ok(PreparedExport {
         template,
         input: directory,
         report,
         request: labelize_printer_core::DocumentSubmission {
-            bound_design: None,
+            bound_design,
             id,
             title,
             language: kind,
@@ -282,6 +301,10 @@ impl PreparedExport {
     pub fn submit(mut self, paths: &AppPaths, consent: Consent) -> Result<JobRecord> {
         let identity = self.request.engine.clone();
         let digest = self.request.input_sha256.clone();
+        anyhow::ensure!(
+            self.report.is_some(),
+            "Refresh the export review before submitting"
+        );
         if let Some(report) = self.report {
             self.request.confirmation = Some(Confirmation::for_input(
                 &self.request.id,
@@ -480,7 +503,12 @@ mod tests {
                 assert_eq!(report.summary.outside_barcodes, 1);
                 let checked = preflight(
                     &paths,
-                    ExportInput::Filled(shown.directory, shown.engine, shown.binding.unwrap()),
+                    ExportInput::Filled(
+                        shown.directory,
+                        shown.engine,
+                        shown.binding.unwrap(),
+                        kind,
+                    ),
                     DocumentKind::Epl,
                     settings.clone(),
                     file.into(),
@@ -491,6 +519,11 @@ mod tests {
             }
             assert_ne!(pair[0].report_id, pair[1].report_id);
             assert_ne!(pair[0].template_digest(), pair[1].template_digest());
+            // Only the original can attest to coverage of flattened artwork.
+            assert_eq!(pair[0].version, 5);
+            assert!(pair[0].coverage.take().is_some());
+            assert!(pair[1].coverage.is_none());
+            pair[0].version = 4;
             for item in &mut pair {
                 for page in &mut item.pages {
                     assert!(page.template.take().is_some());
@@ -578,7 +611,12 @@ mod tests {
             assert_eq!(raw.analysis.as_ref(), Some(&plain));
             let checked = preflight(
                 &paths,
-                ExportInput::Filled(shown.directory, shown.engine, shown.binding.unwrap()),
+                ExportInput::Filled(
+                    shown.directory,
+                    shown.engine,
+                    shown.binding.unwrap(),
+                    DocumentKind::Zpl,
+                ),
                 DocumentKind::Zpl,
                 settings.clone(),
                 "submitted".into(),
