@@ -19,6 +19,12 @@ for target in targets:
         assert manifest['source_commit'] == os.environ['GITHUB_SHA'], 'Adapter commit mismatch'
     assert manifest['lock_sha256'] == hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest(), 'Build lock mismatch'
     assert identity['target'] == target
+    # A branch can test each operation in isolation. Publishing an adapter
+    # that can only check some design exits would expose unsafe fallbacks.
+    if os.environ.get('GITHUB_EVENT_NAME') != 'pull_request':
+        required = {'design_output_v1', 'bound_output_v1', 'template_export_v1'}
+        if not required <= set(identity['capabilities']):
+            raise ValueError(f'Incomplete design coverage on {target}')
     assert identity['protocol'] == 1 and set(range(1, 6)) <= set(identity['design_versions'])
     assert {'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2', 'job_diagnostics_v3', 'job_diagnostics_v4',
             'bind_template_v3', 'bind_template_v4', 'device_capabilities_v1', 'job_reasons_v1', 'job_declared_copies_v1'} <= set(identity['capabilities'])
