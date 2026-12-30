@@ -195,7 +195,8 @@ jobs:
 
   compatibility:
     needs: [discover, linux]
-    if: github.event_name != 'pull_request' && needs.discover.outputs.needed == 'true'
+    # Test the exact packaged engine against both hosts before merging as well.
+    if: needs.discover.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

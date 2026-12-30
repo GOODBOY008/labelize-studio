@@ -1,16 +1,29 @@
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 from argparse import Namespace
 import urllib.error
 
-from compatibility import legacy_cpcl, verify_delivery
+from compatibility import host_environment, legacy_cpcl, verify_delivery
 from release import discover
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_explicit_probe_does_not_inherit_login_service_markers(self):
+        root = Path('isolated')
+        home = root / 'profile'
+        with patch.dict(os.environ, INVOCATION_ID='runner', XPC_SERVICE_NAME='com.labelize.printer'):
+            env = host_environment(root, home)
+            self.assertNotIn('INVOCATION_ID', env)
+            self.assertNotIn('XPC_SERVICE_NAME', env)
+            self.assertEqual(env['LABELIZE_PRINTER_HOME'], str(home))
+            self.assertEqual(env['HOME'], str(root))
+            self.assertEqual(os.environ['INVOCATION_ID'], 'runner')
+            self.assertEqual(os.environ['XPC_SERVICE_NAME'], 'com.labelize.printer')
+
     def test_upgrade_preserves_the_old_program(self):
         self.assertIn(b'BARCODE 128 2 3 80 79 80 ABC123', legacy_cpcl())
 
