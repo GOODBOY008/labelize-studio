@@ -4,6 +4,33 @@ Updated 2026-12-30. [README](../README.md) · [Development guide](development.md
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
 
+## Template fields and device constraints (development checks, 2026-12-30)
+
+The macOS arm64 candidate used Labelize 1.16.6 and adapter revision 2.
+These checks used temporary profiles, printer files and synthetic orders.
+
+- The [field tests](../crates/engine/tests/template_origins.rs) cover the
+  five languages, three object arrangements and two input sources. Empty
+  barcode values produced no printable job in all 30 cases. A second pass
+  with the key omitted also produced no job. When the rectangle came first,
+  the design kept object 2 for both the barcode and its caption. The same
+  ZPL file opened independently reported only fields 1 and 2.
+- In 90 paired records, the 180 previews matched the original filled bytes
+  and quality evidence. At 8 dots/mm, a barcode reached dot 413 beyond
+  the box ending at 320. The adjacent mark overlapped it by 77 dots.
+  Removing the mark preserved the same position and allowed direct export.
+  The 35 records with intact ink outside the design box needed no additional
+  approval. The 35 previously missed collisions all had measured ink damage.
+- The [device tests](../crates/engine/tests/device_constraints.rs) compared
+  the adapter with the SDK across five languages and both resolutions.
+  Repeated queries reused the same data. Engine selection, rollback and a
+  missing operation invalidate earlier advice. English and Chinese warnings
+  use the same reason codes even when the engine's fallback text changes.
+- Both archived sets of shipping templates bound the original job bytes.
+  All 80 symbols in 40 rendered labels decoded correctly. The four CPCL
+  margin warnings on the second record and the EPL media warnings remained.
+  These scans check rendered images. Physical printer tests remain separate.
+
 ## Printed barcode quality (development checks, 2026-12-30)
 
 The source build used Labelize 1.16.5 and diagnostic operation 4 under
