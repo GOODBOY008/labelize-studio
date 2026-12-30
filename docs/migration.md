@@ -6,18 +6,26 @@ under one application name. The system print dialog still lists **Labelize Print
 
 ## Upgrading a Studio workspace and print history
 
-This build uses database schema 5. Before upgrading, finish active
+This source build uses database schema 6. Before upgrading, finish active
 exports, quit all old Studio windows and stop the old background process.
 The local control socket is versioned so an old service cannot silently
 ignore new print settings. The explicit `stop` command can still ask a
 previous service to shut down when idle.
 
-Schema 5 preserves older jobs, per-page reports, engine pins and delivery
-receipts. New printer-language exports and explicit retries with the current
+Schema 6 preserves older jobs, per-page reports, engine pins and delivery
+receipts. A newly accepted design keeps its original source or its verified
+binding and private barcode evidence. Keep the complete job directory. If
+those files are missing or changed, Studio cannot safely repeat the job from
+printer commands alone.
+
+New printer-language exports and explicit retries with the current
 engine require version 4 job diagnostics. If you roll the engine back, you
 can still edit and preview compatible files. New command exports wait for
 an engine with the required checks. Restoring the original engine lets
-existing jobs resume under their own policy.
+existing jobs resume under their own policy. Direct and filled design
+exports require the corresponding design checks. If an earlier task has
+no verifiable original, inspect its delivery status before submitting a
+fresh copy from the editable design.
 
 The control socket uses `labelize-v5`. A fresh export requires a new
 decision for any missing or damaged barcodes.
@@ -31,8 +39,8 @@ packages. Allow room for a complete database backup. If an old worker,
 installation lock or insufficient free space prevents migration, resolve that
 condition and reopen Studio.
 
-On first use Studio takes an exclusive ownership lock, copies a schema 1, 2, 3 or 4
-database including committed WAL data into a new
+On first use Studio takes an exclusive ownership lock, copies a database
+from schemas 1 through 5 including committed WAL data into a new
 `printer-v<previous-schema>-<uuid>.sqlite3` file and checks the copy before
 applying a transaction. If the upgrade fails, the original database stays at
 its previous version. Reopen it after resolving the issue. The existing `workspace/`
