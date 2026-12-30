@@ -851,6 +851,19 @@ impl Studio {
             .and_then(|p| p.analysis.as_ref())
             .map(|r| r.report_id.clone());
         let previous_view = self.preview.is_some();
+        if self.kind == DocumentKind::Design
+            && self.fresh_preview().is_some_and(|p| {
+                if self.parameter_mode {
+                    !p.engine.supports_bound_output()
+                } else {
+                    !p.engine.supports_design_output()
+                }
+            })
+        {
+            self.notice = Some(Err(Text::DesignEngineRequired.into()));
+            cx.notify();
+            return;
+        }
         if kind != DocumentKind::Design
             && self
                 .fresh_preview()
@@ -3117,14 +3130,25 @@ impl Render for Studio {
         let additional = quality.is_some_and(|q| !q.findings.is_empty());
         let info_only = !high_risk
             && !additional
-            && page_facts.is_some_and(|p| p.summary.warnings == 0 && p.summary.info > 0);
-        let print_warnings = if let Some(page) = page_facts {
+            && quality.is_some()
+            && page_facts.is_some_and(|p| p.summary.warnings == 0);
+        let print_warnings = if let (Some(report), Some(page)) = (analysis, page_facts) {
             let mut details = Vec::new();
             if quality.is_none() {
                 details.push(self.t(Text::ReportLegacy).to_owned());
             }
             if high_risk || additional || page.summary.affected_pages > 0 {
-                details.push(self.language.page_report(page, integrity, quality));
+                details.push(self.language.page_report(report, page, integrity, quality));
+            }
+            if self.kind == DocumentKind::Design && report.coverage.is_none() {
+                details.push(self.t(Text::DesignEngineRequired).to_owned());
+            } else if self.parameter_mode
+                || report
+                    .coverage
+                    .as_ref()
+                    .is_some_and(|c| c.pages.iter().any(|p| !p.is_empty()))
+            {
+                details.push(self.language.inspection_scope(report));
             }
             (!details.is_empty()).then(|| details.join("\n"))
         } else {

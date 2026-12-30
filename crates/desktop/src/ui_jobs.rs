@@ -243,7 +243,7 @@ fn diagnostic(report: &JobReportV2, language: Language) -> Option<Diagnostic> {
     });
     // Keep the master-detail view short. The full report and confirmation
     // dialog still enumerate every finding, page and copy.
-    let text = language.page_report(page, integrity, quality);
+    let text = language.page_report(report, page, integrity, quality);
     // The first four lines identify the page, copy, symbol and overlap.
     // The complete report retains dot coordinates and byte offsets.
     let lines = if impact.is_some_and(|area| area.occluded) {

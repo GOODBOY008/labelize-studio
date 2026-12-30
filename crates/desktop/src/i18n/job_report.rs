@@ -128,7 +128,10 @@ impl Language {
         ));
         items.join("\n")
     }
-    fn field_label(self, page: &JobPageV2, element: usize) -> Option<String> {
+    fn field_label(self, report: &JobReportV2, page: &JobPageV2, element: usize) -> Option<String> {
+        if let Some(n) = report.design_object(page.number.saturating_sub(1), element) {
+            return Some(self.format(Text::SourceObject, &[("number", &n.to_string())]));
+        }
         let source = page.template.as_ref()?.source(element)?;
         let (label, number) = match source.object {
             Some(n) => (Text::SourceObject, n),
@@ -137,7 +140,12 @@ impl Language {
         Some(self.format(label, &[("number", &number.to_string())]))
     }
 
-    fn quality_finding(self, page: &JobPageV2, finding: &QualityFinding) -> String {
+    fn quality_finding(
+        self,
+        report: &JobReportV2,
+        page: &JobPageV2,
+        finding: &QualityFinding,
+    ) -> String {
         use QualityFinding::*;
         let mut lines = Vec::new();
         match finding {
@@ -185,10 +193,14 @@ impl Language {
                     "maxicode" => "MaxiCode",
                     _ => self.text(Text::ReportBarcode),
                 };
-                lines.push(self.format(
-                    kind,
-                    &[("symbol", symbol), ("element", &b.element.to_string())],
-                ));
+                let label = match report.design_object(page.number.saturating_sub(1), b.element) {
+                    Some(n) => self.format(Text::SourceObject, &[("number", &n.to_string())]),
+                    None => self.format(
+                        Text::SourcePrintElement,
+                        &[("number", &b.element.to_string())],
+                    ),
+                };
+                lines.push(self.format(kind, &[("symbol", symbol), ("element", &label)]));
                 if let (Some(n), Some([l, t, r, bottom])) = (b.other_element, b.intersection_dots) {
                     lines.push(format!(
                         "{} · {}",
@@ -219,8 +231,10 @@ impl Language {
             Approximate { element, .. } => *element,
             Occluded(b) | QuietZone(b) | QuietClipped(b) | Caption(b) | Uncertain(b) => b.element,
         };
-        if let Some(source) = self.field_label(page, element) {
-            lines.insert(0, source);
+        if report.coverage.is_none() || matches!(finding, Approximate { .. }) {
+            if let Some(source) = self.field_label(report, page, element) {
+                lines.insert(0, source);
+            }
         }
         if let Some(span) = finding.bytes() {
             lines.push(self.format(
@@ -234,8 +248,17 @@ impl Language {
         lines.join("\n")
     }
 
+    pub fn inspection_scope(self, report: &JobReportV2) -> String {
+        if let Some(c) = &report.coverage {
+            let count = c.pages.iter().map(Vec::len).sum::<usize>();
+            self.format(Text::DesignCoverage, &[("number", &count.to_string())])
+        } else {
+            self.text(Text::NativeCoverage).into()
+        }
+    }
     pub fn page_report(
         self,
+        report: &JobReportV2,
         p: &JobPageV2,
         integrity: Option<&IntegrityPage>,
         quality: Option<&QualityPage>,
@@ -257,7 +280,11 @@ impl Language {
             ));
             let mut facts = q.findings.iter().collect::<Vec<_>>();
             facts.sort_by_key(|f| !matches!(f, QualityFinding::Occluded(_)));
-            items.extend(facts.into_iter().map(|f| self.quality_finding(p, f)));
+            items.extend(
+                facts
+                    .into_iter()
+                    .map(|f| self.quality_finding(report, p, f)),
+            );
         }
         if let Some(i) = integrity.filter(|i| !i.omissions.is_empty()) {
             items.push(self.format(
@@ -303,7 +330,7 @@ impl Language {
                     ElementKind::Text => Text::ObjectText,
                     ElementKind::Bitmap => Text::ReportBitmap,
                 });
-                let object = if let Some(origin) = self.field_label(p, element) {
+                let object = if let Some(origin) = self.field_label(report, p, element) {
                     format!("{origin} · {description}")
                 } else {
                     self.format(
@@ -352,7 +379,10 @@ impl Language {
         items.join("\n")
     }
     pub fn job_report(self, report: &JobReportV2) -> String {
-        let mut body = vec![self.report_summary(&ReportRef::from(report))];
+        let mut body = vec![
+            self.report_summary(&ReportRef::from(report)),
+            self.inspection_scope(report),
+        ];
         if report.damaged_barcodes() > 0 {
             body.push(self.text(Text::QualityClarity).into());
         }
@@ -382,7 +412,11 @@ impl Language {
                 p.summary.warnings == 0 && q.is_none_or(|v| v.findings.is_empty()),
             )
         });
-        body.extend(pages.into_iter().map(|(p, i, q)| self.page_report(p, i, q)));
+        body.extend(
+            pages
+                .into_iter()
+                .map(|(p, i, q)| self.page_report(report, p, i, q)),
+        );
         body.join("\n\n")
     }
 }

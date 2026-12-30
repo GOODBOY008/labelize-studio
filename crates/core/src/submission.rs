@@ -78,6 +78,76 @@ impl DocumentSubmission {
         self.cleanup(paths)
     }
 
+    /// Freeze the complete design, record and printer target before handing
+    /// a background job to the daemon. No preview receipt implies consent.
+    #[cfg(feature = "render")]
+    pub fn bind_design(
+        paths: &AppPaths,
+        source: &[u8],
+        record: crate::document::TemplateRecord,
+        mut settings: crate::Settings,
+        title: String,
+    ) -> Result<Self> {
+        use crate::document::{preview_detailed, DocumentKind, PreviewRequest, FILLED_JOB};
+        use engine::protocol::{JobReportV2, TemplateMap, TEMPLATE_MAP};
+        let client = engine::Client::new(paths)?;
+        ensure!(
+            client.identity.supports_bound_output(),
+            "Update or restore an engine that checks bound designs"
+        );
+        settings.validate_for(Some(record.language.document_kind()))?;
+        settings
+            .job_policy
+            .clock_unix_ms
+            .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        let input = tempfile::tempdir()?;
+        let path = input.path().join("source");
+        atomic_write(&path, source)?;
+        let preview = input.path().join("private");
+        let mut binding =
+            crate::approval::TemplateBinding::new(source, &serde_json::to_vec(&record)?);
+        let language = record.language.document_kind();
+        let req = PreviewRequest {
+            input: path,
+            settings: settings.clone(),
+            kind: DocumentKind::Design,
+            template: Some(record),
+        };
+        let result = preview_detailed(&client, &req, &preview, None)?;
+        let report = result
+            .analysis
+            .context("Correct the template record before submitting")?;
+        let map = preview.join(TEMPLATE_MAP);
+        let digest = engine::hash(&map)?;
+        ensure!(
+            report.template_digest() == Some(&digest) && report.coverage.is_some(),
+            "Missing design checks"
+        );
+        binding.map_sha256 = Some(digest.clone());
+        let mut submission = Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            language,
+            settings,
+            engine: client.identity.clone(),
+            input_sha256: String::new(),
+            approval: None,
+            confirmation: None,
+            bound_design: Some(binding),
+        };
+        submission.stage(paths, |dest| {
+            TemplateMap::copy_checked(&map, &dest.with_file_name(TEMPLATE_MAP), &digest)?;
+            let bytes = crate::document::read_input(&preview.join(FILLED_JOB))?;
+            ensure!(
+                JobReportV2::input_digest(&bytes) == report.input_sha256,
+                "Bound job changed after inspection"
+            );
+            atomic_write(dest, &bytes)?;
+            Ok(client.identity.clone())
+        })?;
+        Ok(submission)
+    }
+
     pub fn send(&self, paths: &AppPaths) -> Result<JobRecord> {
         let send = || {
             platform::request_work(

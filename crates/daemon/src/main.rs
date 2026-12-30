@@ -81,6 +81,12 @@ enum Action {
     Refresh,
     Submit {
         path: PathBuf,
+        /// Bind a design to native printer commands with a JSON record.
+        #[arg(long, requires = "values")]
+        template_language: Option<design::TemplateLanguage>,
+        /// Path to a UTF-8 JSON object mapping field names to strings.
+        #[arg(long, requires = "template_language")]
+        values: Option<PathBuf>,
         /// Choose pdf or png for this job, or zpl for a design.
         #[arg(long, value_parser = parse_output_format)]
         format: Option<OutputFormat>,
@@ -197,20 +203,23 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
     };
     for (index, page) in report.pages.iter().enumerate() {
         let origin = |element| {
+            if let Some(source) = report.design_object(index, element) {
+                return format!("object {source}");
+            }
             let Some(location) = page.template.as_ref().and_then(|m| m.source(element)) else {
-                return String::new();
+                return format!("element {element}");
             };
             match location.object {
-                Some(n) => format!("object {n} · "),
-                None => format!("field {} · ", location.field),
+                Some(n) => format!("object {n} · element {element}"),
+                None => format!("field {} · element {element}", location.field),
             }
         };
         if let Some(quality) = report.quality.as_ref().and_then(|q| q.pages.get(index)) {
             for finding in &quality.findings {
                 if let QualityFinding::Occluded(b) = finding {
                     let [left, top, right, bottom] = b.affected_dots;
-                    show(page, format!("{}{} element {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
-                        origin(b.element), b.symbology, b.element, b.changed_dots));
+                    show(page, format!("{} · {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
+                        origin(b.element), b.symbology, b.changed_dots));
                 }
             }
         }
@@ -221,17 +230,11 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
                 match visibility {
                     Visibility::Outside => show(
                         page,
-                        format!(
-                            "{}barcode element {element} is outside the paper",
-                            origin(element)
-                        ),
+                        format!("{} · barcode is outside the paper", origin(element)),
                     ),
                     Visibility::Partial => show(
                         page,
-                        format!(
-                            "{}barcode element {element} is clipped and may not scan",
-                            origin(element)
-                        ),
+                        format!("{} · barcode is clipped and may not scan", origin(element)),
                     ),
                     Visibility::Unknown => {}
                 }
@@ -336,6 +339,8 @@ fn run() -> Result<()> {
         Action::Status => (Request::Status, false),
         Action::Submit {
             path,
+            template_language,
+            values,
             format,
             paper,
             declared_copies,
@@ -346,6 +351,29 @@ fn run() -> Result<()> {
             let bytes = document::read_input(&path)?;
             let kind = engine::Client::new(&paths)?
                 .scope(|| document::DocumentKind::detect(&path, &bytes))?;
+            if let (Some(language), Some(record)) = (template_language, values) {
+                anyhow::ensure!(
+                    kind == document::DocumentKind::Design && !declared_copies,
+                    "Template records require the original design"
+                );
+                let mut settings = Store::open(paths.clone())?.settings()?;
+                if let Some(fmt) = format {
+                    settings.format = fmt;
+                }
+                settings.job_policy.paper = if paper.as_deref() == Some("follow") {
+                    engine::protocol::PaperMode::Follow
+                } else {
+                    engine::protocol::PaperMode::Fixed
+                };
+                let record = document::TemplateRecord {
+                    language,
+                    values: serde_json::from_slice(&engine::read_metadata(&record)?)?,
+                };
+                let submission =
+                    DocumentSubmission::bind_design(&paths, &bytes, record, settings, title)?;
+                let job = submission.send(&paths)?;
+                return show_response(&paths, Response::success(job), wait);
+            }
             if kind == document::DocumentKind::Zpl
                 && format.is_none()
                 && paper.is_none()
@@ -603,9 +631,13 @@ fn run() -> Result<()> {
     } else {
         ipc::request(&paths, request)?
     };
+    show_response(&paths, response, wait)
+}
+
+fn show_response(paths: &AppPaths, response: Response, wait: bool) -> Result<()> {
     if wait {
         let job: JobRecord = response.decode()?;
-        let result = control::wait_for_job(&paths, &job.id)
+        let result = control::wait_for_job(paths, &job.id)
             .inspect_err(|_| {
                 // A failure to load a hint must never replace the actual job error.
                 let Ok(store) = Store::open(paths.clone()) else {
