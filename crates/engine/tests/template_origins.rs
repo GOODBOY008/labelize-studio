@@ -291,3 +291,38 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn template_map_read_and_copy_share_the_metadata_budget() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let client = Client::new(&AppPaths::new(dir.join("profile"))?)?;
+    let request = request(
+        dir,
+        TemplateLanguage::Zpl,
+        DocumentKind::Design,
+        &design(true, true, true)?,
+        "ABC123",
+    )?;
+    let preview = dir.join("preview");
+    preview_detailed(&client, &request, &preview, None)?;
+    let map = preview.join(TEMPLATE_MAP);
+    let mut bytes = fs::read(&map)?;
+    // Trailing JSON whitespace keeps both examples syntactically valid.
+    bytes.resize(1024 * 1024, b' ');
+    fs::write(&map, &bytes)?;
+    let hash = engine::hash(&map)?;
+    let at_limit = dir.join("verified.json");
+    let original = TemplateMap::load(&map, &hash)?;
+    TemplateMap::copy_checked(&map, &at_limit, &hash)?;
+    assert_eq!(TemplateMap::load(&at_limit, &hash)?, original);
+
+    bytes.push(b' ');
+    fs::write(&map, &bytes)?;
+    let oversize_hash = engine::hash(&map)?;
+    let out = dir.join("oversized.json");
+    assert!(TemplateMap::load(&map, &oversize_hash).is_err());
+    assert!(TemplateMap::copy_checked(&map, &out, &oversize_hash).is_err());
+    assert!(!out.exists() && !request.settings.output_dir.exists());
+    Ok(())
+}
