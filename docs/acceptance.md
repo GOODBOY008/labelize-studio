@@ -1,6 +1,6 @@
 # Acceptance record
 
-Updated 2026-12-30. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
+Updated 2026-12-31. [README](../README.md) · [Development guide](development.md) · [Architecture](architecture.md)
 
 This record separates builds, automated protocol checks, system printing, and native desktop acceptance. Cross-compilation, a configured CI job, or a container test does not establish desktop compatibility on the corresponding target platform. Results below identify the version or development milestone to which they apply.
 
@@ -22,10 +22,24 @@ An unmodified printer file cannot establish the original object's visibility.
 For a historical comparison only, append `--reference` with the original
 1.16.6 revision 3 binaries. The old host received just the filled commands
 for template jobs. Of the 56 covered cases, 48 saved without confirmation and
-eight waited. All 56 controls saved. Future design-aware delivery must
-surface all 56 risks before publication and still deliver all controls.
-The optional reference run also covers eight order records and five bitmap
-ZPL exports. CI checks the byte pairs independently of those old decisions.
+eight waited. All 56 controls saved. The optional reference run also covers
+eight order records and five bitmap ZPL exports.
+
+With the design-aware adapter, run
+`python3 scripts/test/check-design-outputs.py --bin-dir target/release`.
+The [delivery checks](../scripts/test/check-design-outputs.py) require all
+56 risky cases to wait for explicit consent and all 56 controls to save
+directly. Four long records and two bitmap ZPL exports need explicit review.
+The other seven cases save directly. Each approved job delivers once.
+The suite also reopens the five bitmaps without source-level claims and
+exercises cancellation and combined missing and damaged barcode consent.
+
+The [record tests](../crates/engine/tests/bound_records.rs) exercise the
+same short-to-long transition in all five printer languages, including the
+fixed DPL bitmap fallback. The [template checks](../scripts/test/known-symbols.py)
+also retry one review ID from concurrent processes and after file removal.
+Use the version 5 report to inspect changed dots. A reader that happens to
+decode the remaining bars cannot establish that the symbol is intact.
 
 ## Template fields and device constraints (development checks, 2026-12-30)
 
