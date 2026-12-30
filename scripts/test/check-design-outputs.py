@@ -68,12 +68,50 @@ def check(host, case, archive):
     assert saved.is_file() and saved.suffix == "." + fmt
     assert set(target.iterdir()) - before == {saved.parent}
     assert host.read("job", ref, "--report") == report
+    if fmt == "zpl":
+        # Reopening a bitmap must not invent either original source.
+        raw = host.deliver("reopen-" + key, saved.read_bytes(), "saved", language="zpl")
+        native = host.read("job", raw["id"], "--report")
+        assert native["version"] == 4 and "coverage" not in native
+        assert native["quality"]["pages"][0]["checked_barcodes"] == 0
+        assert TOOLS["size"](Path(raw["output_files"][0]).read_bytes()) == (800, 320)
     if archive:
         shutil.copyfile(saved, archive / (key + "." + fmt))
         (archive / (key + ".json")).write_text(json.dumps(report), encoding="utf8")
     return dict(key=key, first=first, risk=risk, bytes=saved.stat().st_size,
                 sha256=sha256(saved.read_bytes()).hexdigest(), count=len(symbols),
                 report_id=report["report_id"], state=job["state"])
+
+
+def check_mixed_review(host):
+    # The first object is overprinted. The second starts beyond the fixed paper.
+    cfg = host.base / "settings.json"
+    cfg.write_text(json.dumps(dict(host.config, width_mm=55.)), encoding="utf8")
+    host.read("settings", "--file", cfg)
+    source, fields = host.base / "mixed.labelize.json", host.base / "fields.json"
+    source.write_bytes(FIXTURES["design"]("zpl", "cover"))
+    fields.write_text(json.dumps({"side": "D56789"}), encoding="utf8")
+    target = Path(host.config["output_dir"])
+    flags = ["--accept-missing-barcodes", "--accept-damaged-barcodes"]
+    for action, state in [("cancel", "cancelled"), ("approve", "saved")]:
+        title = "mixed-" + action
+        before = set(target.iterdir())
+        result = host.run("submit", source, "--title", title, "--wait", "--format", "png",
+                          "--template-language", "zpl", "--values", fields, "--paper", "fixed")
+        job, = [j for j in host.read("history")["jobs"] if j["title"] == title]
+        assert result.returncode != 0 and job["state"] == "held"
+        ref = job["id"]
+        report = host.read("job", ref, "--report")
+        assert sorted(s["body"] for s in report["coverage"]["pages"][0]) == ["damaged", "missing"]
+        revision = [ref, "--revision", str(job["lifecycle"]["revision"])]
+        for options in [[], flags[:1], flags[1:]]:
+            assert host.run("approve", *revision, *options).returncode != 0
+        assert before == set(target.iterdir())
+        host.read(action, *revision, *(flags if action == "approve" else []))
+        assert host.run("approve", *revision, *flags).returncode != 0
+        TOOLS["eventually"](lambda: host.read("job", ref)["state"] in ("failed", "held", "saved", "cancelled"))
+        assert host.read("job", ref)["state"] == state
+        assert len(set(target.iterdir()) - before) == int(state == "saved")
 
 
 def main():
@@ -103,6 +141,7 @@ def main():
                     counts = Counter(row["first"] for row in portion)
                     assert (counts["held"], counts["saved"]) == expected
             assert rows[-2]["sha256"] == rows[-1]["sha256"] and rows[-2]["report_id"] != rows[-1]["report_id"]
+            check_mixed_review(host)
             if args.archive:
                 (args.archive / "deliveries.json").write_text(json.dumps(rows, indent=2)+"\n", encoding="utf8")
         finally:
