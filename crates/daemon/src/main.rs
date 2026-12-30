@@ -202,24 +202,25 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
         }
     };
     for (index, page) in report.pages.iter().enumerate() {
-        let origin = |element| {
+        let origin = |element, kind: &str| {
             if let Some(source) = report.design_object(index, element) {
-                return format!("object {source}");
+                return format!("object {source} · {kind}");
             }
+            let native = format!("{kind} element {element}");
             let Some(location) = page.template.as_ref().and_then(|m| m.source(element)) else {
-                return format!("element {element}");
+                return native;
             };
             match location.object {
-                Some(n) => format!("object {n} · element {element}"),
-                None => format!("field {} · element {element}", location.field),
+                Some(n) => format!("object {n} · {native}"),
+                None => format!("field {} · {native}", location.field),
             }
         };
         if let Some(quality) = report.quality.as_ref().and_then(|q| q.pages.get(index)) {
             for finding in &quality.findings {
                 if let QualityFinding::Occluded(b) = finding {
                     let [left, top, right, bottom] = b.affected_dots;
-                    show(page, format!("{} · {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
-                        origin(b.element), b.symbology, b.changed_dots));
+                    show(page, format!("{} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
+                        origin(b.element, &b.symbology), b.changed_dots));
                 }
             }
         }
@@ -230,11 +231,11 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
                 match visibility {
                     Visibility::Outside => show(
                         page,
-                        format!("{} · barcode is outside the paper", origin(element)),
+                        format!("{} is outside the paper", origin(element, "barcode")),
                     ),
                     Visibility::Partial => show(
                         page,
-                        format!("{} · barcode is clipped and may not scan", origin(element)),
+                        format!("{} is clipped and may not scan", origin(element, "barcode")),
                     ),
                     Visibility::Unknown => {}
                 }
