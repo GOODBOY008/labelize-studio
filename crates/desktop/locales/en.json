@@ -570,6 +570,7 @@
     "QualityIntersection": "Overlap · %{width} × %{height} dots",
     "QualityOccluded": "%{symbol} (element %{element}) has changed bars or modules. It may not scan.",
     "QualityOther": "Overlaps printer element %{number}",
+    "QualityQuietClipped": "The clear margin of %{symbol} (element %{element}) extends beyond the paper.",
     "QualityQuiet": "Ink enters the clear margin of %{symbol} (element %{element}). Check the spacing.",
     "QualityUncertain": "Check the contrast of %{symbol} (element %{element}) where artwork overlaps.",
     "ReportBarcode": "Barcode",

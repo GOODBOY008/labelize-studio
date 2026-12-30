@@ -228,6 +228,7 @@ fn diagnostic(report: &JobReportV2, language: Language) -> Option<Diagnostic> {
             .filter_map(|f| match f {
                 QualityFinding::Occluded(b) => Some((0, b)),
                 QualityFinding::QuietZone(b)
+                | QualityFinding::QuietClipped(b)
                 | QualityFinding::Uncertain(b)
                 | QualityFinding::Caption(b) => Some((1, b)),
                 QualityFinding::Approximate { .. } => None,

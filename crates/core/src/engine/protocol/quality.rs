@@ -26,6 +26,8 @@ pub enum QualityFinding {
     Occluded(BarcodeImpact),
     #[serde(rename = "barcode.quiet_zone_intrusion")]
     QuietZone(BarcodeImpact),
+    #[serde(rename = "barcode.quiet_zone_clipped")]
+    QuietClipped(BarcodeImpact),
     #[serde(rename = "barcode.caption_occluded")]
     Caption(BarcodeImpact),
     #[serde(rename = "barcode.uncertain")]
@@ -75,7 +77,13 @@ fn span(r: &Range<usize>, source: &Range<usize>) -> bool {
 }
 
 impl BarcodeImpact {
-    fn validate(&self, source: &Range<usize>, sheet: [i64; 4], margin: bool) -> Result<()> {
+    fn validate(
+        &self,
+        source: &Range<usize>,
+        sheet: [i64; 4],
+        margin: bool,
+        outside: bool,
+    ) -> Result<()> {
         let affected = self.affected_dots;
         let area = if margin {
             self.quiet_dots
@@ -103,7 +111,8 @@ impl BarcodeImpact {
             ) && (1..=crate::MAX_INPUT_BYTES).contains(&(self.element as u64))
                 && self.bytes.as_ref().is_none_or(|r| span(r, source))
                 && inside(self.quiet_dots, self.bounds_dots)
-                && inside(sheet, affected)
+                && (inside(sheet, affected)
+                    || (outside && self.element > 1_000_000 && self.bytes.is_none()))
                 && inside(area, affected)
                 && (!margin || !inside(self.bounds_dots, affected))
                 && self
@@ -114,7 +123,10 @@ impl BarcodeImpact {
         );
         let [x, y, r, b] = affected;
         ensure!(
-            (1..=((r - x) as u64 * (b - y) as u64)).contains(&self.changed_dots)
+            (1..=(r - x)
+                .unsigned_abs()
+                .saturating_mul((b - y).unsigned_abs()))
+                .contains(&self.changed_dots)
                 && match (self.other_element, self.intersection_dots) {
                     (None, None) => true,
                     (Some(id), Some(bounds)) =>
@@ -216,11 +228,19 @@ impl QualityReport {
                     QualityFinding::Occluded(f)
                     | QualityFinding::Uncertain(f)
                     | QualityFinding::QuietZone(f)
+                    | QualityFinding::QuietClipped(f)
                     | QualityFinding::Caption(f) => {
+                        let cut = matches!(detail, QualityFinding::QuietClipped(_));
+                        ensure!(
+                            !cut || (report.version == 5 && !inside(sheet, f.affected_dots)),
+                            "Missing clipped margin"
+                        );
                         f.validate(
                             &p.source_bytes,
                             sheet,
-                            matches!(detail, QualityFinding::QuietZone(_)),
+                            cut || matches!(detail, QualityFinding::QuietZone(_)),
+                            report.version == 5
+                                && (cut || matches!(detail, QualityFinding::Caption(_))),
                         )?;
                         symbols.insert(f.element);
                         match detail {
@@ -230,7 +250,7 @@ impl QualityReport {
                             QualityFinding::Uncertain(_) => {
                                 unknown.insert(f.element);
                             }
-                            QualityFinding::QuietZone(_) => {
+                            QualityFinding::QuietZone(_) | QualityFinding::QuietClipped(_) => {
                                 margins.insert(f.element);
                             }
                             _ => {}
@@ -266,9 +286,11 @@ impl QualityReport {
 impl QualityFinding {
     pub fn bytes(&self) -> Option<&Range<usize>> {
         match self {
-            Self::Occluded(f) | Self::Caption(f) | Self::QuietZone(f) | Self::Uncertain(f) => {
-                f.bytes.as_ref()
-            }
+            Self::Occluded(f)
+            | Self::Caption(f)
+            | Self::QuietZone(f)
+            | Self::QuietClipped(f)
+            | Self::Uncertain(f) => f.bytes.as_ref(),
             Self::Approximate { bytes, .. } => Some(bytes),
         }
     }
