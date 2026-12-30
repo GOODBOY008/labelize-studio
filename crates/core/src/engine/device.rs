@@ -24,7 +24,21 @@ pub struct DeviceCache {
     entries: Mutex<Entries>,
 }
 
+#[derive(Debug)]
+struct InvalidLimits;
+
+impl std::fmt::Display for InvalidLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid device capability response")
+    }
+}
+
 impl DeviceCache {
+    /// A malformed reply must never be memoized or polled like a transient outage.
+    pub fn invalid_reply(error: &anyhow::Error) -> bool {
+        error.is::<InvalidLimits>() || error.is::<serde_json::Error>()
+    }
+
     pub fn get(
         &self,
         client: &Client,
@@ -64,7 +78,7 @@ impl DeviceCache {
             return Ok(Some(data.clone()));
         }
         let data = load()?;
-        data.validate(query)?;
+        data.validate(query).map_err(|e| e.context(InvalidLimits))?;
         let data = Arc::new(data);
         cache.items.push_front((query, data.clone()));
         cache.items.truncate(16);
@@ -126,6 +140,15 @@ mod tests {
         assert!(cache
             .lookup(&initial, 0, query, || anyhow::bail!("offline"))
             .is_err());
+        let bad = cache
+            .lookup(&initial, 0, query, || {
+                let mut data = load()?;
+                data.page_height += 1;
+                Ok(data)
+            })
+            .unwrap_err();
+        assert!(DeviceCache::invalid_reply(&bad));
+        calls.set(0);
         let mut next = initial.clone();
         for (i, (version, revision, platform, generation)) in [
             ("1.0.0", 1, "platform-a", 0),
