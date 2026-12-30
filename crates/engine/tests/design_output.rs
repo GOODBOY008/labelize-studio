@@ -375,3 +375,77 @@ fn bound_artwork_cannot_disappear_or_downgrade_to_an_unchecked_job() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn a_design_hold_never_blocks_the_next_job_or_reuses_old_consent() -> Result<()> {
+    use labelize_printer_core::{
+        approval::{Confirmation, Consent},
+        output::render_job,
+        HoldReason, JobState, Store,
+    };
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::new(tmp.path().join("profile"))?;
+    let client = Client::new(&paths)?;
+    let store = Store::open(paths.clone())?.with_engine(Some(client.identity.clone()));
+    for (i, format) in [OutputFormat::Png, OutputFormat::Pdf, OutputFormat::Zpl]
+        .into_iter()
+        .enumerate()
+    {
+        let folder = tmp.path().join(i.to_string());
+        fs::create_dir(&folder)?;
+        let req = request(&folder, format, RenderMode::Raster);
+        let enqueue = |layer: &str| -> Result<_> {
+            fs::write(&req.input, serde_json::to_vec(&design(layer))?)?;
+            store.import_document(&req.input, layer, req.kind, req.settings.clone())
+        };
+        let risk = enqueue("gone")?;
+        assert_eq!(risk.lifecycle.version, 7);
+        assert!(render_job(&paths, &risk).is_err());
+        let held = store.job(&risk.id)?;
+        assert_eq!(held.lifecycle.hold, Some(HoldReason::Approval));
+        assert!(!req.settings.output_dir.exists());
+        let good = enqueue("clear")?;
+        assert_eq!(store.queued()?.unwrap().id, good.id);
+        render_job(&paths, &good)?;
+        assert_eq!(store.job(&good.id)?.state, JobState::Saved);
+        let rev = held.lifecycle.revision;
+        let report = store.job_report(&held.id, rev)?;
+        assert_eq!(report.required_consent(), Consent::DamagedBarcodes);
+        let id = &report.report_id;
+        assert!(store
+            .confirm_report(&held.id, rev, id, Consent::Warnings)
+            .is_err());
+        assert!(store
+            .confirm_report(&held.id, rev, &"0".repeat(64), Consent::DamagedBarcodes)
+            .is_err());
+        held.review_preview(&paths, folder.join("review"))?;
+        let confirmed = store.confirm_report(&held.id, rev, id, Consent::DamagedBarcodes)?;
+        assert!(store
+            .confirm_report(&held.id, rev, id, Consent::DamagedBarcodes)
+            .is_err());
+        let proof = confirmed.lifecycle.confirmation.as_ref().unwrap();
+        assert_eq!(proof.policy_version, 5);
+        let mut target = confirmed.settings.clone();
+        target.output_dir = folder.join("elsewhere");
+        let mut other = report.clone();
+        other.engine.revision += 1;
+        other.report_id = other.semantic_id()?;
+        for (job, generation, settings, r) in [
+            (&good.id, 0, &confirmed.settings, &report),
+            (&held.id, 1, &confirmed.settings, &report),
+            (&held.id, 0, &target, &report),
+            (&held.id, 0, &confirmed.settings, &other),
+        ] {
+            let different =
+                Confirmation::for_report(job, generation, settings, r, Consent::DamagedBarcodes)?;
+            assert_ne!(proof.key, different.key);
+        }
+        render_job(&paths, &confirmed)?;
+        render_job(&paths, &confirmed)?;
+        let saved = store.job(&held.id)?;
+        assert_eq!(saved.state, JobState::Saved);
+        assert_eq!(saved.output_files.len(), 1);
+        assert_eq!(fs::read_dir(&req.settings.output_dir)?.count(), 2);
+    }
+    Ok(())
+}

@@ -254,6 +254,10 @@ pub struct Lifecycle {
 /// primary key, so a lost reply cannot turn a resend into another job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentSubmission {
+    /// A checked design compiled into printer bytes. Required even for a
+    /// background submission with no interactive confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_design: Option<crate::approval::TemplateBinding>,
     pub id: String,
     pub title: String,
     pub language: crate::document::DocumentKind,
@@ -432,6 +436,9 @@ pub enum Request {
     SubmitZpl {
         path: PathBuf,
         title: String,
+    },
+    SubmitDocumentV5 {
+        submission: Box<DocumentSubmission>,
     },
     SubmitDocumentV4 {
         submission: Box<DocumentSubmission>,

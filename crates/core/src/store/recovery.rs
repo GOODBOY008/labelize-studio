@@ -73,7 +73,19 @@ impl Store {
     }
 
     pub(super) fn reset_retry(&self, job: &mut JobRecord) -> Result<()> {
-        if job.lifecycle.version == 6 || job.template_map_digest().is_some() {
+        if job.requires_design_coverage() || job.is_design_input() {
+            ensure!(
+                self.selected_engine
+                    .as_ref()
+                    .is_some_and(|id| if job.is_design_input() {
+                        id.supports_design_output()
+                    } else {
+                        id.supports_bound_output()
+                    }),
+                "Restore a design-aware engine before retrying this job"
+            );
+        }
+        if job.expects_template_map() || job.template_map_digest().is_some() {
             ensure!(
                 self.selected_engine
                     .as_ref()
