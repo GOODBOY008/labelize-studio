@@ -189,20 +189,30 @@ pub fn preview_detailed(
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
     }
     let mut input = request.input.clone();
+    let mut map_sha256 = None;
     if !jobs || request.template.is_some() {
         let request_file = directory.join("request.json");
         let mut wire = serde_json::to_value(request)?;
         wire["settings"] = serde_json::to_value(&settings)?;
         atomic_write(&request_file, &serde_json::to_vec(&wire)?)?;
-        if request.template.is_some() && client.identity.supports_template_binding() {
+        if let Some(record) = request.template.as_ref().filter(|_| {
+            client.identity.supports_field_origins() || client.identity.supports_template_binding()
+        }) {
+            use crate::engine::protocol::{JobReportV2, TemplateMap, TEMPLATE_MAP};
             let binding = tempfile::tempdir_in(directory)?;
-            let bound: bool = serde_json::from_value(client.call(
+            let origins = client.identity.supports_field_origins();
+            let operation = if origins {
+                Operation::BindTemplateV4 {
+                    request: request_file,
+                    directory: binding.path().into(),
+                }
+            } else {
                 Operation::BindTemplateV3 {
                     request: request_file,
                     directory: binding.path().into(),
-                },
-                cancel,
-            )?)?;
+                }
+            };
+            let bound: bool = serde_json::from_value(client.call(operation, cancel)?)?;
             let report = artifact_path(binding.path(), Path::new(super::TEMPLATE_REPORT))?;
             let metadata = crate::engine::read_metadata(&report)?;
             let fields: super::TemplateReport = serde_json::from_slice(&metadata)?;
@@ -210,6 +220,22 @@ pub fn preview_detailed(
                 bound == fields.problems.is_empty(),
                 "Inconsistent template validation"
             );
+            if origins {
+                let has_object = request.kind == DocumentKind::Design || kind != DocumentKind::Zpl;
+                ensure!(
+                    fields
+                        .problems
+                        .iter()
+                        .all(|e| e.field.is_some_and(|n| n > 0)
+                            && e.role.is_some()
+                            && e.object != Some(0)
+                            && e.object.is_some() == has_object
+                            && e.template_bytes
+                                .as_ref()
+                                .is_some_and(|range| range.start < range.end)),
+                    "Incomplete template problem location"
+                );
+            }
             atomic_write(&directory.join(super::TEMPLATE_REPORT), &metadata)?;
             if !bound {
                 atomic_write(&directory.join("pages.json"), b"[]")?;
@@ -221,7 +247,27 @@ pub fn preview_detailed(
             }
             let filled = artifact_path(binding.path(), Path::new(super::FILLED_JOB))?;
             input = directory.join(super::FILLED_JOB);
-            atomic_write(&input, &super::read_input(&filled)?)?;
+            let job = super::read_input(&filled)?;
+            if origins {
+                let file = artifact_path(binding.path(), Path::new(TEMPLATE_MAP))?;
+                let data = crate::engine::read_metadata(&file)?;
+                let map: TemplateMap = serde_json::from_slice(&data)?;
+                map.validate()?;
+                ensure!(
+                    map.design == (request.kind == DocumentKind::Design)
+                        && map.kind == kind
+                        && map.dpmm == settings.dpmm
+                        && map.input_sha256 == JobReportV2::input_digest(&job)
+                        && map.input_len == job.len()
+                        && map.source_sha256 == crate::engine::hash(&request.input)?
+                        && map.values_sha256
+                            == JobReportV2::input_digest(&serde_json::to_vec(record)?),
+                    "Template map does not match the submitted document and record"
+                );
+                map_sha256 = Some(JobReportV2::input_digest(&data));
+                atomic_write(&directory.join(TEMPLATE_MAP), &data)?;
+            }
+            atomic_write(&input, &job)?;
         } else {
             let result = client.call(
                 Operation::Preview {
@@ -262,7 +308,9 @@ pub fn preview_detailed(
             output: JobOutput::Preview,
             expected_report_id: None,
         };
-        let reply = if client.identity.supports_diagnostics_v4() {
+        let reply = if let Some(digest) = map_sha256.as_deref() {
+            client.bound_job_v4(&request, digest, cancel)?
+        } else if client.identity.supports_diagnostics_v4() {
             client.job_v4(&request, cancel)?
         } else if client.identity.supports_diagnostics_v3() {
             client.job_v3(&request, cancel)?

@@ -69,7 +69,7 @@ impl Store {
         hold: bool,
     ) -> Result<()> {
         ensure!(
-            matches!(job.lifecycle.version, 4 | 5)
+            matches!(job.lifecycle.version, 4..=6)
                 && job.requires_diagnostics_v3()
                 && job.state == JobState::Processing
                 && job.transport_complete
@@ -108,7 +108,7 @@ impl Store {
     ) -> Result<JobRecord> {
         let mut job = self.job(id)?;
         ensure!(
-            matches!(job.lifecycle.version, 4 | 5)
+            matches!(job.lifecycle.version, 4..=6)
                 && job.requires_diagnostics_v3()
                 && job.lifecycle.revision == revision
                 && job.state == JobState::Held

@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use labelize::native::{Media, Target, TemplateWriter as NativeJob};
-use std::fmt::Write as _;
+use labelize::template::{encode_expression, ExpressionPart};
 mod dpl;
 mod native;
 
@@ -13,18 +13,12 @@ mod native;
 mod profiles;
 pub use profiles::{PrinterProfile, TemplateEncoding, TemplateLanguage};
 pub(super) fn expression(text: &str) -> Result<String> {
-    let mut encoded = String::new();
-    for part in parts(text)? {
-        match part {
-            Part::Field(name) => write!(encoded, "{{{{{name}}}}}")?,
-            Part::Literal(text) => {
-                for b in text.bytes() {
-                    write!(encoded, "_{b:02X}")?;
-                }
-            }
-        }
-    }
-    Ok(encoded)
+    Ok(encode_expression(parts(text)?.into_iter().map(
+        |part| match part {
+            Part::Field(name) => ExpressionPart::Variable(name),
+            Part::Literal(value) => ExpressionPart::Literal(value),
+        },
+    ))?)
 }
 
 #[derive(Clone, Copy)]
@@ -52,16 +46,40 @@ impl Rect {
 }
 
 impl DesignDocument {
+    pub fn to_zpl_template(&self, dpmm: i32) -> Result<String> {
+        Ok(String::from_utf8(
+            self.to_print_template(TemplateLanguage::Zpl, dpmm)?,
+        )?)
+    }
+
     pub fn to_print_template(&self, language: TemplateLanguage, dpmm: i32) -> Result<Vec<u8>> {
-        if language == TemplateLanguage::Zpl {
-            return Ok(self.to_zpl_template(dpmm)?.into_bytes());
-        }
+        let (writer, media, background) = self.template_layers_for(language, dpmm)?;
+        Ok(writer.finish(media, &background)?)
+    }
+
+    pub(crate) fn compile_template(
+        &self,
+        language: TemplateLanguage,
+        dpmm: i32,
+    ) -> Result<labelize::PrintTemplate> {
+        let (writer, media, background) = self.template_layers_for(language, dpmm)?;
+        Ok(writer.finish_with_origins(media, &background)?)
+    }
+
+    fn template_layers_for(
+        &self,
+        language: TemplateLanguage,
+        dpmm: i32,
+    ) -> Result<(NativeJob, Media, GrayImage)> {
         self.validate(dpmm)?;
         let profile = self.printer_profile(language);
         let lang = labelize::Language::from_name(language.extension())
             .context("Unknown printer language")?;
         let target = Target::new(lang, dpmm, render::canvas_extent(self.height_mm, dpmm))?;
-        let writer = || target.template(profile.encoding == TemplateEncoding::Utf8);
+        let writer = || match language {
+            TemplateLanguage::Zpl => target.zpl_template(),
+            _ => target.template(profile.encoding == TemplateEncoding::Utf8),
+        };
         let fixed = if language == TemplateLanguage::Dpl {
             dpl::native_background(self, &profile, dpmm, writer()?)
         } else {
@@ -80,10 +98,10 @@ impl DesignDocument {
             (TemplateLanguage::Epl, dots) => Media::EplGap(dots),
             _ => Media::Printer,
         };
-        Ok(job.finish(media, &background)?)
+        Ok((job, media, background))
     }
 
-    pub(super) fn template_layers(
+    fn template_layers(
         &self,
         dpmm: i32,
         language: TemplateLanguage,

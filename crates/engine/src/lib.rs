@@ -24,6 +24,7 @@ pub fn identity() -> Identity {
                 &engine::protocol::DIAGNOSTICS_V3,
                 &engine::protocol::DIAGNOSTICS_V4,
                 &engine::protocol::BIND_TEMPLATE_V3,
+                &engine::protocol::BIND_TEMPLATE_V4,
                 &engine::protocol::DECLARED_COPIES,
             ])
             .map(|v| (*v).into())
@@ -82,6 +83,18 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
                 document::vector_pdf(&document::read_input(&input)?, kind, &settings)?;
             paths::atomic_write(&output, &bytes)?;
             Ok(json!(count))
+        }
+        Operation::RenderBoundJobV4 {
+            request,
+            map_sha256,
+        } => Ok(serde_json::to_value(document::render_bound(
+            &request,
+            &map_sha256,
+        )?)?),
+        Operation::BindTemplateV4 { request, directory } => {
+            let request: document::PreviewRequest =
+                serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
+            Ok(json!(document::bind_template_v4(&request, &directory)?))
         }
         Operation::BindTemplateV3 { request, directory } => {
             let request: document::PreviewRequest =

@@ -138,7 +138,9 @@ fn verify_export(
             directory: scratch.path().to_owned(),
             expected_report_id: proof.map(|p| p.report_id.clone()),
         };
-        let reply = if job.requires_diagnostics_v4() {
+        let reply = if let Some(digest) = job.template_map_digest() {
+            client.bound_job_v4(&request, digest, None)?
+        } else if job.requires_diagnostics_v4() {
             client.job_v4(&request, None)?
         } else {
             client.job_v3(&request, None)?

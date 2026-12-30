@@ -170,6 +170,41 @@ impl JobRecord {
             self.input_digest(paths)? == expected,
             "Input changed after acceptance"
         );
+        self.verify_template_map(paths)
+    }
+
+    /// A mapped job cannot become an ordinary printer file when an interrupted
+    /// update loses its metadata. Delivery receipts use the original snapshot.
+    pub(crate) fn verify_template_map(&self, paths: &AppPaths) -> Result<()> {
+        use crate::engine::protocol::{TemplateMap, TEMPLATE_MAP};
+        let Some(digest) = self.template_map_digest() else {
+            ensure!(
+                self.lifecycle.version != 6,
+                "This job is missing its template evidence"
+            );
+            return Ok(());
+        };
+        let binding = self
+            .lifecycle
+            .template
+            .as_ref()
+            .context("Missing template binding")?;
+        let (file, kind) = self.label_input(paths)?.context("Missing template input")?;
+        let map = TemplateMap::load(&paths.job_dir(&self.id)?.join(TEMPLATE_MAP), digest)?;
+        ensure!(
+            self.lifecycle.version == 6
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|id| id.supports_field_origins())
+                && map.dpmm == self.settings.dpmm
+                && map.kind == kind
+                && fs::metadata(file)?.len() == map.input_len as u64
+                && Some(&map.input_sha256) == self.lifecycle.input_sha256.as_ref()
+                && map.source_sha256 == binding.source_sha256
+                && map.values_sha256 == binding.values_sha256,
+            "Template evidence no longer matches the job"
+        );
         Ok(())
     }
 
@@ -224,11 +259,12 @@ impl JobRecord {
                 .report
                 .as_ref()
                 .context("Missing export report")?;
-            return Ok(digest(&serde_json::to_vec(&(
+            let snapshot = serde_json::to_vec(&(
                 match self.lifecycle.version {
                     3 => "delivery-v3",
                     4 => "delivery-v4",
                     5 => "delivery-v5",
+                    6 => "delivery-v6",
                     _ => anyhow::bail!("Unsupported delivery evidence version"),
                 },
                 &self.id,
@@ -240,7 +276,16 @@ impl JobRecord {
                 self.lifecycle.delivery_generation,
                 &self.lifecycle.confirmation,
                 reference,
-            ))?));
+            ))?;
+            if self.lifecycle.version == 6 {
+                let source = self
+                    .lifecycle
+                    .template
+                    .as_ref()
+                    .context("Missing template evidence")?;
+                return Ok(digest(&serde_json::to_vec(&(snapshot, source))?));
+            }
+            return Ok(digest(&snapshot));
         }
         Ok(digest(&serde_json::to_vec(&(
             &self.id,

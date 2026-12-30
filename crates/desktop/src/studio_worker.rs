@@ -6,7 +6,9 @@ use labelize_printer_core::{
         TEMPLATE_REPORT,
     },
     engine::{
-        protocol::{Identity, JobOutput, JobReport, JobReportV2, JobRequestV2},
+        protocol::{
+            Identity, JobOutput, JobReport, JobReportV2, JobRequestV2, TemplateMap, TEMPLATE_MAP,
+        },
         Client,
     },
     paths::{atomic_write, private_dir},
@@ -49,11 +51,13 @@ pub fn preview(
         .tempdir_in(cache)?;
     let input = directory.path().join("input");
     atomic_write(&input, &bytes)?;
-    let binding = template
+    let mut binding = template
         .as_ref()
         .map(|record| serde_json::to_vec(record).map(|data| TemplateBinding::new(&bytes, &data)))
         .transpose()?;
-    let has_template = binding.is_some();
+    let language = template
+        .as_ref()
+        .map(|record| record.language.document_kind());
     let result = labelize_printer_core::document::preview_detailed(
         &engine,
         &PreviewRequest {
@@ -79,10 +83,49 @@ pub fn preview(
             )
         }
     };
-    let template = if has_template {
-        Some(serde_json::from_slice(&fs::read(
-            directory.path().join(TEMPLATE_REPORT),
-        )?)?)
+    let template = if let Some(language) = language {
+        let mut report: TemplateReport = serde_json::from_slice(
+            &labelize_printer_core::engine::read_metadata(&directory.path().join(TEMPLATE_REPORT))?,
+        )?;
+        if engine.identity.supports_field_origins() {
+            if report.problems.is_empty() {
+                let file = directory.path().join(TEMPLATE_MAP);
+                let digest = labelize_printer_core::engine::hash(&file)?;
+                let map = TemplateMap::load(&file, &digest)?;
+                let b = binding
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("Missing record"))?;
+                anyhow::ensure!(
+                    map.source_sha256 == b.source_sha256 && map.values_sha256 == b.values_sha256,
+                    "The source document or record changed"
+                );
+                b.map_sha256 = Some(digest);
+                let placements = bundle
+                    .analysis
+                    .iter()
+                    .flat_map(|r| r.pages.iter())
+                    .filter_map(|p| p.template.as_ref())
+                    .flat_map(|t| t.placements.iter());
+                for p in placements.filter(|p| p.exceeds_object == Some(true)) {
+                    let field = map
+                        .fields
+                        .get(p.field.wrapping_sub(1))
+                        .ok_or_else(|| anyhow::anyhow!("Unknown template field"))?;
+                    if let Some(id) = field.source.object {
+                        report
+                            .overflow
+                            .push((p.page, id, field.source.kind.clone()));
+                    }
+                }
+            }
+        } else if language == DocumentKind::Zpl {
+            // Old adapters use a field ordinal in the wire property 'object',
+            // including when they exported the file from a design internally.
+            for problem in &mut report.problems {
+                problem.field = problem.object.take();
+            }
+        }
+        Some(report)
     } else {
         None
     };
@@ -125,11 +168,22 @@ impl ExportInput {
                 atomic_write(input, &bytes)?;
                 Ok(preview_engine.unwrap_or_else(|| active_engine.clone()))
             }
-            Self::Filled(preview, expected, _) => {
+            Self::Filled(preview, expected, binding) => {
                 anyhow::ensure!(
                     active_engine == &expected,
                     "Labelize engine changed; refresh the parameter preview before exporting"
                 );
+                anyhow::ensure!(
+                    binding.map_sha256.is_some() == expected.supports_field_origins(),
+                    "Refresh the template preview to restore the field map"
+                );
+                if let Some(map) = binding.map_sha256.as_deref() {
+                    TemplateMap::copy_checked(
+                        &preview.path().join(TEMPLATE_MAP),
+                        &input.with_file_name(TEMPLATE_MAP),
+                        map,
+                    )?;
+                }
                 fs::copy(preview.path().join(FILLED_JOB), input)?;
                 Ok(expected)
             }
@@ -177,17 +231,19 @@ pub fn preflight(
             .job_policy
             .clock_unix_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
-        let result = engine.job_v4(
-            &JobRequestV2 {
-                input,
-                kind,
-                directory: directory.path().join("inspect"),
-                settings: settings.clone(),
-                output: JobOutput::Inspect,
-                expected_report_id: None,
-            },
-            None,
-        )?;
+        let request = JobRequestV2 {
+            input,
+            kind,
+            directory: directory.path().join("inspect"),
+            settings: settings.clone(),
+            output: JobOutput::Inspect,
+            expected_report_id: None,
+        };
+        let result = if let Some(map) = template.as_ref().and_then(|t| t.map_sha256.as_deref()) {
+            engine.bound_job_v4(&request, map, None)?
+        } else {
+            engine.job_v4(&request, None)?
+        };
         if let labelize_printer_core::engine::protocol::JobReplyV2::Rejected { failure } = result {
             let bytes =
                 labelize_printer_core::document::read_input(&directory.path().join("input"))?;
@@ -239,7 +295,19 @@ impl PreparedExport {
             "Engine changed. Refresh the preview before exporting"
         );
         drop(active);
+        let map = self
+            .request
+            .confirmation
+            .as_ref()
+            .and_then(|p| p.template.as_ref()?.map_sha256.clone());
         self.request.stage(paths, |dest| {
+            if let Some(map) = &map {
+                TemplateMap::copy_checked(
+                    &self.input.path().join(TEMPLATE_MAP),
+                    &dest.with_file_name(TEMPLATE_MAP),
+                    map,
+                )?;
+            }
             fs::copy(self.input.path().join("input"), dest)?;
             anyhow::ensure!(
                 labelize_printer_core::engine::hash(dest)? == digest,
@@ -364,7 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn filled_design_and_epl_share_one_review_that_changes_with_the_record() -> Result<()> {
+    fn identical_printer_jobs_share_all_risk_evidence_but_have_distinct_source_maps() -> Result<()>
+    {
         use labelize_printer_core::{
             design::TemplateLanguage, engine::protocol::PaperMode, OutputFormat,
         };
@@ -415,7 +484,15 @@ mod tests {
                 )?;
                 assert_eq!(checked.report.as_ref().unwrap().report_id, report.report_id);
                 assert!(checked.submit(&paths, Consent::Warnings).is_err());
-                pair.push(report.report_id.clone());
+                pair.push(report.clone());
+            }
+            assert_ne!(pair[0].report_id, pair[1].report_id);
+            assert_ne!(pair[0].template_digest(), pair[1].template_digest());
+            for item in &mut pair {
+                for page in &mut item.pages {
+                    assert!(page.template.take().is_some());
+                }
+                item.report_id = item.semantic_id()?;
             }
             assert_eq!(pair[0], pair[1]);
             records.push(pair.remove(0));
@@ -488,7 +565,14 @@ mod tests {
                 None,
                 Arc::new(AtomicBool::new(false)),
             )?;
-            assert_eq!(raw.analysis.as_ref(), Some(report));
+            // All printer evidence must agree when only the source map is removed.
+            let mut plain = report.clone();
+            for p in &mut plain.pages {
+                assert!(p.template.take().is_some());
+            }
+            plain.report_id = plain.semantic_id()?;
+            assert_ne!(plain.report_id, report.report_id);
+            assert_eq!(raw.analysis.as_ref(), Some(&plain));
             let checked = preflight(
                 &paths,
                 ExportInput::Filled(shown.directory, shown.engine, shown.binding.unwrap()),
@@ -499,6 +583,53 @@ mod tests {
             assert_eq!(checked.report.as_ref(), Some(report));
             assert!(checked.submit(&paths, Consent::Warnings).is_err());
             assert!(!settings.output_dir.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_markers_never_claim_the_printed_element_is_a_design_object() -> Result<()> {
+        use labelize_printer_core::{design::TemplateLanguage, engine::protocol::PaperMode};
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::new(root.path().join("profile"))?;
+        let mut settings = Settings {
+            width_mm: 40.,
+            height_mm: 40.,
+            dpmm: 8,
+            ..Default::default()
+        };
+        settings.job_policy.paper = PaperMode::Fixed;
+        let source=b"^XA\n^FO2,2^GB8,8,8^FS\n^FXLabelize field code128^FS\n^FO400,80^BY2,3,1^BCN,80,N,N,N,A^FH^FD{{code}}^FS\n^XZ\n";
+        let shown = preview(
+            &paths,
+            source.to_vec(),
+            DocumentKind::Zpl,
+            settings,
+            Some(TemplateRecord {
+                language: TemplateLanguage::Zpl,
+                values: [("code".into(), "ABC123".into())].into(),
+            }),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let report = shown.analysis.unwrap();
+        let field = report.pages[0]
+            .template
+            .as_ref()
+            .unwrap()
+            .source(2)
+            .unwrap();
+        assert_eq!((field.object, field.field), (None, 1));
+        for lang in crate::i18n::Language::ALL.iter().copied() {
+            let s = lang.job_report(&report);
+            assert!(
+                s.contains(if lang.locale() == "zh-CN" {
+                    "字段 1"
+                } else {
+                    "Field 1"
+                }),
+                "{s}"
+            );
+            assert!(!s.contains("ABC123") && !s.contains("%{"));
         }
         Ok(())
     }

@@ -128,7 +128,16 @@ impl Language {
         ));
         items.join("\n")
     }
-    fn quality_finding(self, finding: &QualityFinding) -> String {
+    fn field_label(self, page: &JobPageV2, element: usize) -> Option<String> {
+        let source = page.template.as_ref()?.source(element)?;
+        let (label, number) = match source.object {
+            Some(n) => (Text::SourceObject, n),
+            None => (Text::SourceField, source.field),
+        };
+        Some(self.format(label, &[("number", &number.to_string())]))
+    }
+
+    fn quality_finding(self, page: &JobPageV2, finding: &QualityFinding) -> String {
         use QualityFinding::*;
         let mut lines = Vec::new();
         match finding {
@@ -205,6 +214,13 @@ impl Language {
                 ));
             }
         }
+        let element = match finding {
+            Approximate { element, .. } => *element,
+            Occluded(b) | QuietZone(b) | Caption(b) | Uncertain(b) => b.element,
+        };
+        if let Some(source) = self.field_label(page, element) {
+            lines.insert(0, source);
+        }
         if let Some(span) = finding.bytes() {
             lines.push(self.format(
                 Text::ReportBytes,
@@ -240,7 +256,7 @@ impl Language {
             ));
             let mut facts = q.findings.iter().collect::<Vec<_>>();
             facts.sort_by_key(|f| !matches!(f, QualityFinding::Occluded(_)));
-            items.extend(facts.into_iter().map(|f| self.quality_finding(f)));
+            items.extend(facts.into_iter().map(|f| self.quality_finding(p, f)));
         }
         if let Some(i) = integrity.filter(|i| !i.omissions.is_empty()) {
             items.push(self.format(
@@ -286,10 +302,18 @@ impl Language {
                     ElementKind::Text => Text::ObjectText,
                     ElementKind::Bitmap => Text::ReportBitmap,
                 });
-                let object = self.format(
-                    Text::ReportObject,
-                    &[("kind", description), ("number", &element.to_string())],
-                );
+                let object = if let Some(origin) = self.field_label(p, element) {
+                    format!("{origin} · {description}")
+                } else {
+                    self.format(
+                        if p.template.is_some() {
+                            Text::PrinterElement
+                        } else {
+                            Text::ReportObject
+                        },
+                        &[("kind", description), ("number", &element.to_string())],
+                    )
+                };
                 let key = match visibility {
                     Visibility::Outside => Text::ClipOutside,
                     Visibility::Partial if kind == ElementKind::Barcode => Text::ClipBarcode,

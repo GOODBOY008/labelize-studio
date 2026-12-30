@@ -61,6 +61,18 @@ operation. Studio checks the filled bytes with the newest supported diagnostics.
 The earlier preview may reject capacity loss before a review is possible.
 A failed binding operation never falls back to a different renderer.
 
+An engine advertising `bind_template_v4` can also check a bound job with
+`render_bound_job_v4`. The binding returns a private field map. The checked
+report includes its digest and the actual positions on each page. This
+information is part of the report ID, so a raw printer file cannot reuse a
+template confirmation even when the filled bytes match. Earlier operations
+retain their original response shapes.
+
+Studio stores the map alongside the queued input and checks it again before
+resuming, retrying or delivering the job. If the map disappears, changes or
+requires an unavailable engine, that job pauses. Other jobs can continue.
+Reopening a standalone template requires no additional files.
+
 With `job_diagnostics_v4`, the host calls `render_job_v4` and validates a
 version 4 report. Its `quality` section describes changes to printed barcode
 dots, quiet zones, captions and approximated printer commands. The report

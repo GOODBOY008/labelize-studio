@@ -72,7 +72,16 @@ impl Store {
         self.put(job)
     }
 
-    pub(super) fn reset_retry(&self, job: &mut JobRecord) {
+    pub(super) fn reset_retry(&self, job: &mut JobRecord) -> Result<()> {
+        if job.lifecycle.version == 6 || job.template_map_digest().is_some() {
+            ensure!(
+                self.selected_engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.supports_field_origins()),
+                "Restore an engine with template field support before retrying this job"
+            );
+            job.verify_template_map(&self.paths)?;
+        }
         job.engine = if matches!(job.input, PrintJobInput::RasterPages { .. }) {
             None
         } else {
@@ -91,6 +100,7 @@ impl Store {
         job.state = JobState::Queued;
         job.updated_at = Utc::now().to_rfc3339();
         job.error = None;
+        Ok(())
     }
 
     pub fn decide(&self, id: &str, revision: u64, decision: Decision) -> Result<JobRecord> {
@@ -141,7 +151,7 @@ impl Store {
             (Some(HoldReason::Dependency | HoldReason::Approval), Decision::RetryCurrent) => {
                 job.verify_input(&self.paths)?;
                 job.check_target()?;
-                self.reset_retry(&mut job);
+                self.reset_retry(&mut job)?;
             }
             (Some(HoldReason::VerifyDelivery), Decision::ConfirmDelivered) => {
                 job.state = JobState::Saved;
@@ -168,7 +178,7 @@ impl Store {
                 job.lifecycle.intent = None;
                 job.output_files.clear();
                 job.page_count = 0;
-                self.reset_retry(&mut job);
+                self.reset_retry(&mut job)?;
             }
             _ => bail!("This decision does not apply to the current hold"),
         }

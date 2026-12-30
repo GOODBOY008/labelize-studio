@@ -57,6 +57,7 @@ impl DocumentSubmission {
         let dir = self.directory(paths)?;
         if fs::remove_file(dir.join("request.json")).is_ok() {
             let _ = fs::remove_file(dir.join("input"));
+            let _ = fs::remove_file(dir.join(engine::protocol::TEMPLATE_MAP));
             let _ = fs::remove_dir(dir);
         }
         Ok(())

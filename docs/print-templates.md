@@ -41,6 +41,17 @@ labelize template render shipping-logo.tpl.dpl --data second.json --dpmm 8 --wid
 
 ### Checking filled jobs in Studio
 
+Engines with `bind_template_v4` keep the field order separate from the
+design object numbers. A barcode and its readable caption can both belong
+to object 2. In an exported ZPL file they can be fields 1 and 2, since the
+file carries only the marker order. The other four formats retain object
+numbers in their directories. Opening an older file never rewrites it.
+
+A longer record can extend beyond the original object. Studio shows this
+difference when the engine can locate the ink. Review the separate paper
+and barcode findings before exporting. A field can extend past its design
+box and still print intact.
+
 Engines with `bind_template_v3` fill the template in a private directory
 before rendering. The preview and print checks read those same filled bytes.
 The host binds a decision to the source, the record and the resulting job.

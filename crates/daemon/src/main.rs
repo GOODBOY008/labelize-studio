@@ -196,12 +196,21 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
         }
     };
     for (index, page) in report.pages.iter().enumerate() {
+        let origin = |element| {
+            let Some(location) = page.template.as_ref().and_then(|m| m.source(element)) else {
+                return String::new();
+            };
+            match location.object {
+                Some(n) => format!("object {n} · "),
+                None => format!("field {} · ", location.field),
+            }
+        };
         if let Some(quality) = report.quality.as_ref().and_then(|q| q.pages.get(index)) {
             for finding in &quality.findings {
                 if let QualityFinding::Occluded(b) = finding {
                     let [left, top, right, bottom] = b.affected_dots;
-                    show(page, format!("{} element {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
-                        b.symbology, b.element, b.changed_dots));
+                    show(page, format!("{}{} element {} may not scan · {} changed dots in x [{left}, {right}), y [{top}, {bottom})",
+                        origin(b.element), b.symbology, b.element, b.changed_dots));
                 }
             }
         }
@@ -212,11 +221,17 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
                 match visibility {
                     Visibility::Outside => show(
                         page,
-                        format!("barcode element {element} is outside the paper"),
+                        format!(
+                            "{}barcode element {element} is outside the paper",
+                            origin(element)
+                        ),
                     ),
                     Visibility::Partial => show(
                         page,
-                        format!("barcode element {element} is clipped and may not scan"),
+                        format!(
+                            "{}barcode element {element} is clipped and may not scan",
+                            origin(element)
+                        ),
                     ),
                     Visibility::Unknown => {}
                 }

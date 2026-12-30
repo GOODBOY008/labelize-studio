@@ -327,6 +327,24 @@ impl Client {
         )
     }
 
+    /// Render and verify against the frozen template map beside the input.
+    pub fn bound_job_v4(
+        &self,
+        request: &protocol::JobRequestV2,
+        map_sha256: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<protocol::JobReplyV2> {
+        run_diagnostics_with_map(
+            protocol::Diagnostics::V4,
+            &self.binary,
+            &self.identity,
+            request,
+            cancel,
+            Duration::from_secs(WORKER_TIMEOUT_SECONDS),
+            Some(map_sha256),
+        )
+    }
+
     pub fn job_v4(
         &self,
         request: &protocol::JobRequestV2,
@@ -605,13 +623,27 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let limit = if matches!(&operation, Operation::BindTemplateV3 { .. }) {
+    let limit = if matches!(&operation, Operation::BindTemplateV4 { .. }) {
+        ensure!(
+            identity.supports_field_origins(),
+            "Engine cannot bind with field origins"
+        );
+        1024 * 1024
+    } else if matches!(&operation, Operation::BindTemplateV3 { .. }) {
         ensure!(
             identity.supports_template_binding(),
             "This engine cannot bind templates without rendering"
         );
         1024 * 1024
-    } else if let Operation::RenderJobV4 { request } = &operation {
+    } else if let Operation::RenderJobV4 { request } | Operation::RenderBoundJobV4 { request, .. } =
+        &operation
+    {
+        if matches!(&operation, Operation::RenderBoundJobV4 { .. }) {
+            ensure!(
+                identity.supports_field_origins(),
+                "Engine cannot check template field origins"
+            );
+        }
         ensure!(
             identity.supports_diagnostics_v4(),
             "This export requires version 4 diagnostics. Update or restore a compatible engine."
@@ -756,6 +788,18 @@ fn run_diagnostics(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<protocol::JobReplyV2> {
+    run_diagnostics_with_map(operation, binary, identity, request, cancel, timeout, None)
+}
+
+fn run_diagnostics_with_map(
+    operation: protocol::Diagnostics,
+    binary: &Path,
+    identity: &Identity,
+    request: &protocol::JobRequestV2,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+    map_sha256: Option<&str>,
+) -> Result<protocol::JobReplyV2> {
     use protocol::JobReplyV2;
     request.validate()?;
     let input = crate::document::read_input(&request.input)?;
@@ -768,15 +812,35 @@ fn run_diagnostics(
             "Expected an empty private artifact directory"
         );
     }
-    let reply: JobReplyV2 = serde_json::from_value(invoke(
+    let map = map_sha256
+        .map(|digest| {
+            ensure!(
+                identity.supports_field_origins(),
+                "Engine is missing template field support"
+            );
+            let map = protocol::TemplateMap::load(
+                &request.input.with_file_name(protocol::TEMPLATE_MAP),
+                digest,
+            )?;
+            map.check_job(request, &input)?;
+            Ok::<_, anyhow::Error>(map)
+        })
+        .transpose()?;
+    let response = invoke(
         binary,
         identity,
         match operation {
             protocol::Diagnostics::V2 => Operation::RenderJobV2 {
                 request: Box::new(request.clone()),
             },
-            protocol::Diagnostics::V4 => Operation::RenderJobV4 {
-                request: Box::new(request.clone()),
+            protocol::Diagnostics::V4 => match map_sha256 {
+                Some(digest) => Operation::RenderBoundJobV4 {
+                    request: Box::new(request.clone()),
+                    map_sha256: digest.into(),
+                },
+                None => Operation::RenderJobV4 {
+                    request: Box::new(request.clone()),
+                },
             },
             protocol::Diagnostics::V3 => Operation::RenderJobV3 {
                 request: Box::new(request.clone()),
@@ -784,8 +848,23 @@ fn run_diagnostics(
         },
         cancel,
         timeout,
-    )?)?;
+    )?;
+    let reply: JobReplyV2 = serde_json::from_value(response)?;
     reply.validate_for(operation, request, identity, &input)?;
+    if let Ok(report) = reply.report() {
+        ensure!(
+            report.template_digest() == map_sha256,
+            "Missing or unexpected template field evidence"
+        );
+        if let Some(map) = map {
+            for page in &report.pages {
+                page.template
+                    .as_ref()
+                    .context("Missing page field evidence")?
+                    .validate(&map, page.number)?;
+            }
+        }
+    }
     let count = if dir.try_exists()? {
         ensure!(
             fs::symlink_metadata(dir)?.is_dir(),

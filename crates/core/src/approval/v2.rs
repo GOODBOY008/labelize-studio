@@ -151,6 +151,9 @@ impl From<&JobReportV2> for ReportRef {
 pub struct TemplateBinding {
     pub source_sha256: String,
     pub values_sha256: String,
+    /// Required for a mapped job. Older submissions retain their exact digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_sha256: Option<String>,
 }
 
 impl TemplateBinding {
@@ -158,6 +161,7 @@ impl TemplateBinding {
         Self {
             source_sha256: JobReportV2::input_digest(source),
             values_sha256: JobReportV2::input_digest(record),
+            map_sha256: None,
         }
     }
 }
@@ -193,7 +197,8 @@ impl Confirmation {
         template: Option<TemplateBinding>,
     ) -> Result<Self> {
         ensure!(
-            report.integrity.is_some()
+            report.template_digest() == template.as_ref().and_then(|t| t.map_sha256.as_deref())
+                && report.integrity.is_some()
                 && match report.version {
                     3 => report.engine.supports_diagnostics_v3() && report.quality.is_none(),
                     4 => report.engine.supports_diagnostics_v4() && report.quality.is_some(),
@@ -253,6 +258,7 @@ impl Confirmation {
             ensure!(
                 [&template.source_sha256, &template.values_sha256]
                     .into_iter()
+                    .chain(template.map_sha256.iter())
                     .all(|s| s.len() == 64
                         && s.bytes()
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
@@ -275,9 +281,10 @@ impl Confirmation {
             job.requires_diagnostics_v3()
                 && job.accepts_engine(engine)
                 && self.template == job.lifecycle.template
+                && (job.lifecycle.version == 6) == job.template_map_digest().is_some()
                 && matches!(
                     (job.lifecycle.version, self.policy_version),
-                    (4, INTEGRITY_POLICY) | (5, QUALITY_POLICY)
+                    (4, INTEGRITY_POLICY) | (5 | 6, QUALITY_POLICY)
                 )
                 && self.report_id.len() == 64
                 && self
@@ -333,8 +340,14 @@ impl JobRecord {
     pub fn requires_diagnostics_v4(&self) -> bool {
         self.lifecycle.version >= 5 && self.requires_diagnostics_v3()
     }
+    pub(crate) fn template_map_digest(&self) -> Option<&str> {
+        self.lifecycle.template.as_ref()?.map_sha256.as_deref()
+    }
+
     pub(crate) fn accepts_engine(&self, identity: &Identity) -> bool {
-        if self.requires_diagnostics_v4() {
+        if self.lifecycle.version == 6 {
+            identity.supports_field_origins()
+        } else if self.requires_diagnostics_v4() {
             identity.supports_diagnostics_v4()
         } else {
             identity.supports_diagnostics_v3()
@@ -348,16 +361,24 @@ impl JobRecord {
         }
     }
     pub(crate) fn reset_protocol(&mut self) {
-        self.lifecycle.version = if self.requires_diagnostics_v3() { 5 } else { 4 };
+        self.lifecycle.version =
+            if self.lifecycle.version == 6 || self.template_map_digest().is_some() {
+                6
+            } else if self.requires_diagnostics_v3() {
+                5
+            } else {
+                4
+            };
     }
 
     /// Confirm the current attempt independently of the engine's output gate.
     pub(crate) fn permits_report(&self, report: &JobReportV2) -> Result<bool> {
         ensure!(
             self.requires_diagnostics_v3()
-                && matches!(self.lifecycle.version, 4 | 5)
+                && matches!(self.lifecycle.version, 4..=6)
                 && report.complete
                 && report.version == self.report_generation()
+                && report.template_digest() == self.template_map_digest()
                 && report.quality.is_some() == self.requires_diagnostics_v4()
                 && report.integrity.is_some()
                 && self.accepts_engine(&report.engine)

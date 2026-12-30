@@ -183,27 +183,50 @@ impl Studio {
         let Some(editor) = &self.record_editor else {
             return panel;
         };
-        let problems = self
-            .preview
-            .as_ref()
-            .and_then(|p| p.template.as_ref())
-            .map(|r| r.problems.as_slice())
-            .unwrap_or_default();
+        let report = self.preview.as_ref().and_then(|p| p.template.as_ref());
+        if let Some(report) = report {
+            for (page, object, kind) in &report.overflow {
+                panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(
+                    self.language.format(
+                        Text::RecordBeyondArea,
+                        &[
+                            ("page", &page.to_string()),
+                            ("object", &object.to_string()),
+                            ("kind", &self.language.field_kind(kind)),
+                        ],
+                    ),
+                ));
+            }
+        }
+        let problems = report.map(|r| r.problems.as_slice()).unwrap_or_default();
         for (name, input) in &editor.fields {
             panel = panel
                 .child(div().text_sm().child(name.clone()))
                 .child(Input::new(input));
             for problem in problems.iter().filter(|p| p.fields.contains(name)) {
-                panel = panel.child(div().text_xs().text_color(rgb(0xa22a34)).child(
-                    self.language.format(
-                        Text::RecordFieldProblem,
-                        &[
-                            ("object", &problem.object.to_string()),
-                            ("kind", &self.language.field_kind(&problem.kind)),
-                            ("reason", &self.language.diagnostic(&problem.message)),
-                        ],
+                panel = panel.child(
+                    div().text_xs().text_color(rgb(0xa22a34)).child(
+                        self.language.format(
+                            if problem.object.is_some() {
+                                Text::RecordFieldProblem
+                            } else {
+                                Text::RecordMarkerProblem
+                            },
+                            &[
+                                (
+                                    "object",
+                                    &problem
+                                        .object
+                                        .or(problem.field)
+                                        .map(|n| n.to_string())
+                                        .unwrap_or_else(|| "?".into()),
+                                ),
+                                ("kind", &self.language.field_kind(&problem.kind)),
+                                ("reason", &self.language.diagnostic(&problem.message)),
+                            ],
+                        ),
                     ),
-                ));
+                );
             }
         }
         panel = panel

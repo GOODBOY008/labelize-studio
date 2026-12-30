@@ -191,14 +191,18 @@ fn fill(request: &PreviewRequest, directory: &Path, bytes: &[u8]) -> Result<Opti
 /// Return the exact input for subsequent v3 diagnostics. Legacy hosts still
 /// use preview(), which refuses losses that their UI cannot describe.
 pub fn bind_template(request: &PreviewRequest, directory: &Path) -> Result<bool> {
+    let bytes = binding_input(request, directory)?;
+    Ok(fill(request, directory, &bytes)?.is_some())
+}
+
+pub(super) fn binding_input(request: &PreviewRequest, directory: &Path) -> Result<Vec<u8>> {
     fs::create_dir_all(directory)?;
     ensure!(
         fs::symlink_metadata(directory)?.is_dir() && fs::read_dir(directory)?.next().is_none(),
         "Expected an empty private binding directory"
     );
     request.settings.validate_for(Some(request.kind))?;
-    let bytes = read_input(&request.input)?;
-    Ok(fill(request, directory, &bytes)?.is_some())
+    read_input(&request.input)
 }
 
 /// Invoked only in the standalone renderer process; the GUI never parses input.

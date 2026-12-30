@@ -697,9 +697,9 @@ impl Store {
         job.lifecycle.request_fingerprint = Some(fingerprint.clone());
         job.lifecycle.approval = submission.approval.clone();
         if let Some(proof) = &submission.confirmation {
-            job.reset_protocol();
             job.lifecycle.input_sha256 = Some(submission.input_sha256.clone());
             job.lifecycle.template = proof.template.clone();
+            job.reset_protocol();
             proof.verify(&job)?;
             job.lifecycle.confirmation = Some(proof.clone());
             if proof.consent != approval::Consent::NoWarnings {
@@ -729,6 +729,15 @@ impl Store {
                 "Document changed during submission"
             );
             job.lifecycle.input_sha256 = Some(digest);
+            if let Some(map) = job.template_map_digest() {
+                use crate::engine::protocol::{TemplateMap, TEMPLATE_MAP};
+                TemplateMap::copy_checked(
+                    &input.with_file_name(TEMPLATE_MAP),
+                    &dest.with_file_name(TEMPLATE_MAP),
+                    map,
+                )?;
+                job.verify_template_map(&self.paths)?;
+            }
             job.transport_complete = true;
             job.state = JobState::Queued;
             self.put(&mut job)
@@ -845,7 +854,7 @@ impl Store {
             bail!("Incomplete transport: resubmit the original print job");
         }
         let mut job = job;
-        self.reset_retry(&mut job);
+        self.reset_retry(&mut job)?;
         self.put(&mut job)?;
         Ok(job)
     }
