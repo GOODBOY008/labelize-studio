@@ -208,6 +208,9 @@ pub enum Operation {
         request: PathBuf,
         directory: PathBuf,
     },
+    RenderDesignV1 {
+        request: Box<JobRequestV2>,
+    },
     RenderJobV4 {
         request: Box<JobRequestV2>,
     },

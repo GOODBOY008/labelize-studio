@@ -343,3 +343,75 @@ mod tests {
         Ok(())
     }
 }
+
+impl DesignCoverage {
+    /// A complete count is necessary but insufficient. Every risk must also
+    /// refer to the same distinct placed element (or an explicit omission).
+    pub(super) fn check_results(&self, report: &JobReportV2) -> Result<()> {
+        use super::{ElementKind, QualityFinding as Q, Visibility};
+        let q = report.quality.as_ref().context("Missing design quality")?;
+        ensure!(
+            self.pages.len() == report.pages.len() && q.pages.len() == self.pages.len(),
+            "Missing coverage page"
+        );
+        for ((symbols, layout), page) in self.pages.iter().zip(&report.pages).zip(&q.pages) {
+            ensure!(
+                symbols.len() == page.checked_barcodes + page.omitted_barcodes
+                    && symbols.iter().filter(|s| s.element.is_none()).count()
+                        == page.omitted_barcodes,
+                "Incorrect number of checked symbols"
+            );
+            let mut damaged = BTreeSet::new();
+            let mut missing = BTreeSet::new();
+            let mut uncertain = BTreeSet::new();
+            let elements: BTreeSet<_> = symbols.iter().filter_map(|s| s.element).collect();
+            for f in &layout.findings {
+                if f.kind == Some(ElementKind::Barcode) {
+                    let element = f.element.context("Missing barcode identity")?;
+                    ensure!(elements.contains(&element), "Unattributed clipped barcode");
+                    match f.visibility {
+                        Some(Visibility::Partial) => {
+                            damaged.insert(element);
+                        }
+                        Some(Visibility::Outside) => {
+                            missing.insert(element);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for f in &page.findings {
+                let element = match f {
+                    Q::Occluded(v) => {
+                        damaged.insert(v.element);
+                        v.element
+                    }
+                    Q::Uncertain(v) => {
+                        uncertain.insert(v.element);
+                        v.element
+                    }
+                    Q::QuietZone(v) | Q::Caption(v) => v.element,
+                    Q::Approximate { element, .. } => *element,
+                };
+                ensure!(
+                    elements.contains(&element),
+                    "Unattributed design quality finding"
+                );
+            }
+            for s in symbols {
+                let expected = match s.element {
+                    None => BodyStatus::Missing,
+                    Some(e) if missing.contains(&e) => BodyStatus::Missing,
+                    Some(e) if damaged.contains(&e) => BodyStatus::Damaged,
+                    Some(e) if uncertain.contains(&e) => BodyStatus::Uncertain,
+                    _ => BodyStatus::Intact,
+                };
+                ensure!(
+                    s.body == expected,
+                    "Body result does not match its diagnostic evidence"
+                );
+            }
+        }
+        Ok(())
+    }
+}

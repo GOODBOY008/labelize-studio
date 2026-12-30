@@ -66,6 +66,28 @@ impl<'a> Scene<'a> {
         );
         let w = render::canvas_extent(self.design.width_mm, self.dpmm) * scale;
         let h = render::canvas_extent(self.design.height_mm, self.dpmm) * scale;
+        self.raster_sized(w, h, scale, antialias)
+    }
+
+    /// Render a single isolated object with the same vector text and shape
+    /// operations. Only the object, never the whole document, is copied.
+    pub(super) fn isolated(
+        design: &'a DesignDocument,
+        object: &DesignObject,
+        dpmm: i32,
+        scale: u32,
+        aa: bool,
+    ) -> Result<GrayImage> {
+        let area = symbols::area(object, dpmm);
+        let scene = Self {
+            design,
+            dpmm,
+            layers: vec![layer(design, object, dpmm)?],
+        };
+        scene.raster_sized(area.width * scale, area.height * scale, scale, aa)
+    }
+
+    fn raster_sized(&self, w: u32, h: u32, scale: u32, antialias: bool) -> Result<GrayImage> {
         validate_pixels(w, h)?;
         let mut pixmap = Pixmap::new(w, h).context("Cannot allocate output canvas")?;
         pixmap.fill(tiny_skia::Color::WHITE);

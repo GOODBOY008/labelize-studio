@@ -80,7 +80,7 @@ fn run(
                 })
             }
         },
-        Diagnostics::V3 | Diagnostics::V4 => {
+        Diagnostics::V3 | Diagnostics::V4 | Diagnostics::V5 => {
             let copies = if settings.job_policy.declared_copies {
                 CopyPolicy::Declared
             } else {
@@ -168,6 +168,7 @@ fn run(
             Diagnostics::V2 => 2,
             Diagnostics::V3 => 3,
             Diagnostics::V4 => 4,
+            Diagnostics::V5 => 5,
         },
         quality,
         integrity,
