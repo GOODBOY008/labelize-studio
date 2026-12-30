@@ -118,3 +118,71 @@ fn a_new_record_is_checked_against_the_actual_final_ink() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fixed_paper_distinguishes_missing_bars_clipped_bars_margin_and_padding() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let engine = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    let input = root.path().join("design");
+    let design = json!({"version":3,"width_mm":100,"height_mm":40,"samples":{"side":"B"},
+    "objects":[
+        {"kind":"code128","x":5,"y":3,"width":35,"height":16,"text":"ABC123","font_mm":4,
+            "stroke_mm":0.5,"style":{"background":"white","horizontal":"center"}},
+        {"kind":"text","variable":true,"x":0,"y":0,"width":4,"height":3,
+            "text":"{{side}}","font_mm":2,"stroke_mm":0.5}
+    ]});
+    fs::write(&input, serde_json::to_vec(&design)?)?;
+    // The artwork spans x=[40,320), the body [79,281), the margin ends at 301.
+    for (mm, body, consent) in [
+        (8., BodyStatus::Missing, Consent::MissingBarcodes),
+        (25., BodyStatus::Damaged, Consent::DamagedBarcodes),
+        (36., BodyStatus::Intact, Consent::Warnings),
+        (38., BodyStatus::Intact, Consent::NoWarnings),
+    ] {
+        let d = tempfile::tempdir_in(root.path())?;
+        let request = d.path().join("request");
+        let directory = d.path().join("bind");
+        let settings = labelize_printer_core::Settings {
+            width_mm: mm,
+            height_mm: 40.,
+            dpmm: 8,
+            output_dir: d.path().join("output"),
+            job_policy: JobPolicy {
+                paper: PaperMode::Fixed,
+                clock_unix_ms: Some(0),
+                declared_copies: false,
+            },
+            ..Default::default()
+        };
+        fs::write(
+            &request,
+            serde_json::to_vec(&json!({"input":input,"kind":"design","settings":settings,
+                "template":{"language":"zpl","values":{"side":"B"}}}))?,
+        )?;
+        engine.call(
+            Operation::BindDesignV1 {
+                request,
+                directory: directory.clone(),
+            },
+            None,
+        )?;
+        let digest = JobReportV2::input_digest(&fs::read(directory.join(TEMPLATE_MAP))?);
+        let req = JobRequestV2 {
+            input: directory.join(FILLED_JOB),
+            directory: d.path().join("private"),
+            kind: DocumentKind::Zpl,
+            settings,
+            output: JobOutput::Inspect,
+            expected_report_id: None,
+        };
+        let check = engine.bound_output(&req, &digest, None)?;
+        let report = check.report()?;
+        let symbols = &report.coverage.as_ref().unwrap().pages[0];
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].body, body, "{mm}mm");
+        assert_eq!(report.required_consent(), consent, "{mm}mm");
+        assert!(!req.directory.exists());
+        assert!(!req.settings.output_dir.exists());
+    }
+    Ok(())
+}
