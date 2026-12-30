@@ -253,7 +253,7 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
         let backup = fs::read(&frozen)?;
         fs::write(&frozen, b"{}")?;
         assert!(saved.verify_input(&paths).is_err());
-        fs::write(&frozen, backup)?;
+        fs::write(&frozen, &backup)?;
         saved.verify_input(&paths)?;
         fs::remove_file(&frozen)?;
         assert!(saved.verify_input(&paths).is_err());
@@ -265,6 +265,29 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
         assert_eq!(held.state, JobState::Held);
         assert_eq!(held.lifecycle.hold, Some(HoldReason::Dependency));
         assert!(!request.settings.output_dir.exists());
+        // Restoring the exact map re-enables this job. Simulate a crash
+        // after publication, before the parent has saved the receipt.
+        use labelize_printer_core::{delivery::JobLock, output, Decision};
+        assert!(held.supports_report_confirmation());
+        fs::write(&frozen, backup)?;
+        let mut resumed =
+            store.decide(&held.id, held.lifecycle.revision, Decision::ResumeOriginal)?;
+        assert_eq!(resumed.state, JobState::Queued);
+        store.claim(&mut resumed)?;
+        let lock = JobLock::acquire(&paths, &resumed.id)?;
+        output::prepare(&store, &lock, &mut resumed)?;
+        let persisted = store.job_report(&resumed.id, resumed.lifecycle.revision)?;
+        assert_eq!(persisted.report_id, report.report_id);
+        assert_eq!(persisted.template_digest(), Some(digest.as_str()));
+        lock.record_intent(&store, &mut resumed)?;
+        lock.publish(&store, &resumed)?;
+        drop(lock);
+        store.recover()?;
+        store.recover()?;
+        let delivered = store.job(&saved.id)?;
+        assert_eq!(delivered.state, JobState::Saved);
+        assert_eq!(delivered.output_files.len(), 1);
+        assert_eq!(fs::read_dir(&request.settings.output_dir)?.count(), 1);
     }
     Ok(())
 }
