@@ -58,6 +58,7 @@ impl DocumentSubmission {
         if fs::remove_file(dir.join("request.json")).is_ok() {
             let _ = fs::remove_file(dir.join("input"));
             let _ = fs::remove_file(dir.join(engine::protocol::TEMPLATE_MAP));
+            let _ = fs::remove_file(dir.join(engine::protocol::SYMBOL_MASKS));
             let _ = fs::remove_dir(dir);
         }
         Ok(())
@@ -81,7 +82,17 @@ impl DocumentSubmission {
         let send = || {
             platform::request_work(
                 paths,
-                if self
+                if self.bound_design.is_some()
+                    || self.language == crate::document::DocumentKind::Design
+                    || self
+                        .confirmation
+                        .as_ref()
+                        .is_some_and(|p| p.policy_version == 5)
+                {
+                    Request::SubmitDocumentV5 {
+                        submission: Box::new(self.clone()),
+                    }
+                } else if self
                     .confirmation
                     .as_ref()
                     .is_some_and(|proof| proof.policy_version == 4)

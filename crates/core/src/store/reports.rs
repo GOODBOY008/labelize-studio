@@ -137,7 +137,9 @@ impl Store {
             expected_report_id: None,
         };
         report.validate_for(
-            if job.requires_diagnostics_v4() {
+            if job.requires_design_coverage() {
+                engine::protocol::Diagnostics::V5
+            } else if job.requires_diagnostics_v4() {
                 engine::protocol::Diagnostics::V4
             } else {
                 engine::protocol::Diagnostics::V3
@@ -146,6 +148,13 @@ impl Store {
             job.engine.as_ref().context("Missing engine")?,
             &data,
         )?;
+        if let (Some(digest), Some(coverage)) =
+            (job.template_map_digest(), report.coverage.as_ref())
+        {
+            use engine::protocol::{TemplateMap, TEMPLATE_MAP};
+            let map = TemplateMap::load(&req.input.with_file_name(TEMPLATE_MAP), digest)?;
+            coverage.check_bound(&map, &report)?;
+        }
         let proof = Confirmation::for_input(
             id,
             job.lifecycle.delivery_generation,

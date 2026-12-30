@@ -265,6 +265,7 @@ pub fn preflight(
         input: directory,
         report,
         request: labelize_printer_core::DocumentSubmission {
+            bound_design: None,
             id,
             title,
             language: kind,

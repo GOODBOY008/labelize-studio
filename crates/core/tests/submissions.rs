@@ -21,6 +21,7 @@ fn setup() -> Result<(tempfile::TempDir, AppPaths, DocumentSubmission)> {
         design_versions: (1..=4).collect(),
     };
     let mut submission = DocumentSubmission {
+        bound_design: None,
         id: uuid::Uuid::new_v4().to_string(),
         title: "Batch".into(),
         language: DocumentKind::Epl,
@@ -123,10 +124,10 @@ fn v1_migration_includes_wal_and_is_blocked_by_an_old_owner() -> Result<()> {
     let saved: String = old_snapshot.query_row("SELECT body FROM jobs", [], |row| row.get(0))?;
     assert_eq!(saved, body.to_string());
     let version: u32 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     drop(store);
     assert_eq!(Store::open(paths.clone())?.job(&job.id)?, upgraded);
-    old.execute_batch("PRAGMA user_version=6")?;
+    old.execute_batch("PRAGMA user_version=7")?;
     assert!(Store::open(paths).is_err());
     Ok(())
 }
@@ -197,7 +198,7 @@ fn v2_upgrade_preserves_accepted_rows_and_validates_the_wal_before_switching_wri
     assert!(db.prepare("SELECT body FROM job_reports").is_err());
     db.execute("UPDATE jobs SET revision=revision-1", [])?;
     let upgraded = Store::open(paths.clone())?;
-    assert_eq!(version()?, 5);
+    assert_eq!(version()?, 6);
     assert_eq!(upgraded.job(&job.id)?, job);
     assert_eq!(
         db.query_row("SELECT body FROM jobs", [], |r| r.get::<_, String>(0))?,
@@ -263,7 +264,7 @@ fn v3_migration_backs_up_wal_and_requires_new_consent_without_rewriting_history(
     assert_eq!(version()?, 3);
     db.execute("UPDATE jobs SET revision=revision-1", [])?;
     let store = Store::open(paths.clone())?;
-    assert_eq!(version()?, 5);
+    assert_eq!(version()?, 6);
     let snapshots = fs::read_dir(&paths.root)?
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("printer-v3-"))
@@ -320,7 +321,7 @@ fn v4_upgrade_takes_a_verified_backup_preserves_original_rows_and_refuses_old_wr
     assert_eq!(version()?, 4);
     db.execute("UPDATE jobs SET body=?1 WHERE id=?2", params![body, job.id])?;
     let restored = Store::open(paths.clone())?;
-    assert_eq!(version()?, 5);
+    assert_eq!(version()?, 6);
     let saved = restored.job(&job.id)?;
     assert_eq!(saved, job);
     assert!(!saved.requires_diagnostics_v4());
@@ -345,5 +346,41 @@ fn v4_upgrade_takes_a_verified_backup_preserves_original_rows_and_refuses_old_wr
         })? == body;
     }
     assert!(found);
+    Ok(())
+}
+
+#[test]
+fn v5_profiles_are_backed_up_before_rejecting_older_design_writers() -> Result<()> {
+    let (_tmp, paths, submission) = setup()?;
+    let job = Store::open(paths.clone())?.accept_document(&submission)?;
+    let db = Connection::open(paths.database())?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=5;",
+    )?;
+    let ownership = DataOwner::acquire(&paths)?;
+    assert!(Store::open(paths.clone()).is_err());
+    drop(ownership);
+    assert_eq!(Store::open(paths.clone())?.job(&job.id)?, job);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+        6
+    );
+    let backup = fs::read_dir(&paths.root)?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("printer-v5-"))
+        .unwrap();
+    let copy =
+        Connection::open_with_flags(backup.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(
+        copy.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+        5
+    );
+    let body: String = copy.query_row("SELECT body FROM jobs WHERE id=?1", [&job.id], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(
+        serde_json::from_str::<labelize_printer_core::JobRecord>(&body)?,
+        job
+    );
     Ok(())
 }

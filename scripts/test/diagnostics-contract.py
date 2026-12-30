@@ -463,7 +463,7 @@ def check_low_space(base, current, profile, rows):
         assert snapshot(database, 2) == rows and not list(copy.glob("printer-v2-*.sqlite3"))
         subprocess.run([current / DAEMON, "--data-dir", copy, "history"],
                        check=True, capture_output=True, timeout=30)
-        assert snapshot(database, 5) == rows
+        assert snapshot(database, 6) == rows
         backup, = copy.glob("printer-v2-*.sqlite3")
         assert snapshot(backup, 2) == rows
         print("PASS J08 backup blocked by low space, original rows retained on retry")
@@ -487,7 +487,7 @@ def check_prior_hold(work, current, legacy, migration_tmpfs):
     host.directory = directory
     task = old["id"]
     before = host.read("job", task)
-    assert snapshot(database, 5) == rows
+    assert snapshot(database, 6) == rows
     backup, = host.state.glob("printer-v2-*.sqlite3")
     assert snapshot(backup, 2) == rows
     rev = str(before["lifecycle"]["revision"])

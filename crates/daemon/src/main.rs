@@ -1006,6 +1006,9 @@ fn dispatch(request: Request, service: &Arc<Service>) -> Result<serde_json::Valu
         Request::SubmitZpl { path, title } => {
             serde_json::to_value(store.import_zpl(&path, &title, "local-zpl")?)?
         }
+        Request::SubmitDocumentV5 { submission } => {
+            serde_json::to_value(store.accept_v5(&submission)?)?
+        }
         Request::SubmitDocumentV4 { submission } => {
             serde_json::to_value(store.accept_v4(&submission)?)?
         }

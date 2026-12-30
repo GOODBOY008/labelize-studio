@@ -8,7 +8,9 @@ use std::{fs, path::Path, time::Duration};
 mod recovery;
 mod reports;
 // Older hosts cannot interpret quality-bound approvals or write v5 receipts.
-const SCHEMA: u32 = 5;
+// A pre-coverage daemon must not reopen a queue containing design jobs
+// and render them through an older, unverified delivery path.
+const SCHEMA: u32 = 6;
 
 pub struct Store {
     selected_engine: Option<crate::engine::protocol::Identity>,
@@ -57,7 +59,7 @@ impl DataOwner {
 fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Result<()> {
     let mut workers = Vec::new();
     let _maintenance;
-    if matches!(version, 1..=4) {
+    if matches!(version, 1..=5) {
         _maintenance = engine::installation_lock(paths)?;
         maintenance::require_ready(paths)?;
         let pages: u64 = connection.pragma_query_value(None, "page_count", |r| r.get(0))?;
@@ -173,9 +175,9 @@ fn migrate(connection: &mut Connection, paths: &AppPaths, version: u32) -> Resul
             serde_json::from_str::<Settings>(&body).context("Cannot migrate settings")?;
         }
     }
-    // v2 and v3 already have revisions and delivery evidence. Validate it without
+    // v2 through v5 already have revisions and delivery evidence. Validate it without
     // rewriting any settings, decisions, job bodies or receipt bindings.
-    if matches!(version, 2..=4) {
+    if matches!(version, 2..=5) {
         let mut q = tx.prepare("SELECT id,state,revision,body FROM jobs")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
@@ -221,7 +223,7 @@ impl Store {
             version <= SCHEMA,
             "Database was created by a newer application version"
         );
-        let _ownership = if matches!(version, 1..=4) && owner.is_none() {
+        let _ownership = if matches!(version, 1..=5) && owner.is_none() {
             Some(DataOwner::acquire(&paths)?)
         } else {
             None
@@ -610,7 +612,30 @@ impl Store {
         }
         Ok(job)
     }
+    pub fn accept_v5(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
+        let direct = submission.language == document::DocumentKind::Design;
+        ensure!(
+            if direct {
+                submission.engine.supports_design_output() && submission.bound_design.is_none()
+            } else {
+                submission.engine.supports_bound_output()
+                    && submission
+                        .bound_design
+                        .as_ref()
+                        .is_some_and(|b| b.map_sha256.is_some())
+            } && submission
+                .confirmation
+                .as_ref()
+                .is_none_or(|p| p.policy_version == 5 && p.template == submission.bound_design),
+            "This export requires the matching design, binding and coverage-aware engine"
+        );
+        self.accept_submission(submission, submission.confirmation.is_some())
+    }
     pub fn accept_document(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
+        ensure!(
+            submission.bound_design.is_none(),
+            "This bound design requires a checked admission"
+        );
         self.accept_submission(submission, false)
     }
     pub fn accept_v3(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
@@ -628,10 +653,11 @@ impl Store {
     }
     pub fn accept_v4(&self, submission: &DocumentSubmission) -> Result<JobRecord> {
         ensure!(
-            submission
-                .confirmation
-                .as_ref()
-                .is_some_and(|proof| proof.policy_version == 4),
+            submission.bound_design.is_none()
+                && submission
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|proof| proof.policy_version == 4),
             "Review this job with version 4 diagnostics"
         );
         self.accept_submission(submission, true)
@@ -671,7 +697,8 @@ impl Store {
                 submission.engine.supports_diagnostics_v4()
                     && submission.settings.job_policy.clock_unix_ms.is_some()
                     && submission.approval.is_none()
-                    && submission.language != document::DocumentKind::Design,
+                    && (submission.language != document::DocumentKind::Design
+                        || submission.engine.supports_design_output()),
                 "This export requires a compatible diagnostics engine"
             );
         }
@@ -696,6 +723,10 @@ impl Store {
         job.engine = Some(submission.engine.clone());
         job.lifecycle.request_fingerprint = Some(fingerprint.clone());
         job.lifecycle.approval = submission.approval.clone();
+        if let Some(binding) = &submission.bound_design {
+            job.lifecycle.version = 7;
+            job.lifecycle.template = Some(binding.clone());
+        }
         if let Some(proof) = &submission.confirmation {
             job.lifecycle.input_sha256 = Some(submission.input_sha256.clone());
             job.lifecycle.template = proof.template.clone();

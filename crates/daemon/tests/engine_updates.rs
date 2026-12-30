@@ -346,6 +346,7 @@ fn a_lost_submission_reply_cannot_admit_two_jobs_or_skip_review() -> Result<()> 
     let engine = Client::new(&paths)?.identity.clone();
     settings.job_policy.paper = PaperMode::Fixed;
     let mut submission = DocumentSubmission {
+        bound_design: None,
         id: uuid::Uuid::new_v4().to_string(),
         title: "Lost reply".into(),
         language: DocumentKind::Epl,
@@ -710,6 +711,7 @@ fn reviewed_submission_binds_only_this_uuid_destination_and_generation() -> Resu
         .key
     );
     let mut req = DocumentSubmission {
+        bound_design: None,
         id: id.clone(),
         title: "Export".into(),
         language: DocumentKind::Epl,

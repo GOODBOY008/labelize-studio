@@ -190,7 +190,8 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
             output: JobOutput::Inspect,
             expected_report_id: None,
         };
-        let inspected = client.bound_job_v4(&job, &digest, None)?;
+        assert!(client.bound_job_v4(&job, &digest, None).is_err());
+        let inspected = client.bound_output(&job, &digest, None)?;
         assert_eq!(inspected.report()?.report_id, report.report_id);
         assert_ne!(
             client.job_v4(&job, None)?.report()?.report_id,
@@ -198,7 +199,7 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
         );
         let mut changed = job.clone();
         changed.settings.dpmm = 12;
-        assert!(client.bound_job_v4(&changed, &digest, None).is_err());
+        assert!(client.bound_output(&changed, &digest, None).is_err());
         let values = serde_json::to_vec(&request.template.unwrap())?;
         let mut binding = TemplateBinding::new(&data, &values);
         binding.map_sha256 = Some(digest.clone());
@@ -231,6 +232,7 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
             Some(binding),
         )?;
         let mut submission = DocumentSubmission {
+            bound_design: approval.template.clone(),
             id,
             title: "Variable job".into(),
             language: job.kind,
@@ -246,8 +248,18 @@ fn frozen_template_uses_real_ink_without_promoting_plain_overflow() -> Result<()
             Ok(client.identity.clone())
         })?;
         let store = Store::open(paths.clone())?;
-        let saved = store.accept_v4(&submission)?;
-        assert_eq!(saved.lifecycle.version, 6);
+        assert!(store.accept_v4(&submission).is_err());
+        let saved = store.accept_v5(&submission)?;
+        assert_eq!(saved.lifecycle.version, 7);
+        assert_eq!(store.accept_v5(&submission)?.id, saved.id);
+        let masks = paths.job_dir(&saved.id)?.join(SYMBOL_MASKS);
+        let original = fs::read(&masks)?;
+        fs::write(&masks, b"")?;
+        assert!(saved.verify_input(&paths).is_err());
+        fs::write(&masks, &original)?;
+        let mut downgraded = saved.clone();
+        downgraded.lifecycle.version = 6;
+        assert!(downgraded.verify_input(&paths).is_err());
         saved.verify_input(&paths)?;
         let frozen = paths.job_dir(&saved.id)?.join(TEMPLATE_MAP);
         let backup = fs::read(&frozen)?;

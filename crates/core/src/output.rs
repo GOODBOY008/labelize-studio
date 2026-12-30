@@ -59,6 +59,22 @@ pub fn prepare(store: &Store, lock: &delivery::JobLock, job: &mut JobRecord) -> 
     if matches!(job.input, PrintJobInput::RasterPages { .. }) {
         return render_job_inner(&store.paths, job, None);
     }
+    // A v1 map from an older design has no record of flattened barcodes.
+    // Read-only history still works. Only the original can provide a new check.
+    if job.lifecycle.version == 6 && job.template_map_digest().is_some() {
+        use engine::protocol::{TemplateMap, TEMPLATE_MAP};
+        let map = TemplateMap::load(
+            &store.paths.job_dir(&job.id)?.join(TEMPLATE_MAP),
+            job.template_map_digest().context("Missing field map")?,
+        )?;
+        if map.design {
+            let error = anyhow::anyhow!(
+                "Reopen the original design and bind the record again to check all barcodes"
+            );
+            store.pause_dependency(job, &error)?;
+            return Err(error);
+        }
+    }
     if job.needs_fresh_review() {
         let error = anyhow::anyhow!("Retry with the current engine to review this older job");
         store.pause_dependency(job, &error)?;
@@ -138,7 +154,12 @@ fn verify_export(
             directory: scratch.path().to_owned(),
             expected_report_id: proof.map(|p| p.report_id.clone()),
         };
-        let reply = if let Some(digest) = job.template_map_digest() {
+        let reply = if job.requires_design_coverage() {
+            match job.template_map_digest() {
+                Some(digest) => client.bound_output(&request, digest, None)?,
+                None => client.design_output(&request, None)?,
+            }
+        } else if let Some(digest) = job.template_map_digest() {
             client.bound_job_v4(&request, digest, None)?
         } else if job.requires_diagnostics_v4() {
             client.job_v4(&request, None)?
@@ -231,17 +252,10 @@ fn render_job_inner(
         );
         match &job.input {
             PrintJobInput::Zpl { .. } | PrintJobInput::LabelFile { .. } => {
-                let (file, kind) = job.label_input(paths)?.context("Expected printer input")?;
-                if job.requires_diagnostics_v3() {
-                    let output = verified.context("Missing verified engine output")?;
-                    sink.artifacts(&job.settings, output.scratch.path(), output.pages)?;
-                } else {
-                    anyhow::ensure!(
-                        kind == document::DocumentKind::Design,
-                        "Missing printer-language report"
-                    );
-                    sink.document(&crate::document::read_input(&file)?, kind, &job.settings)?;
-                }
+                job.label_input(paths)?
+                    .context("Missing verified document")?;
+                let output = verified.context("Missing verified engine output")?;
+                sink.artifacts(&job.settings, output.scratch.path(), output.pages)?;
             }
             PrintJobInput::RasterPages { pages } => {
                 anyhow::ensure!(
@@ -325,7 +339,16 @@ impl PageSink {
     ) -> Result<()> {
         let vector_pdf =
             self.format == OutputFormat::Pdf && settings.render_mode == RenderMode::Vector;
-        if vector_pdf {
+        if self.format == OutputFormat::Zpl {
+            anyhow::ensure!(pages.len() == 1, "Expected a single design");
+            let name = format!("{}.zpl", self.base);
+            atomic_write(
+                &self.temp_dir.join(&name),
+                &fs::read(scratch.join("output.zpl"))?,
+            )?;
+            self.files.push(self.final_dir.join(name));
+            self.count = 1;
+        } else if vector_pdf {
             let name = format!("{}.pdf", self.base);
             atomic_write(
                 &self.temp_dir.join(&name),
@@ -354,29 +377,6 @@ impl PageSink {
         Ok(())
     }
 
-    fn document(
-        &mut self,
-        bytes: &[u8],
-        kind: crate::document::DocumentKind,
-        settings: &Settings,
-    ) -> Result<()> {
-        let (extension, contents, count) = match self.format {
-            OutputFormat::Zpl => {
-                let design: crate::design::DesignDocument = serde_json::from_slice(bytes)?;
-                ("zpl", design.to_zpl(settings.dpmm)?.into_bytes(), 1)
-            }
-            OutputFormat::Pdf if settings.render_mode == RenderMode::Vector => {
-                let (pdf, count) = crate::document::vector_pdf(bytes, kind, settings)?;
-                ("pdf", pdf, count)
-            }
-            _ => return crate::document::render(bytes, kind, settings, |page| self.push(page)),
-        };
-        let name = format!("{}.{extension}", self.base);
-        atomic_write(&self.temp_dir.join(&name), &contents)?;
-        self.files.push(self.final_dir.join(name));
-        self.count = count;
-        Ok(())
-    }
     fn push(&mut self, page: RenderedPage) -> Result<()> {
         validate_pixels(page.pixels.width(), page.pixels.height())?;
         validate_media(page.width_mm, page.height_mm)?;

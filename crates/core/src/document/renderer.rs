@@ -190,6 +190,9 @@ pub fn preview_detailed(
     }
     let mut input = request.input.clone();
     let mut map_sha256 = None;
+    let checked_binding = request.kind == DocumentKind::Design
+        && request.template.is_some()
+        && client.identity.supports_bound_output();
     if !jobs || request.template.is_some() {
         let request_file = directory.join("request.json");
         let mut wire = serde_json::to_value(request)?;
@@ -201,7 +204,12 @@ pub fn preview_detailed(
             use crate::engine::protocol::{JobReportV2, TemplateMap, TEMPLATE_MAP};
             let binding = tempfile::tempdir_in(directory)?;
             let origins = client.identity.supports_field_origins();
-            let operation = if origins {
+            let operation = if checked_binding {
+                Operation::BindDesignV1 {
+                    request: request_file,
+                    directory: binding.path().into(),
+                }
+            } else if origins {
                 Operation::BindTemplateV4 {
                     request: request_file,
                     directory: binding.path().into(),
@@ -264,8 +272,22 @@ pub fn preview_detailed(
                             == JobReportV2::input_digest(&serde_json::to_vec(record)?),
                     "Template map does not match the submitted document and record"
                 );
-                map_sha256 = Some(JobReportV2::input_digest(&data));
-                atomic_write(&directory.join(TEMPLATE_MAP), &data)?;
+                ensure!(
+                    map.symbols.is_some() == checked_binding,
+                    "Missing or unexpected design barcode inventory"
+                );
+                if let Some(symbols) = &map.symbols {
+                    let source = super::read_input(&request.input)?;
+                    ensure!(
+                        JobReportV2::input_digest(&source) == map.source_sha256
+                            && crate::engine::protocol::SourceSymbol::inventory(&source)?
+                                == symbols.inventory,
+                        "The design barcode inventory changed"
+                    );
+                }
+                let digest = JobReportV2::input_digest(&data);
+                TemplateMap::copy_checked(&file, &directory.join(TEMPLATE_MAP), &digest)?;
+                map_sha256 = Some(digest);
             }
             atomic_write(&input, &job)?;
         } else {
@@ -309,7 +331,11 @@ pub fn preview_detailed(
             expected_report_id: None,
         };
         let reply = if let Some(digest) = map_sha256.as_deref() {
-            client.bound_job_v4(&request, digest, cancel)?
+            if checked_binding {
+                client.bound_output(&request, digest, cancel)?
+            } else {
+                client.bound_job_v4(&request, digest, cancel)?
+            }
         } else if client.identity.supports_diagnostics_v4() {
             client.job_v4(&request, cancel)?
         } else if client.identity.supports_diagnostics_v3() {

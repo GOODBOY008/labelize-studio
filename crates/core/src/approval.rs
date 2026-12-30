@@ -161,7 +161,12 @@ impl JobRecord {
                 expected_report_id: None,
             };
             self.verify_template_map(paths)?;
-            let result = if let Some(map) = self.template_map_digest() {
+            let result = if self.requires_design_coverage() {
+                match self.template_map_digest() {
+                    Some(digest) => client.bound_output(&req, digest, None)?,
+                    None => client.design_output(&req, None)?,
+                }
+            } else if let Some(map) = self.template_map_digest() {
                 client.bound_job_v4(&req, map, None)?
             } else if self.lifecycle.version == 3 {
                 // Historical previews can never be converted into a v3 confirmation.
