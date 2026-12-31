@@ -8,9 +8,7 @@
 
 [Download](https://github.com/GOODBOY008/labelize-studio/releases) · [Changelog](CHANGELOG.md) · [Screenshots](#screenshots) · [Get started](#get-started) · [Designer guide](docs/designer.md) · [Build from source](docs/development.md) · [Report an issue](https://github.com/GOODBOY008/labelize-studio/issues/new/choose) · [Discussions](https://github.com/GOODBOY008/labelize-studio/discussions)
 
-<p align="center">
-  <a href="https://github.com/user-attachments/assets/ef557a6d-d07b-4256-b726-7cc90e041de8"><img src="docs/order-to-label.webp" alt="Watch Labelize and Labelize Studio turn two orders into barcode labels" width="860"/></a>
-</p>
+<a href="https://github.com/user-attachments/assets/ef557a6d-d07b-4256-b726-7cc90e041de8"><img src="docs/order-to-label.webp" alt="Watch Labelize and Labelize Studio turn two orders into barcode labels" width="860"/></a>
 
 <p align="center">
   <a href="https://github.com/user-attachments/assets/ef557a6d-d07b-4256-b726-7cc90e041de8"><strong>Watch the 3:54 demo (MP4)</strong></a> · <a href="examples/parcel">Try the sample orders</a>
