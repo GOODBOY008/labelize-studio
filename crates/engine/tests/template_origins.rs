@@ -432,6 +432,65 @@ fn dpl_fixed_alternatives_keep_the_mask_and_never_freeze_a_variable() -> Result<
 }
 
 #[test]
+fn rejected_fields_keep_their_source_numbers_across_captions_and_reused_variables() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    let mut doc: DesignDocument = serde_json::from_slice(&design(false, true, false)?)?;
+    let mut first = doc.objects[0].clone();
+    first.style.background = Background::Transparent;
+    first.width = 65.;
+    first.height = 20.;
+    let mut hidden = first.clone();
+    hidden.style.visible = false;
+    hidden.style.quiet_modules = 9;
+    let mut last = first.clone();
+    last.style.human_readable = false;
+    last.y = 32.;
+    last.style.quiet_modules = 9;
+    doc.height_mm = 60.;
+    doc.objects = vec![hidden, first, last];
+
+    for lang in TemplateLanguage::ALL {
+        // All three objects share {{code}}. A hidden object creates no
+        // field. A visible caption still has a slot if its sample fails.
+        for (caption, quiet, expected) in [
+            (false, 0, &[(3, 2)][..]),
+            (true, 0, &[(3, 3)][..]),
+            (true, 9, &[(2, 1), (3, 3)][..]),
+        ] {
+            doc.objects[1].style.human_readable = caption;
+            doc.objects[1].style.quiet_modules = quiet;
+            let bytes = serde_json::to_vec(&doc)?;
+            let tmp = tempfile::tempdir_in(root.path())?;
+            let req = request(tmp.path(), lang, DocumentKind::Design, &bytes, "ABC123")?;
+            let out = tmp.path().join("output");
+            let preview = preview_detailed(&client, &req, &out, None)
+                .err()
+                .expect("invalid bound design accepted");
+            let template = client.export_template(&bytes, lang, 8).unwrap_err();
+            for err in [preview, template] {
+                let failure = err
+                    .downcast_ref::<DeviceFailure>()
+                    .unwrap_or_else(|| panic!("{err:#}"));
+                assert_eq!(
+                    failure.issues.len(),
+                    expected.len(),
+                    "{lang:?}: {failure:?}"
+                );
+                for (item, &(object, field)) in failure.issues.iter().zip(expected) {
+                    assert_eq!((item.object, item.field), (Some(object), Some(field)));
+                    assert_eq!(item.role, Some(FieldRole::Barcode));
+                    assert_eq!(item.source, DeviceSource::Template);
+                    assert_eq!(item.issue.code, "barcode.quiet_too_small");
+                }
+            }
+            assert!(!out.join(FILLED_JOB).exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_fixed_ink_and_a_caption_that_leaves_no_room_stop_the_export() -> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
