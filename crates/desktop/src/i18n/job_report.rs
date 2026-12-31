@@ -16,6 +16,9 @@ impl Language {
         problem: &labelize_printer_core::document::JobProblem,
         filled: bool,
     ) -> String {
+        if !problem.device_issues.is_empty() {
+            return self.device_issues(&problem.device_issues);
+        }
         let failure = &problem.failure;
         let context = failure.integrity.as_deref();
         let first = match (failure.code.as_str(), context) {
@@ -285,6 +288,17 @@ impl Language {
                     .into_iter()
                     .map(|f| self.quality_finding(report, p, f)),
             );
+        }
+        if let Some(symbols) = report
+            .coverage
+            .as_ref()
+            .and_then(|c| c.pages.get(p.number.wrapping_sub(1)))
+        {
+            for symbol in symbols {
+                if let Some(check) = &symbol.inspection {
+                    items.push(self.margin_observation(symbol.source.object, check));
+                }
+            }
         }
         if let Some(i) = integrity.filter(|i| !i.omissions.is_empty()) {
             items.push(self.format(

@@ -62,9 +62,9 @@ pub(super) fn native_field(
     let spec = barcode(o)?;
     let area = area(o, dpmm);
     let (w, h) = (area.width, area.height);
-    let encoded = spec.encode(&o.text)?;
+    let encoded = spec.encode_checked(&o.text)?;
     let mut symbol = layout_encoded(o, w, h, dpmm, &encoded)?;
-    let module = target.module(spec, symbol.module, o.style.module_mm == 0.)?;
+    let module = target.module_checked(spec, symbol.module, o.style.module_mm == 0.)?;
     if module != symbol.module {
         let mut adjusted = o.clone();
         adjusted.style.module_mm = f64::from(module) / f64::from(dpmm);
@@ -75,7 +75,8 @@ pub(super) fn native_field(
     let height = symbol.target_h;
     let ink = area.locate(left, top, width, height)?;
     let kind = encoded.for_target(target);
-    let command = target.barcode(kind, ink, module, o.style.background == Background::Black)?;
+    let command =
+        target.barcode_checked(kind, ink, module, o.style.background == Background::Black)?;
     Ok((symbol, command))
 }
 
@@ -118,7 +119,13 @@ pub(super) struct SymbolLayout {
 
 /// The two backends share module sizing, quiet zones, caption and alignment.
 pub(super) fn layout(o: &DesignObject, width: u32, height: u32, dpmm: i32) -> Result<SymbolLayout> {
-    layout_encoded(o, width, height, dpmm, &barcode(o)?.encode(&o.text)?)
+    layout_encoded(
+        o,
+        width,
+        height,
+        dpmm,
+        &barcode(o)?.encode_checked(&o.text)?,
+    )
 }
 
 fn layout_encoded(
@@ -130,7 +137,11 @@ fn layout_encoded(
 ) -> Result<SymbolLayout> {
     let source = composite_white(&encoded.modules);
     let caption = encoded.caption.clone();
-    let quiet = u32::from(encoded.resolved.resolve_quiet(o.style.quiet_modules)?);
+    let quiet = u32::from(
+        encoded
+            .resolved
+            .resolve_quiet_checked(o.style.quiet_modules)?,
+    );
     let hri = o.style.human_readable && !o.kind.is_matrix();
     let text_height = if hri {
         (o.font_mm * dpmm as f64).ceil() as u32

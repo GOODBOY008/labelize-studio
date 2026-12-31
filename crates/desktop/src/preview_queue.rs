@@ -37,11 +37,17 @@ impl PreviewState {
     }
 }
 
-type Render<T> = Box<dyn FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send>;
+#[derive(Debug)]
+pub enum PreviewError {
+    Cancelled,
+    Render(anyhow::Error),
+}
+
+type Render<T> = Box<dyn FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send>;
 struct Request<T> {
     id: String,
     run: Render<T>,
-    result: async_channel::Sender<Result<T, String>>,
+    result: async_channel::Sender<Result<T, PreviewError>>,
 }
 struct State<T> {
     pending: VecDeque<Request<T>>,
@@ -94,9 +100,9 @@ impl<T: Send + 'static> PreviewQueue<T> {
                 state.running = Some((request.id.clone(), cancelled.clone()));
                 (request, cancelled)
             };
-            let result = (request.run)(cancelled.clone());
+            let result = (request.run)(cancelled.clone()).map_err(PreviewError::Render);
             let result = if cancelled.load(Ordering::Acquire) {
-                Err("Preview cancelled".into())
+                Err(PreviewError::Cancelled)
             } else {
                 result
             };
@@ -135,12 +141,12 @@ impl<T: Send + 'static> PreviewQueue<T> {
     pub fn submit(
         &self,
         id: String,
-        run: impl FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
-    ) -> async_channel::Receiver<Result<T, String>> {
+        run: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send + 'static,
+    ) -> async_channel::Receiver<Result<T, PreviewError>> {
         let (tx, rx) = async_channel::bounded(1);
         let mut state = self.shared.state.lock().unwrap();
         if state.paused || state.stopped {
-            let _ = tx.send_blocking(Err("Preview cancelled".into()));
+            let _ = tx.send_blocking(Err(PreviewError::Cancelled));
             return rx;
         }
         state.pending.retain(|r| r.id != id);

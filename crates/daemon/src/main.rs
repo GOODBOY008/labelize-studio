@@ -265,8 +265,20 @@ fn review_hint(id: &str, report: &engine::protocol::JobReportV2) {
     eprintln!("Review all findings with `job {id} --report` before approving or cancelling.");
 }
 
+fn print_device_issues(issues: &[engine::protocol::LocatedIssue]) {
+    if !issues.is_empty() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"status":"rejected","device_issues":issues})
+        );
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
+        if let Some(failure) = error.downcast_ref::<engine::protocol::DeviceFailure>() {
+            print_device_issues(&failure.issues);
+        }
         eprintln!("{error:#}");
         std::process::exit(1);
     }
@@ -751,6 +763,9 @@ fn show_response(paths: &AppPaths, response: Response, wait: bool) -> Result<()>
                 let Ok(current) = store.job(&job.id) else {
                     return;
                 };
+                if let Some(problem) = &current.lifecycle.problem {
+                    print_device_issues(&problem.device_issues);
+                }
                 if current.state == JobState::Held
                     && current.lifecycle.hold == Some(HoldReason::Approval)
                 {

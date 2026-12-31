@@ -95,6 +95,15 @@ stateDiagram-v2
   Failed --> Queued: Explicit retry of complete input
 ```
 
+With the optional `device_feedback_v1` capability, the host requests
+`device_feedback: 1` on the protocol envelope. The capability response adds
+per-symbol margin policies. Design coverage adds a physical inspection to
+each symbol. Diagnostic identifiers and numbers survive locale changes.
+The engine supplies optional `device_issues` alongside an error. A successful
+response cannot contain failures. The adapter adds source locations while
+the desktop translates facts. Omitting the request preserves the original
+reply shape. Inspection data is part of the frozen design report.
+
 A `JobRecord` and settings snapshot are created when a RAW connection opens or an IPP raster job begins. IPP first calls `begin-raster` to obtain a UUID, then submits a manifest with that UUID. Settings changed during a long reception do not affect the job already being received.
 
 SQLite uses WAL mode and FULL synchronization. Input is written to private application storage and synced before the job is queued. The database records state, source, settings, page count, output files, errors, and retry attempts. Receiving all bytes is distinct from saving the output.

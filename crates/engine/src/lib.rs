@@ -2,10 +2,12 @@
 pub use labelize_printer_core::*;
 pub mod design;
 pub mod document;
+mod feedback;
 use anyhow::{ensure, Result};
 use engine::protocol::{
     Identity, Operation, PageArtifact, CAPABILITIES, JOB_CAPABILITIES, PROTOCOL,
 };
+pub use feedback::respond;
 use std::{fs, path::Path};
 
 pub fn identity() -> Identity {
@@ -26,6 +28,7 @@ pub fn identity() -> Identity {
                 &engine::protocol::BIND_TEMPLATE_V3,
                 &engine::protocol::BIND_TEMPLATE_V4,
                 &engine::protocol::DEVICE_CAPABILITIES_V1,
+                &engine::protocol::DEVICE_FEEDBACK_V1,
                 &engine::protocol::JOB_REASONS_V1,
                 &engine::protocol::DESIGN_OUTPUT,
                 &engine::protocol::BOUND_OUTPUT,
@@ -38,14 +41,26 @@ pub fn identity() -> Identity {
     }
 }
 pub fn execute(operation: Operation) -> Result<serde_json::Value> {
+    execute_with_feedback(operation, false)
+}
+
+fn execute_with_feedback(operation: Operation, feedback: bool) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
         Operation::DeviceCapabilitiesV1 { query } => {
             query.validate()?;
             let language = labelize::Language::from_name(query.language.name())
                 .ok_or_else(|| anyhow::anyhow!("Unknown printer language"))?;
-            let target = labelize::native::Target::new(language, query.dpmm, query.page_height)?;
-            Ok(serde_json::to_value(target.capabilities())?)
+            let target =
+                labelize::native::Target::new_checked(language, query.dpmm, query.page_height)?;
+            let table = target.capabilities();
+            let mut reply = serde_json::to_value(&table)?;
+            if feedback {
+                for (n, symbol) in table.symbols.iter().enumerate() {
+                    reply["symbols"][n]["margins"] = serde_json::to_value(symbol.margins)?;
+                }
+            }
+            Ok(reply)
         }
         Operation::PrepareTemplateV1 {
             input,
@@ -67,10 +82,11 @@ pub fn execute(operation: Operation) -> Result<serde_json::Value> {
         } => Ok(serde_json::to_value(document::render_bound_design(
             &request,
             &map_sha256,
+            feedback,
         )?)?),
-        Operation::RenderDesignV1 { request } => {
-            Ok(serde_json::to_value(design::checked::run(&request)?)?)
-        }
+        Operation::RenderDesignV1 { request } => Ok(serde_json::to_value(design::checked::run(
+            &request, feedback,
+        )?)?),
         Operation::RenderExplainedJobV4 {
             request,
             map_sha256,

@@ -154,7 +154,7 @@ impl PrinterApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.recent.cancel = cancel.clone();
         let result = queue.submit(RECENT_REQUEST.into(), move |cancel| {
-            preview_file(&path, &paths, defaults, cancel).map_err(|e| format!("{e:#}"))
+            preview_file(&path, &paths, defaults, cancel)
         });
         let token = cancel.clone();
         cx.spawn(async move |this, cx| {
@@ -167,7 +167,14 @@ impl PrinterApp {
                 .spawn(async move {
                     let preview = event
                         .map_err(|_| Message::Label(Text::DiagnosticPreviewCancelled))?
-                        .map_err(Message::Diagnostic)?;
+                        .map_err(|e| match e {
+                            labelize_printer::preview_queue::PreviewError::Cancelled => {
+                                Message::Label(Text::DiagnosticPreviewCancelled)
+                            }
+                            labelize_printer::preview_queue::PreviewError::Render(error) => {
+                                Message::from_error(&error)
+                            }
+                        })?;
                     if let Some(problem) = preview.problem {
                         return Err(Message::PrintJob(problem, preview.template.is_some()));
                     }

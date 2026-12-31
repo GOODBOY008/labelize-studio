@@ -164,6 +164,20 @@ To export a host-filled template, run `target/debug/labelize-printer-daemon expo
 
 Removing the queue or application does not delete saved output, job history, or retained failed inputs. Retrying a failed job reuses its original ID and settings snapshot.
 
+### Check device feedback
+
+After building the engine and daemon together, run
+`python3 scripts/test/device-feedback.py --bin-dir target/release`.
+This uses disposable settings and checks both generations of the response,
+a rejected binding, a background failure and successful follow-up jobs.
+
+On a device constraint failure the CLI writes a JSON line containing
+`status: rejected` and `device_issues` to standard error before the display
+message. The exit status is nonzero. A submitted background job retains
+the issues in `job UUID --report`. Use the nested `issue.code` and numeric
+arguments, with one-based object and field numbers when present. Unknown
+issues block delivery. Their details remain available for troubleshooting.
+
 ## Desktop language packs
 
 Studio embeds its interface languages at build time. The sidebar globe lists the native name of every shipped pack. On first launch Studio checks the operating system’s preferred languages in order, matches regional variants, and falls back to English. A saved manual choice takes priority. Switching languages refreshes the current window, open tabs and validation messages while retaining entered values.

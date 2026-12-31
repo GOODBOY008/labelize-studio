@@ -254,6 +254,15 @@ fn actual_health_check_negotiates_the_additive_extension() -> Result<()> {
     assert!(identity.supports_design_output());
     assert!(identity.supports_bound_output());
     assert!(identity.supports_template_export());
+    assert!(identity.supports_device_feedback());
+    for cap in [DEVICE_CAPABILITIES_V1, BOUND_OUTPUT] {
+        let mut partial = identity.clone();
+        partial.capabilities.retain(|c| c != cap);
+        assert!(partial.validate().is_err());
+    }
+    identity.capabilities.retain(|c| c != DEVICE_FEEDBACK_V1);
+    identity.validate()?;
+    assert!(!identity.supports_device_feedback());
     identity
         .capabilities
         .retain(|v| !matches!(v.as_str(), DESIGN_OUTPUT | BOUND_OUTPUT | TEMPLATE_EXPORT));

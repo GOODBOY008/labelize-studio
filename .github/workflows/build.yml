@@ -150,6 +150,7 @@ jobs:
             python3 scripts/test/update-smoke.py --profile release
             python3 scripts/test/diagnostics-contract.py --bin-dir target/release
             python3 scripts/test/native-contract.py --bin-dir target/release
+            python3 scripts/test/device-feedback.py --bin-dir target/release
             python3 scripts/test/known-symbols.py --bin-dir target/release
             python3 scripts/test/smoke.py --profile release
             python3 scripts/package/collect-licenses.py

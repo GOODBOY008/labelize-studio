@@ -64,6 +64,8 @@ pub struct SymbolCapabilities {
     pub kind: String,
     pub quiet: [u16; 4],
     pub symmetric_quiet: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins: Option<super::MarginPolicy>,
     pub rotations: Vec<u16>,
     pub module_dots: Vec<DotRange>,
     pub rectangular: Option<bool>,
@@ -124,6 +126,11 @@ impl DeviceCapabilities {
                 name(&s.kind)
                     && seen.insert(&s.kind)
                     && turns(&s.rotations)
+                    && s.margins.as_ref().is_none_or(|m| m.symbology == s.kind
+                        && m.design_modules == s.quiet
+                        && m.inspection_modules.is_some() != m.unchecked_reason.is_some()
+                        && m.inspection_modules.is_none_or(|widths| widths != [0; 4])
+                        && m.unchecked_reason.as_deref().is_none_or(name))
                     && (1..=128).contains(&s.module_dots.len())
                     && s.module_dots.iter().all(DotRange::valid)
                     && s.module_dots.windows(2).all(|w| w[0].max < w[1].min)

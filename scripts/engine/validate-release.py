@@ -24,7 +24,7 @@ for target in targets:
         raise ValueError(f'Incomplete design coverage on {target}')
     assert identity['protocol'] == 1 and set(range(1, 6)) <= set(identity['design_versions'])
     assert {'job_media_v1', 'job_diagnostics_v1', 'job_diagnostics_v2', 'job_diagnostics_v3', 'job_diagnostics_v4',
-            'bind_template_v3', 'bind_template_v4', 'device_capabilities_v1', 'job_reasons_v1', 'job_declared_copies_v1'} <= set(identity['capabilities'])
+            'bind_template_v3', 'bind_template_v4', 'device_capabilities_v1', 'device_feedback_v1', 'job_reasons_v1', 'job_declared_copies_v1'} <= set(identity['capabilities'])
     assert f"engine-p{identity['protocol']}-v{identity['labelize_version']}-r{identity['revision']}" == tag
     binary = 'labelize-studio-engine' + ('.exe' if 'windows' in target else '')
     with tarfile.open(root / f'labelize-studio-engine-{target}.tar.gz') as archive:

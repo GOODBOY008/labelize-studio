@@ -42,6 +42,8 @@ impl SourcePosition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobProblem {
     pub failure: JobFailure,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_issues: Vec<crate::engine::protocol::LocatedIssue>,
     pub position: Option<SourcePosition>,
     pub format_position: Option<SourcePosition>,
     pub input_sha256: String,
@@ -60,6 +62,7 @@ impl JobProblem {
             .and_then(|start| SourcePosition::at(input, start));
         Self {
             failure,
+            device_issues: Vec::new(),
             position,
             format_position,
             input_sha256: JobReportV2::input_digest(input),

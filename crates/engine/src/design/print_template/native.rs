@@ -39,7 +39,7 @@ pub(super) fn object(
     }
     let language =
         labelize::Language::from_name(lang.extension()).context("Unknown printer language")?;
-    let target = Target::new(language, dpmm, render::canvas_extent(doc.height_mm, dpmm))?;
+    let target = Target::new_checked(language, dpmm, render::canvas_extent(doc.height_mm, dpmm))?;
     let mut sample = o.clone();
     if o.variable {
         sample.text = o.sample_text(&doc.samples)?;
@@ -51,7 +51,7 @@ pub(super) fn object(
     };
     let expr = o.variable.then(|| expression(&o.text)).transpose()?;
     let mut write = |kind: &str, cmd: Command, value: &str| -> Result<()> {
-        Ok(job.push_field(origin, kind, cmd, expr.as_deref(), value)?)
+        Ok(job.push_field_checked(origin, kind, cmd, expr.as_deref(), value)?)
     };
     let field = Field {
         o,
@@ -69,8 +69,13 @@ pub(super) fn object(
     let name = command.kind();
     write(name, command, &sample.text)?;
     if layout.text_height > 0 {
-        let command = field.text(&layout.caption, Some((layout.text_y, layout.text_height)))?;
-        write(&format!("{name}-caption"), command, &layout.caption)?;
+        field
+            .text(&layout.caption, Some((layout.text_y, layout.text_height)))
+            .and_then(|command| write(&format!("{name}-caption"), command, &layout.caption))
+            .map_err(|e| {
+                crate::feedback::Location::template(doc, lang.document_kind(), index, true)
+                    .attach(e)
+            })?;
     }
     Ok(())
 }
@@ -107,8 +112,10 @@ impl Field<'_> {
                 reverse: style.background == Background::Black,
             };
             return Ok(match caption {
-                Some((top, height)) => self.target.zpl_caption(self.area, text, top, height)?,
-                None => self.target.zpl_text(self.area, text, sample)?,
+                Some((top, height)) => self
+                    .target
+                    .zpl_caption_checked(self.area, text, top, height)?,
+                None => self.target.zpl_text_checked(self.area, text, sample)?,
             });
         }
         ensure!(
@@ -122,9 +129,9 @@ impl Field<'_> {
         ensure!(!style.wrap, "Use a single line for this printer text field");
         let font = self
             .target
-            .font(font, self.profile.encoding == TemplateEncoding::Utf8)?;
-        let extent = font.measure(sample, self.size, caption.is_some())?;
-        Ok(font.aligned_command(
+            .font_checked(font, self.profile.encoding == TemplateEncoding::Utf8)?;
+        let extent = font.measure_checked(sample, self.size, caption.is_some())?;
+        Ok(font.aligned_command_checked(
             self.area,
             extent,
             if caption.is_some() { Align::Center } else { x },

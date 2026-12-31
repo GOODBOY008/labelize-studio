@@ -15,6 +15,8 @@ pub const DECLARED_COPIES: &str = "job_declared_copies_v1";
 pub const BIND_TEMPLATE_V3: &str = "bind_template_v3";
 mod coverage;
 pub use coverage::*;
+mod feedback;
+pub use feedback::*;
 mod device;
 pub use device::*;
 mod template;
@@ -88,6 +90,7 @@ impl Identity {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.capabilities.iter().all(|c| match c.as_str() {
+                DEVICE_FEEDBACK_V1 => self.supports_device_feedback(),
                 DESIGN_OUTPUT => self.supports_design_output(),
                 BOUND_OUTPUT => self.supports_bound_output(),
                 TEMPLATE_EXPORT => self.supports_template_export(),
@@ -184,6 +187,10 @@ pub fn target() -> &'static str {
 pub struct Envelope {
     pub protocol: u32,
     pub operation: Operation,
+    /// Only ask a capable engine for the extended fields. A legacy
+    /// envelope must always get the old successful reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_feedback: Option<u8>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -274,6 +281,8 @@ pub struct Response {
     pub engine: Identity,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_issues: Vec<LocatedIssue>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct PageArtifact {
