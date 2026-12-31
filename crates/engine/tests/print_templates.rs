@@ -561,6 +561,7 @@ fn dpl_fixed_and_variable_code128_fields_preserve_literal_values() {
 
 #[test]
 fn all_supported_barcodes_decode_at_both_resolutions() {
+    use labelize_printer_core::engine::protocol::{DeviceFailure, DeviceSource, FieldRole};
     use rxing::BarcodeFormat::*;
     let formats = [
         CODE_128,
@@ -625,7 +626,22 @@ fn all_supported_barcodes_decode_at_both_resolutions() {
                     };
                     let result = d.to_print_template(lang, dpmm);
                     if !supported {
-                        assert!(result.is_err(), "{id} unexpectedly accepted");
+                        // An unrelated failure must not pass as an unsupported rotation.
+                        let error = result.expect_err(&id);
+                        let failure = error
+                            .downcast_ref::<DeviceFailure>()
+                            .unwrap_or_else(|| panic!("{id}: {error:#}"));
+                        let [located] = failure.issues.as_slice() else {
+                            panic!("{id}: {failure:?}");
+                        };
+                        assert_eq!(located.source, DeviceSource::Template, "{id}");
+                        assert_eq!((located.object, located.field), (Some(1), Some(1)), "{id}");
+                        assert_eq!(located.role, Some(FieldRole::Barcode), "{id}");
+                        let issue = &located.issue;
+                        assert_eq!(issue.language, Some(lang.document_kind()), "{id}");
+                        assert_eq!(issue.code, "barcode.rotation", "{id}");
+                        assert_eq!(issue.actual, Some(i64::from(angle)), "{id}");
+                        assert_eq!(issue.unit.as_deref(), Some("degrees"), "{id}");
                         continue;
                     }
                     let template = result.unwrap_or_else(|e| panic!("{id}: {e:#}"));
