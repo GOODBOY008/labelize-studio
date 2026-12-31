@@ -31,7 +31,23 @@ impl Language {
         if let Some(field) = problem.field {
             parts.push(self.format(Text::SourceField, &[("number", &field.to_string())]));
         }
-        if let Some(role) = problem.role {
+        let quiet = match (
+            i.code.as_str(),
+            problem.object,
+            i.actual,
+            i.minimum,
+            i.unit.as_deref(),
+        ) {
+            ("barcode.quiet_too_small", Some(n), Some(value), Some(min), Some("modules")) => {
+                Some((n, value, min))
+            }
+            _ => None,
+        };
+        // The localized quiet-zone sentence already names the barcode.
+        if let Some(role) = problem
+            .role
+            .filter(|role| quiet.is_none() || !matches!(role, FieldRole::Barcode))
+        {
             parts.push(
                 self.text(match role {
                     FieldRole::Text => Text::ObjectText,
@@ -44,19 +60,7 @@ impl Language {
         if let Some(language) = i.language {
             parts.push(language.name().to_owned());
         }
-        if let (
-            "barcode.quiet_too_small",
-            Some(number),
-            Some(actual),
-            Some(minimum),
-            Some("modules"),
-        ) = (
-            i.code.as_str(),
-            problem.object,
-            i.actual,
-            i.minimum,
-            i.unit.as_deref(),
-        ) {
+        if let Some((number, actual, minimum)) = quiet {
             parts.insert(
                 0,
                 self.format(
@@ -216,6 +220,7 @@ mod tests {
         let zh = message.display(Language::Chinese);
         assert!(zh.contains("对象 2 的条码静区为 9 个模块，至少需要 10 个模块"));
         assert!(zh.contains("字段 1"));
+        assert_eq!(zh.matches("条码").count(), 1);
         let en = message.display(Language::English);
         assert!(en.contains("Object 2") && en.contains("9 modules") && en.contains("10 modules"));
         failure.issues[0].issue.detail = "Entirely different text".into();
