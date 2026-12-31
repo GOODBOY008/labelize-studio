@@ -3376,8 +3376,12 @@ impl Render for Studio {
             .when(self.design.is_some() || narrow, |d| {
                 d.child(self.export_button(narrow, cx))
             });
-        let updating =
-            !self.source_mode && self.display.is_some() && (self.stale || self.image_loading);
+        // The last good image stays visible on a rejected edit. Once there
+        // is a diagnostic, the toolbar must not imply work is still running.
+        let updating = !self.source_mode
+            && self.display.is_some()
+            && self.preview_error.is_none()
+            && (self.stale || self.image_loading);
         toolbar = toolbar
             .child(modes)
             .child(zoom)
