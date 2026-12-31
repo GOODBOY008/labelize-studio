@@ -28,7 +28,8 @@ def engine(host, op, extended=True, **fields):
 
 def source(quiet):
     code = dict(kind="code128", x=4, y=6, width=50, height=20, font_mm=4, stroke_mm=.5,
-                text="{{side}}", variable=True, style=dict(quiet_modules=quiet, background="transparent"))
+                text="{{side}}", variable=True, style=dict(quiet_modules=quiet, module_mm=.25,
+                                                               background="transparent"))
     mark = dict(kind="rectangle", x=1, y=1, width=3, height=1, font_mm=4, stroke_mm=.5, text="")
     return dict(version=5, width_mm=60, height_mm=40, samples=dict(side="ABC123"), objects=[mark, code])
 
@@ -49,7 +50,7 @@ def issue(reply, minimum, value, field):
     return item
 
 
-def run(host, minimum):
+def run(host, minimum, decode):
     assert "device_feedback_v1" in host.identity["capabilities"]
     query = dict(language="zpl", dpmm=8, page_height=320)
     for extended in (True, False):
@@ -99,13 +100,24 @@ def run(host, minimum):
             report = inspected["result"]["report"]
             check = report["coverage"]["pages"][0][0]["inspection"]
             assert check["status"] == "checked"
+            reserve = 2 * (quiet or minimum)
+            assert check["widths_dots"] == [reserve, 0, reserve, 0]
             assert saved.returncode == 0 and dest.is_file(), saved.stderr
+            # The left-aligned object starts at four mm. A template with
+            # its old anchor would still scan despite violating the rule.
+            assert f"^FO{32 + reserve},48^BY2,".encode() in dest.read_bytes()
             assert bound.returncode == 0, bound.stderr
             job, = [j for j in host.read("history")["jobs"] if j["title"] == title]
             assert job["state"] == "saved" and len(job["output_files"]) == 1
+            if decode:
+                import zxingcpp
+                from PIL import Image
+                with Image.open(job["output_files"][0]) as image:
+                    assert [b.text for b in zxingcpp.read_barcodes(image.convert("L"))] == ["ABC123"]
             page = host.read("job", job["id"], "--report")["coverage"]["pages"][0][0]
             assert page["body"] == "intact"
             assert page["inspection"]["design_modules"] == [minimum, 0, minimum, 0]
+            assert page["inspection"]["widths_dots"] == [2 * minimum, 0, 2 * minimum, 0]
         print("PASS device feedback", minimum, quiet, "rejected" if saved.returncode else "saved", flush=True)
 
 
@@ -113,11 +125,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--minimum", type=int, default=10)
+    parser.add_argument("--decode", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="device-feedback-") as folder:
         host = api["Host"](Path(folder), args.bin_dir.resolve())
         try:
-            run(host, args.minimum)
+            run(host, args.minimum, args.decode)
         finally:
             host.idle()
 
