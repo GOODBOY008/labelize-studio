@@ -1,10 +1,10 @@
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
 use labelize_printer_core::{
-    engine::protocol::{Envelope, Response, PROTOCOL},
+    engine::protocol::{Envelope, PROTOCOL},
     paths::atomic_write,
 };
-use labelize_studio_engine::{execute, identity, read_bounded};
+use labelize_studio_engine::{identity, read_bounded, respond};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -42,20 +42,17 @@ fn run() -> Result<()> {
             });
             let request: Envelope = serde_json::from_slice(&read_bounded(&request, 1024 * 1024)?)?;
             ensure!(request.protocol == PROTOCOL, "Incompatible engine protocol");
-            let result = execute(request.operation);
-            let response_value = match result {
-                Ok(value) => Response {
-                    engine: identity(),
-                    result: Some(value),
-                    error: None,
-                },
-                Err(error) => Response {
-                    engine: identity(),
-                    result: None,
-                    error: Some(format!("{error:#}")),
-                },
-            };
-            atomic_write(&response, &serde_json::to_vec(&response_value)?)
+            ensure!(
+                matches!(request.device_feedback, None | Some(1)),
+                "Unsupported device feedback version"
+            );
+            let response_value = respond(request.operation, request.device_feedback == Some(1));
+            let encoded = serde_json::to_vec(&response_value)?;
+            ensure!(
+                encoded.len() <= 4 * 1024 * 1024,
+                "Engine reply exceeds size limit"
+            );
+            atomic_write(&response, &encoded)
         }
     }
 }

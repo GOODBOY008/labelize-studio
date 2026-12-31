@@ -11,34 +11,44 @@ use labelize::job::{prepare_with_layout_guard, prepare_with_quality, CopyPolicy,
 use std::fs;
 
 pub fn render_job_v2(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V2, None, false)
+    run(request, Diagnostics::V2, None, false, false)
 }
 
 pub fn render_job_v4(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V4, None, false)
+    run(request, Diagnostics::V4, None, false, false)
 }
 
 pub fn render_job_v3(request: &JobRequestV2) -> Result<JobReplyV2> {
-    run(request, Diagnostics::V3, None, false)
+    run(request, Diagnostics::V3, None, false, false)
 }
 
 pub(crate) fn render_bound(request: &JobRequestV2, digest: &str) -> Result<JobReplyV2> {
     let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
-    run(request, Diagnostics::V4, Some((&map, digest)), false)
+    run(request, Diagnostics::V4, Some((&map, digest)), false, false)
 }
 
-pub(crate) fn render_bound_design(request: &JobRequestV2, digest: &str) -> Result<JobReplyV2> {
+pub(crate) fn render_bound_design(
+    request: &JobRequestV2,
+    digest: &str,
+    feedback: bool,
+) -> Result<JobReplyV2> {
     let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
-    run(request, Diagnostics::V5, Some((&map, digest)), true)
+    run(
+        request,
+        Diagnostics::V5,
+        Some((&map, digest)),
+        true,
+        feedback,
+    )
 }
 
 pub(crate) fn render_explained(request: &JobRequestV2, digest: Option<&str>) -> Result<JobReplyV2> {
     match digest {
         Some(digest) => {
             let map = TemplateMap::load(&request.input.with_file_name(TEMPLATE_MAP), digest)?;
-            run(request, Diagnostics::V4, Some((&map, digest)), true)
+            run(request, Diagnostics::V4, Some((&map, digest)), true, false)
         }
-        None => run(request, Diagnostics::V4, None, true),
+        None => run(request, Diagnostics::V4, None, true, false),
     }
 }
 
@@ -47,6 +57,7 @@ fn run(
     operation: Diagnostics,
     binding: Option<(&TemplateMap, &str)>,
     explain: bool,
+    feedback: bool,
 ) -> Result<JobReplyV2> {
     let mut placements: Vec<FieldPlacement> = Vec::new();
     let mut coverage = None;
@@ -265,7 +276,15 @@ fn run(
         }
     }
     if let Some((hash, inventory, coverage, native, artwork)) = coverage {
-        crate::design::checked::apply(&mut report, hash, inventory, &coverage, &native, &artwork)?;
+        crate::design::checked::apply(
+            &mut report,
+            hash,
+            inventory,
+            &coverage,
+            &native,
+            &artwork,
+            feedback,
+        )?;
     }
     if let (Some((map, _)), Some(coverage)) = (binding, report.coverage.as_ref()) {
         coverage.check_bound(map, &report)?;

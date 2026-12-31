@@ -77,6 +77,7 @@ fn actual_engine_health_and_unknown_protocol_are_checked() {
     let response = temp.path().join("response.json");
     let envelope = Envelope {
         protocol: PROTOCOL + 1,
+        device_feedback: None,
         operation: Operation::Detect {
             input: temp.path().join("missing"),
             source_name: "label.zpl".into(),

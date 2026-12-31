@@ -185,6 +185,9 @@ impl Studio {
             Text::QuietZoneMinimum,
             &[("modules", &cap.symmetric_quiet.to_string())],
         )];
+        if let Some(policy) = &cap.margins {
+            lines.extend(self.language.margin_policy(policy));
+        }
         if o.variable {
             let pitches = cap
                 .module_dots
@@ -542,7 +545,7 @@ impl Studio {
                         )))
                     }
                     Ok(None) => {}
-                    Err(e) => s.fail(format!("{e:#}"), cx),
+                    Err(e) => s.notice = Some(Err(Message::from_error(&e))),
                 }
                 cx.notify();
             });

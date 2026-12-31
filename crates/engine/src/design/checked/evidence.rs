@@ -103,6 +103,7 @@ pub(crate) fn apply(
     coverage: &CoverageReport,
     native: &[NativePlacement],
     artwork: &[SymbolEvidence],
+    feedback: bool,
 ) -> Result<()> {
     let expected = report.pages.len() * inventory.len();
     ensure!(
@@ -133,20 +134,34 @@ pub(crate) fn apply(
             Body::Uncertain => BodyStatus::Uncertain,
             _ => anyhow::bail!("Incomplete barcode check"),
         };
-        let element = if let Some(entry) = native.iter().find(|v| v.id == id) {
-            entry.element
+        let (element, scope, design_modules) =
+            if let Some(entry) = native.iter().find(|v| v.id == id) {
+                (
+                    entry.element,
+                    entry.inspection,
+                    entry.policy.map(|p| p.design_modules),
+                )
+            } else {
+                let item = artwork
+                    .iter()
+                    .find(|v| v.check.id == id)
+                    .context("Missing design artwork evidence")?;
+                // The engine emits at most 100 design objects. Keep their private
+                // placement ids out of the range of generated printer elements.
+                let element = crate::engine::protocol::ARTWORK_BASE + id.source;
+                add(report, item, element, &object.kind)?;
+                (Some(element), item.inspection, None)
+            };
+        let inspection = if feedback {
+            let mut margin: MarginInspection =
+                serde_json::from_value(serde_json::to_value(scope)?)?;
+            margin.design_modules = design_modules;
+            Some(margin)
         } else {
-            let item = artwork
-                .iter()
-                .find(|v| v.check.id == id)
-                .context("Missing design artwork evidence")?;
-            // The engine emits at most 100 design objects. Keep their private
-            // placement ids out of the range of generated printer elements.
-            let element = crate::engine::protocol::ARTWORK_BASE + id.source;
-            add(report, item, element, &object.kind)?;
-            Some(element)
+            None
         };
         pages[id.page - 1].push(SymbolResult {
+            inspection,
             source: object.clone(),
             element,
             body,

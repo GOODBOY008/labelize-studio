@@ -665,6 +665,7 @@ fn invoke(
     cancel: Option<&AtomicBool>,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
+    let feedback = identity.supports_device_feedback();
     let limit = if let Operation::DeviceCapabilitiesV1 { query } = &operation {
         query.validate()?;
         ensure!(
@@ -773,6 +774,7 @@ fn invoke(
         &serde_json::to_vec(&Envelope {
             protocol: PROTOCOL,
             operation,
+            device_feedback: feedback.then_some(1),
         })?,
     )?;
     let mut command = Command::new(binary);
@@ -783,15 +785,20 @@ fn invoke(
         .arg("--response")
         .arg(&response);
     run(command, &temp.path().join("engine.log"), cancel, timeout)?;
-    let response: Response = serde_json::from_slice(&read_bounded_metadata(&response, limit)?)?;
+    // Errors may need room for the issue table and a legacy fallback.
+    // Keep each operation's original limit for successful responses.
+    let reply = read_bounded_metadata(&response, if feedback { 4 * 1024 * 1024 } else { limit })?;
+    let response: Response = serde_json::from_slice(&reply)?;
+    ensure!(
+        reply.len() as u64 <= limit
+            || (feedback && response.result.is_none() && !response.device_issues.is_empty()),
+        "Engine response too large"
+    );
     ensure!(
         &response.engine == identity,
         "Engine changed during operation"
     );
-    if let Some(error) = response.error {
-        bail!("{error}");
-    }
-    response.result.context("Engine response has no result")
+    response.into_result(feedback)
 }
 
 fn run_job(
@@ -966,6 +973,16 @@ fn run_diagnostics_with_map(
             report.template_digest() == map_sha256,
             "Missing or unexpected template field evidence"
         );
+        if let Some(coverage) = &report.coverage {
+            ensure!(
+                coverage
+                    .pages
+                    .iter()
+                    .flatten()
+                    .all(|s| s.inspection.is_some() == identity.supports_device_feedback()),
+                "Missing or unexpected device checks"
+            );
+        }
         let explained = matches!(
             operation,
             protocol::Diagnostics::V4 | protocol::Diagnostics::V5

@@ -54,7 +54,7 @@ impl DesignDocument {
 
     pub fn to_print_template(&self, language: TemplateLanguage, dpmm: i32) -> Result<Vec<u8>> {
         let (writer, media, background) = self.template_layers_for(language, dpmm, false)?;
-        Ok(writer.finish(media, &background)?)
+        Ok(writer.finish_checked(media, &background)?)
     }
 
     pub(crate) fn compile_template(
@@ -63,7 +63,7 @@ impl DesignDocument {
         dpmm: i32,
     ) -> Result<labelize::PrintTemplate> {
         let (writer, media, background) = self.template_layers_for(language, dpmm, false)?;
-        Ok(writer.finish_with_origins(media, &background)?)
+        Ok(writer.finish_with_origins_checked(media, &background)?)
     }
 
     /// Exercise the same background choice as the actual writer. Retain
@@ -74,7 +74,7 @@ impl DesignDocument {
         dpmm: i32,
     ) -> Result<(Vec<u8>, Vec<labelize::template::NativeBarcode>)> {
         let (writer, media, background) = self.template_layers_for(language, dpmm, true)?;
-        Ok(writer.finish_fixed(media, &background)?)
+        Ok(writer.finish_fixed_checked(media, &background)?)
     }
 
     fn template_layers_for(
@@ -87,10 +87,10 @@ impl DesignDocument {
         let profile = self.printer_profile(language);
         let lang = labelize::Language::from_name(language.extension())
             .context("Unknown printer language")?;
-        let target = Target::new(lang, dpmm, render::canvas_extent(self.height_mm, dpmm))?;
+        let target = Target::new_checked(lang, dpmm, render::canvas_extent(self.height_mm, dpmm))?;
         let writer = || match language {
-            TemplateLanguage::Zpl => target.zpl_template(),
-            _ => target.template(profile.encoding == TemplateEncoding::Utf8),
+            TemplateLanguage::Zpl => target.zpl_template_checked(),
+            _ => target.template_checked(profile.encoding == TemplateEncoding::Utf8),
         };
         let fixed = if language == TemplateLanguage::Dpl {
             dpl::native_background(self, &profile, dpmm, writer()?)
@@ -129,6 +129,8 @@ impl DesignDocument {
         let mut canvas = GrayImage::from_pixel(width, height, Luma([255]));
         let mut painted: Vec<(Rect, &DesignObject, String)> = Vec::new();
         let mut problems = Vec::new();
+        let mut issues = Vec::new();
+        let mut device_failure = false;
         let mut any_variable = false;
         for (i, o) in self
             .objects
@@ -137,6 +139,9 @@ impl DesignDocument {
             .filter(|(_, o)| o.style.visible)
         {
             let rect = Rect::object(o, dpmm);
+            let location = || {
+                crate::feedback::Location::template(self, language.document_kind(), i + 1, false)
+            };
             let label = format!(
                 "Object {} ({})",
                 i + 1,
@@ -152,7 +157,9 @@ impl DesignDocument {
                     && (o.style.background != Background::Transparent
                         || !o.variable && prior.style.background == Background::Black)
             }) {
-                problems.push(format!("{label}: background or foreground ink covers {lower}; use a transparent background or move the layers apart"));
+                let detail=format!("{label}: background or foreground ink covers {lower}; use a transparent background or move the layers apart");
+                issues.push(location().application(detail.clone()));
+                problems.push(detail);
             }
             let result = if o.variable {
                 if !native_background && o.style.background != Background::Transparent {
@@ -174,21 +181,32 @@ impl DesignDocument {
                 render::paint(&mut canvas, o, self, dpmm)
             };
             if let Err(e) = result {
-                problems.push(format!("{label}: {e:#}"));
+                let e = location().attach(e);
+                let detail = format!("{label}: {e:#}");
+                if let Some(failure) = e.downcast_ref::<crate::engine::protocol::DeviceFailure>() {
+                    device_failure = true;
+                    issues.extend(failure.issues.iter().cloned());
+                } else {
+                    issues.push(location().application(detail.clone()));
+                }
+                problems.push(detail);
             }
             if o.variable {
                 painted.push((rect, o, label));
             }
         }
         if !any_variable {
-            problems.push("Bind a visible text or barcode to a variable first".into());
+            let detail = String::from("Bind a visible text or barcode to a variable first");
+            issues.push(crate::feedback::Location::device().application(detail.clone()));
+            problems.push(detail);
         }
-        ensure!(
-            problems.is_empty(),
-            "{} template:\n{}",
-            language.name(),
-            problems.join("\n")
-        );
+        if !problems.is_empty() {
+            let fallback = format!("{} template:\n{}", language.name(), problems.join("\n"));
+            if device_failure {
+                return Err(crate::engine::protocol::DeviceFailure { issues, fallback }.into());
+            }
+            anyhow::bail!(fallback);
+        }
         Ok(canvas)
     }
 }

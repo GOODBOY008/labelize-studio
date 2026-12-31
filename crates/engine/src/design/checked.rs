@@ -26,7 +26,8 @@ pub(crate) fn intents(
             continue;
         }
         let area = symbols::area(o, dpmm);
-        let layout = symbols::layout(o, area.width, area.height, dpmm)?;
+        let layout = symbols::layout(o, area.width, area.height, dpmm)
+            .map_err(|e| crate::feedback::Location::design(i + 1).attach(e))?;
         let w = layout.source.width() * layout.module;
         let h = layout.target_h;
         let mask = |x: u32, y: u32, ink: GrayImage| -> Result<SymbolMask> {
@@ -108,7 +109,7 @@ pub(crate) fn intents(
     Ok(masks)
 }
 
-pub(crate) fn run(request: &JobRequestV2) -> Result<JobReplyV2> {
+pub(crate) fn run(request: &JobRequestV2, feedback: bool) -> Result<JobReplyV2> {
     request.validate_for(Diagnostics::V5)?;
     ensure!(
         request.kind == DocumentKind::Design,
@@ -157,6 +158,7 @@ pub(crate) fn run(request: &JobRequestV2) -> Result<JobReplyV2> {
         &coverage,
         &[],
         &observations,
+        feedback,
     )?;
     // Direct designs have one physical page. Refuse an incomplete review
     // before it can look like a malformed reply or be used to write a file.

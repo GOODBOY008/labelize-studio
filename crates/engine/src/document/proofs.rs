@@ -102,7 +102,7 @@ fn checked_layer(dir: &Path, settings: &crate::Settings) -> Result<()> {
         settings,
         expected_report_id: None,
     };
-    clean(super::render_bound_design(&req, &digest)?)
+    clean(super::render_bound_design(&req, &digest, false)?)
 }
 
 pub(crate) fn legacy_template(
@@ -136,14 +136,17 @@ pub(crate) fn legacy_direct(bytes: &[u8], mut settings: crate::Settings) -> Resu
     let input = temp.path().join("design");
     atomic_write(&input, bytes)?;
     settings.job_policy.clock_unix_ms.get_or_insert(0);
-    clean(crate::design::checked::run(&JobRequestV2 {
-        input,
-        kind: DocumentKind::Design,
-        settings,
-        output: JobOutput::Inspect,
-        expected_report_id: None,
-        directory: temp.path().join("scratch"),
-    })?)
+    clean(crate::design::checked::run(
+        &JobRequestV2 {
+            input,
+            kind: DocumentKind::Design,
+            settings,
+            output: JobOutput::Inspect,
+            expected_report_id: None,
+            directory: temp.path().join("scratch"),
+        },
+        false,
+    )?)
 }
 
 /// A legacy preview with a record also returns reusable printer bytes.

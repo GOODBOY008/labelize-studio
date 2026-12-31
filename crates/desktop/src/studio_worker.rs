@@ -918,3 +918,86 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use anyhow::Context;
+    use labelize_printer_core::{
+        design::{DesignDocument, DesignObject, ObjectKind, TemplateLanguage},
+        engine::protocol::{DeviceFailure, FieldRole},
+        Store,
+    };
+    #[test]
+    fn invalid_device_design_never_enters_the_queue() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::new(tmp.path().join("profile"))?;
+        let store = Store::open(paths.clone())?;
+        let settings = Settings {
+            width_mm: 80.,
+            height_mm: 40.,
+            dpmm: 8,
+            output_dir: tmp.path().join("files"),
+            ..Default::default()
+        };
+        let mut first = DesignObject::new(ObjectKind::Text);
+        first.style.visible = false;
+        let mut code = DesignObject::new(ObjectKind::Code128);
+        code.x = 4.;
+        code.y = 4.;
+        code.width = 60.;
+        code.height = 24.;
+        code.text = "{{id}}".into();
+        code.variable = true;
+        code.style.quiet_modules = 9;
+        let doc = DesignDocument {
+            version: 5,
+            width_mm: 80.,
+            height_mm: 40.,
+            objects: vec![first, code],
+            samples: [("id".into(), "ABC123".into())].into(),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&doc)?;
+        let direct = preflight(
+            &paths,
+            ExportInput::Source {
+                bytes: bytes.clone(),
+                preview_engine: None,
+            },
+            DocumentKind::Design,
+            settings.clone(),
+            "blocked".into(),
+        );
+        let image = preview(
+            &paths,
+            bytes.clone(),
+            DocumentKind::Design,
+            settings.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let tpl = export_template(&paths, bytes.clone(), TemplateLanguage::Zpl, 8);
+        for (i, err) in [direct.err(), image.err(), tpl.err()]
+            .into_iter()
+            .enumerate()
+        {
+            let err = err.context("Unexpected accepted output")?;
+            let problem = err
+                .downcast_ref::<DeviceFailure>()
+                .with_context(|| format!("Lost device failure: {err:#}"))?;
+            let item = &problem.issues[0];
+            assert_eq!(item.object, Some(2));
+            assert_eq!(item.role, Some(FieldRole::Barcode));
+            assert_eq!(item.issue.code, "barcode.quiet_too_small");
+            assert_eq!((item.issue.actual, item.issue.minimum), (Some(9), Some(10)));
+            if i == 2 {
+                assert_eq!(item.field, Some(1));
+            }
+        }
+        assert!(store.jobs(1)?.is_empty());
+        assert!(!settings.output_dir.exists());
+        assert_eq!(bytes, serde_json::to_vec(&doc)?);
+        Ok(())
+    }
+}

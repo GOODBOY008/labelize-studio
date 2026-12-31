@@ -32,10 +32,15 @@ fn constraints_are_read_only_cached_per_query_and_discarded_on_rollback() -> Res
                 dpmm,
                 512,
             )?;
-            assert_eq!(
-                serde_json::to_value(actual.as_ref())?,
-                serde_json::to_value(sdk.capabilities())?
-            );
+            let table = sdk.capabilities();
+            let legacy =
+                labelize_studio_engine::execute(Operation::DeviceCapabilitiesV1 { query })?;
+            assert_eq!(legacy, serde_json::to_value(&table)?);
+            let mut wire = legacy;
+            for (i, symbol) in table.symbols.iter().enumerate() {
+                wire["symbols"][i]["margins"] = serde_json::to_value(symbol.margins)?;
+            }
+            assert_eq!(serde_json::to_value(actual.as_ref())?, wire);
             for k in ObjectKind::BARCODES {
                 let cap = actual.symbol(k).expect("missing native symbol");
                 assert!(cap.requires_binding);
@@ -74,7 +79,7 @@ fn constraints_are_read_only_cached_per_query_and_discarded_on_rollback() -> Res
     client
         .identity
         .capabilities
-        .retain(|c| c != DEVICE_CAPABILITIES_V1);
+        .retain(|c| !matches!(c.as_str(), DEVICE_CAPABILITIES_V1 | DEVICE_FEEDBACK_V1));
     assert!(cache.get(&client, q)?.is_none());
     assert!(client
         .call(Operation::DeviceCapabilitiesV1 { query: q }, None)

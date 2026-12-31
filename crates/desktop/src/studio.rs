@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use labelize_printer::{
     preview_images::{self, PreviewCache, PreviewImages, PreviewKey},
-    preview_queue::{PreviewQueue, PreviewState},
+    preview_queue::{PreviewError, PreviewQueue, PreviewState},
     session::{self, Draft},
 };
 use labelize_printer_core::{
@@ -645,7 +645,6 @@ impl Studio {
         self.preview_error = None;
         let result = self.queue.submit(self.id.clone(), move |cancel| {
             studio_worker::preview(&paths, bytes, kind, settings, template, cancel)
-                .map_err(|e| format!("{e:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = result.recv().await;
@@ -681,7 +680,9 @@ impl Studio {
                             this.show_page(cx);
                         }
                     }
-                    Ok(Err(e)) if e != "Preview cancelled" => this.preview_error = Some(e.into()),
+                    Ok(Err(PreviewError::Render(e))) => {
+                        this.preview_error = Some(Message::from_error(&e))
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -900,7 +901,8 @@ impl Studio {
                             }
                             cx.notify();
                         } else {
-                            s.fail(error, cx);
+                            s.notice = Some(Err(Message::from_error(&error)));
+                            cx.notify();
                         }
                     });
                     return;

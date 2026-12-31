@@ -7,6 +7,7 @@ pub enum Message {
     Label(Text),
     Formatted(Text, Vec<(&'static str, String)>),
     Diagnostic(String),
+    Device(Box<labelize_printer_core::engine::protocol::DeviceFailure>),
     PrintJob(Box<labelize_printer_core::document::JobProblem>, bool),
     WithDetail(Text, String),
 }
@@ -23,6 +24,14 @@ impl From<String> for Message {
 }
 
 impl Message {
+    pub fn from_error(error: &anyhow::Error) -> Self {
+        if let Some(failure) =
+            error.downcast_ref::<labelize_printer_core::engine::protocol::DeviceFailure>()
+        {
+            return Self::Device(Box::new(failure.clone()));
+        }
+        Self::Diagnostic(format!("{error:#}"))
+    }
     pub fn formatted<const N: usize>(text: Text, args: [(&'static str, String); N]) -> Self {
         Self::Formatted(text, args.into())
     }
@@ -38,6 +47,7 @@ impl Message {
                 language.format(*text, &args)
             }
             Self::Diagnostic(raw) => language.diagnostic(raw),
+            Self::Device(failure) => language.device_issues(&failure.issues),
             Self::PrintJob(problem, filled) => language.job_problem(problem, *filled),
             Self::WithDetail(text, detail) => language.format(
                 Text::ContextDetail,

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::ErrorKind, path::Path};
 
+mod device;
 mod diagnostic_keys;
 mod job_report;
 mod message;

@@ -182,6 +182,8 @@ pub struct SymbolResult {
     pub source: SourceSymbol,
     pub element: Option<usize>,
     pub body: BodyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<super::MarginInspection>,
 }
 
 /// Studio design templates represent a single format with one occurrence
@@ -269,6 +271,7 @@ mod tests {
                 source: s.clone(),
                 element: Some(s.object),
                 body: BodyStatus::Intact,
+                inspection: None,
             })
             .collect();
         let report = DesignCoverage {
@@ -387,6 +390,7 @@ mod tests {
                 element: Some(s.object),
                 source: s,
                 body: BodyStatus::Intact,
+                inspection: None,
             })
             .collect::<Vec<_>>();
         let sha = "a".repeat(64);
@@ -461,6 +465,7 @@ impl DesignCoverage {
                 );
             }
             let mut damaged = BTreeSet::new();
+            let mut intrusions = BTreeSet::new();
             let mut missing = BTreeSet::new();
             let mut uncertain = BTreeSet::new();
             let elements: BTreeSet<_> = symbols.iter().filter_map(|s| s.element).collect();
@@ -489,7 +494,11 @@ impl DesignCoverage {
                         uncertain.insert(v.element);
                         v.element
                     }
-                    Q::QuietZone(v) | Q::QuietClipped(v) | Q::Caption(v) => v.element,
+                    Q::QuietZone(v) => {
+                        intrusions.insert(v.element);
+                        v.element
+                    }
+                    Q::QuietClipped(v) | Q::Caption(v) => v.element,
                     Q::Approximate { element, .. } => *element,
                 };
                 ensure!(
@@ -498,6 +507,9 @@ impl DesignCoverage {
                 );
             }
             for s in symbols {
+                if let Some(margin) = &s.inspection {
+                    margin.validate(s.body, s.element.is_some_and(|e| intrusions.contains(&e)))?;
+                }
                 let expected = match s.element {
                     None => BodyStatus::Missing,
                     Some(e) if missing.contains(&e) => BodyStatus::Missing,

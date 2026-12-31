@@ -79,6 +79,15 @@ impl DeviceCache {
         }
         let data = load()?;
         data.validate(query).map_err(|e| e.context(InvalidLimits))?;
+        if data
+            .symbols
+            .iter()
+            .any(|s| s.margins.is_some() != identity.supports_device_feedback())
+        {
+            return Err(
+                anyhow::anyhow!("Missing or unexpected margin policy").context(InvalidLimits)
+            );
+        }
         let data = Arc::new(data);
         cache.items.push_front((query, data.clone()));
         cache.items.truncate(16);
@@ -121,6 +130,7 @@ mod tests {
                     kind: "example".into(),
                     quiet: [1; 4],
                     symmetric_quiet: 1,
+                    margins: None,
                     rotations: vec![0],
                     module_dots: vec![DotRange { min: 1, max: 2 }],
                     rectangular: None,

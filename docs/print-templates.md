@@ -102,6 +102,19 @@ gaps. The engine verifies the actual record when binding it. If no device
 information is available, you can still edit and save the design. The
 inspector never changes previously entered values to match a new engine.
 
+When the engine supplies margin details, the inspector lists design space,
+encoder padding and the native check in left, top, right, bottom order.
+These values are in modules before rotation. For example, a Code 128
+symbol needs ten modules at either end, and an automatic setting uses
+that minimum. A setting of nine identifies the affected object and prevents
+export. An Aztec design reserves two modules on each side. Native Aztec
+commands have no separate quiet-zone probe.
+
+The finished job reports the actual sides checked in dots after rotation.
+An unavailable check, a clipped zone and a clear zone have different
+meanings. An artwork check uses the design's mask and can cover more
+than the native command. Inspect the body and any caption separately.
+
 The designer has ten barcode types. The linear types are Code 128, Code 39, EAN-13, EAN-8, UPC-A and ITF. The matrix types are QR, Data Matrix, PDF417 and Aztec. Coverage below applies to variable fields. The exporter reports incompatible visible objects by layer number and name.
 
 All five languages export the ten barcode types. The table lists their device-specific options.

@@ -169,16 +169,37 @@ fn verify_export(
         job.verify_input(&store.paths)?;
         Ok(reply)
     })();
-    let report = match result {
+    // A checked design rejection is deterministic for this input. A
+    // missing process or a malformed reply still uses dependency recovery.
+    let mut device_issues = Vec::new();
+    let reply = match result {
         Err(error) => {
-            store.pause_dependency(job, &error)?;
-            return Err(error);
+            let Some(device) = error.downcast_ref::<engine::protocol::DeviceFailure>() else {
+                store.pause_dependency(job, &error)?;
+                return Err(error);
+            };
+            device.validate()?;
+            job.verify_input(&store.paths)?;
+            device_issues.clone_from(&device.issues);
+            JobReplyV2::Rejected {
+                failure: engine::protocol::JobFailure {
+                    code: device.issues[0].issue.code.clone(),
+                    page: None,
+                    bytes: None,
+                    integrity: None,
+                    message: device.fallback.clone(),
+                },
+            }
         }
-        Ok(JobReplyV2::Rejected { failure }) => {
+        Ok(reply) => reply,
+    };
+    let report = match reply {
+        JobReplyV2::Rejected { failure } => {
             let (path, _) = job
                 .label_input(&store.paths)?
                 .context("Missing failed job input")?;
-            let problem = document::JobProblem::new(failure, &document::read_input(&path)?);
+            let mut problem = document::JobProblem::new(failure, &document::read_input(&path)?);
+            problem.device_issues = device_issues;
             anyhow::ensure!(
                 job.lifecycle.input_sha256.as_ref() == Some(&problem.input_sha256),
                 "The job input changed during inspection"
@@ -192,7 +213,7 @@ fn verify_export(
             store.put(job)?;
             return Err(problem.into());
         }
-        Ok(JobReplyV2::Analyzed { report, .. })
+        JobReplyV2::Analyzed { report, .. }
             if report.required_consent() == approval::Consent::NoWarnings =>
         {
             // A previously checked snapshot changed. Even a clean new report
@@ -204,11 +225,11 @@ fn verify_export(
             store.pause_dependency(job, &error)?;
             return Err(error);
         }
-        Ok(JobReplyV2::Analyzed { report, .. }) => {
+        JobReplyV2::Analyzed { report, .. } => {
             store.record_report(job, &report, true)?;
             anyhow::bail!("Review the print job before exporting");
         }
-        Ok(JobReplyV2::Ready { report, .. }) => report,
+        JobReplyV2::Ready { report, .. } => report,
     };
     // The adapter cannot authorize a job. An incorrect approval category
     // must never allow even a matching report to reach the final sink.
