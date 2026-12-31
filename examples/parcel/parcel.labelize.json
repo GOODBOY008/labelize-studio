@@ -1,0 +1,195 @@
+{
+  "version": 5,
+  "printer_profiles": {
+    "epl": {
+      "encoding": "ascii",
+      "font": "",
+      "epl_gap_dots": 24
+    }
+  },
+  "width_mm": 100,
+  "height_mm": 60,
+  "samples": {
+    "order_no": "1042",
+    "product": "Thermal labels"
+  },
+  "objects": [
+    {
+      "kind": "rectangle",
+      "x": 5.0,
+      "y": 7.0,
+      "width": 1.5,
+      "height": 3.0,
+      "text": "",
+      "variable": false,
+      "font_mm": 4,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Mark 1",
+        "filled": true
+      }
+    },
+    {
+      "kind": "rectangle",
+      "x": 7.5,
+      "y": 5.5,
+      "width": 1.5,
+      "height": 4.5,
+      "text": "",
+      "variable": false,
+      "font_mm": 4,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Mark 2",
+        "filled": true
+      }
+    },
+    {
+      "kind": "rectangle",
+      "x": 10.0,
+      "y": 4.0,
+      "width": 1.5,
+      "height": 6.0,
+      "text": "",
+      "variable": false,
+      "font_mm": 4,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Mark 3",
+        "filled": true
+      }
+    },
+    {
+      "kind": "text",
+      "x": 14,
+      "y": 3.5,
+      "width": 58,
+      "height": 7,
+      "text": "NORTH  /  DISPATCH",
+      "variable": false,
+      "font_mm": 5,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Sender"
+      }
+    },
+    {
+      "kind": "text",
+      "x": 74,
+      "y": 4,
+      "width": 23,
+      "height": 6,
+      "text": "DOCK  04",
+      "variable": false,
+      "font_mm": 4.5,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Route"
+      }
+    },
+    {
+      "kind": "line",
+      "x": 5,
+      "y": 12.5,
+      "width": 90,
+      "height": 0.5,
+      "text": "",
+      "variable": false,
+      "font_mm": 4,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Header rule"
+      }
+    },
+    {
+      "kind": "text",
+      "x": 5,
+      "y": 16.5,
+      "width": 17,
+      "height": 6,
+      "text": "ORDER",
+      "variable": false,
+      "font_mm": 4,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Order label"
+      }
+    },
+    {
+      "kind": "text",
+      "x": 23,
+      "y": 14.5,
+      "width": 37,
+      "height": 11,
+      "text": "{{order_no}}",
+      "variable": true,
+      "font_mm": 10,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Order number",
+        "vertical": "middle"
+      }
+    },
+    {
+      "kind": "text",
+      "x": 5,
+      "y": 27,
+      "width": 58,
+      "height": 7,
+      "text": "{{product}}",
+      "variable": true,
+      "font_mm": 5,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Contents",
+        "vertical": "middle"
+      }
+    },
+    {
+      "kind": "code128",
+      "x": 5,
+      "y": 37,
+      "width": 54,
+      "height": 17,
+      "text": "{{order_no}}",
+      "variable": true,
+      "font_mm": 3,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Tracking barcode",
+        "background": "white",
+        "module_mm": 0.625
+      }
+    },
+    {
+      "kind": "qr",
+      "x": 64.5,
+      "y": 17.5,
+      "width": 32,
+      "height": 32,
+      "text": "{{order_no}}",
+      "variable": true,
+      "font_mm": 3,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Order QR code",
+        "background": "white",
+        "module_mm": 1
+      }
+    },
+    {
+      "kind": "text",
+      "x": 68,
+      "y": 50.5,
+      "width": 30,
+      "height": 5,
+      "text": "SCAN ORDER",
+      "variable": false,
+      "font_mm": 3.5,
+      "stroke_mm": 0.5,
+      "style": {
+        "name": "Scan hint"
+      }
+    }
+  ]
+}
