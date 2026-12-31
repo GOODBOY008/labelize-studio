@@ -82,7 +82,33 @@ impl Language {
         } else if parts.is_empty() {
             parts.push(self.text(Text::DeviceDiagnostic).into());
         }
+        let range = i.actual.is_some() && i.minimum.is_some() && i.maximum.is_some();
+        let minimum = i.actual.is_some() && i.minimum.is_some();
         let key = match i.code.as_str() {
+            "barcode.pdf417_columns" if range => Text::DevicePdfColumns,
+            "barcode.pdf417_security" if range => Text::DevicePdfLevel,
+            "barcode.leading_quiet" if minimum => Text::DeviceLeadingSpace,
+            "barcode.top_margin" if minimum => Text::DeviceTopSpace,
+            "barcode.sample_changed" => Text::DeviceReencode,
+            "barcode.height_range" => Text::DiagnosticDplHeight,
+            "device.resolution" => Text::DeviceDensity,
+            "device.stock"
+            | "device.inline_template"
+            | "field.target"
+            | "field.kind"
+            | "font.target" => Text::DeviceTarget,
+            "field.origin" => Text::DeviceFieldOrigin,
+            "field.expression" => Text::DiagnosticMissingExpression,
+            "field.size" => Text::DeviceFieldSize,
+            "field.position_range" | "shape.range" => Text::DiagnosticDplPosition,
+            "shape.extent" => Text::DeviceRectangle,
+            "font.utf8" => Text::DiagnosticCjkProfile,
+            "font.extent" | "font.size" => Text::DeviceTextSize,
+            "text.alignment" => Text::DiagnosticZplWrappedAlign,
+            "text.lines" | "text.block" => Text::DeviceTextLines,
+            "template.canvas" => Text::DeviceCanvas,
+            "template.no_variables" => Text::DiagnosticNoVariableFields,
+            "template.unexpected_variable" => Text::DeviceFixedVariable,
             "barcode.empty" => Text::DiagnosticEmptyBarcode,
             "barcode.module_fit"
             | "barcode.module_invalid"
@@ -95,9 +121,7 @@ impl Language {
             "barcode.guard_height" => Text::DiagnosticBarcodeHeight,
             "barcode.square_only" => Text::DeviceSquare,
             "barcode.encoding" | "field.encoding" => Text::DeviceSample,
-            "device.gap" | "device.page_height" | "device.page_width"
-                if i.minimum.is_some() && i.maximum.is_some() && i.actual.is_some() =>
-            {
+            "device.gap" | "device.page_height" | "device.page_width" if range => {
                 Text::DeviceTargetRange
             }
             "device.encoding" | "font.ascii" => Text::DiagnosticTemplateCharset,
@@ -106,7 +130,7 @@ impl Language {
                 Text::DeviceBounds
             }
             "font.unknown" | "font.unavailable" => Text::DeviceUnsupportedFont,
-            "font.caption_fit" => Text::DiagnosticDeviceCaption,
+            "font.caption_fit" | "caption.fit" => Text::DiagnosticDeviceCaption,
             "font.metrics" => Text::DiagnosticFontMetrics,
             "font.magnification" => Text::DiagnosticFontMagnification,
             "font.fit" => Text::DiagnosticSampleOverflow,
@@ -234,6 +258,37 @@ mod tests {
                     && text.contains("Entirely different text")
             );
         }
+    }
+
+    #[test]
+    fn pdf_limits_come_from_the_issue_even_when_a_printer_changes() {
+        let mut issue = LocatedIssue {
+            source: DeviceSource::Template,
+            object: Some(4),
+            field: Some(2),
+            role: Some(FieldRole::Barcode),
+            issue: DeviceIssue {
+                code: "barcode.pdf417_columns".into(),
+                symbology: Some("pdf417".into()),
+                actual: Some(31),
+                minimum: Some(5),
+                maximum: Some(27),
+                unit: Some("columns".into()),
+                language: Some(DocumentKind::Tspl),
+                detail: "arbitrary text".into(),
+                disposition: "invalid".into(),
+            },
+        };
+        for lang in [Language::Chinese, Language::English] {
+            let message = lang.located_issue(&issue);
+            for value in ["PDF417", "31", "5", "27"] {
+                assert!(message.contains(value), "{message}");
+            }
+            assert!(!message.contains("arbitrary"));
+        }
+        issue.issue.minimum = None;
+        let text = Language::Chinese.located_issue(&issue);
+        assert!(text.contains("barcode.pdf417_columns") && text.contains("arbitrary text"));
     }
 
     #[test]
