@@ -78,16 +78,8 @@ impl DeviceCache {
             return Ok(Some(data.clone()));
         }
         let data = load()?;
-        data.validate(query).map_err(|e| e.context(InvalidLimits))?;
-        if data
-            .symbols
-            .iter()
-            .any(|s| s.margins.is_some() != identity.supports_device_feedback())
-        {
-            return Err(
-                anyhow::anyhow!("Missing or unexpected margin policy").context(InvalidLimits)
-            );
-        }
+        data.validate_reply(query, identity.supports_device_feedback())
+            .map_err(|e| e.context(InvalidLimits))?;
         let data = Arc::new(data);
         cache.items.push_front((query, data.clone()));
         cache.items.truncate(16);
@@ -158,6 +150,21 @@ mod tests {
             })
             .unwrap_err();
         assert!(DeviceCache::invalid_reply(&bad));
+
+        let mut reply = load()?;
+        reply.validate_reply(query, false)?;
+        assert!(reply.validate_reply(query, true).is_err());
+        reply.symbols[0].margins = Some(MarginPolicy {
+            symbology: "example".into(),
+            design_modules: [1; 4],
+            encoder_modules: [0; 4],
+            inspection_modules: Some([1; 4]),
+            unchecked_reason: None,
+        });
+        reply.validate_reply(query, true)?;
+        assert!(reply.validate_reply(query, false).is_err());
+        let legacy = cache.lookup(&initial, 0, query, || Ok(reply)).unwrap_err();
+        assert!(DeviceCache::invalid_reply(&legacy));
         calls.set(0);
         let mut next = initial.clone();
         for (i, (version, revision, platform, generation)) in [

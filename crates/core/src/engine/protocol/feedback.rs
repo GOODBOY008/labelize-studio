@@ -244,6 +244,11 @@ mod tests {
         report.issues[0].issue.detail.push('x');
         assert!(report.validate().is_err());
         report.issues = vec![problem()];
+        report.fallback = "x".repeat(MAX_DEVICE_DETAILS);
+        report.validate().unwrap();
+        report.fallback.push('x');
+        assert!(report.validate().is_err());
+        report.fallback.clear();
         report.validate().unwrap();
     }
 

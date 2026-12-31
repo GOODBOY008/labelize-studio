@@ -1283,7 +1283,7 @@ pub fn health_check(binary: &Path, cancel: &AtomicBool) -> Result<Identity> {
             Some(cancel),
             Duration::from_secs(30),
         )?)?;
-        caps.validate(query)?;
+        caps.validate_reply(query, identity.supports_device_feedback())?;
     }
     Ok(identity)
 }

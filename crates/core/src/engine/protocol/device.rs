@@ -92,6 +92,17 @@ pub struct DeviceCapabilities {
 }
 
 impl DeviceCapabilities {
+    /// Activation and later inspector queries must agree on which optional
+    /// fields the engine negotiated. A legacy response has no margin policy.
+    pub(crate) fn validate_reply(&self, query: DeviceQuery, feedback: bool) -> Result<()> {
+        self.validate(query)?;
+        ensure!(
+            self.symbols.iter().all(|s| s.margins.is_some() == feedback),
+            "Missing or unexpected margin policy"
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, query: DeviceQuery) -> Result<()> {
         query.validate()?;
         let name =
