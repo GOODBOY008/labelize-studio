@@ -8,6 +8,14 @@
 
 [Download](https://github.com/GOODBOY008/labelize-studio/releases) · [Changelog](CHANGELOG.md) · [Screenshots](#screenshots) · [Get started](#get-started) · [Designer guide](docs/designer.md) · [Build from source](docs/development.md) · [Report an issue](https://github.com/GOODBOY008/labelize-studio/issues/new/choose) · [Discussions](https://github.com/GOODBOY008/labelize-studio/discussions)
 
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/ef557a6d-d07b-4256-b726-7cc90e041de8"><img src="docs/order-to-label.webp" alt="Watch Labelize and Labelize Studio turn two orders into barcode labels" width="860"/></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/ef557a6d-d07b-4256-b726-7cc90e041de8"><strong>Watch the 3:54 demo (MP4)</strong></a> · <a href="examples/parcel">Try the sample orders</a>
+</p>
+
 Labelize Studio (formerly Labelize Printer) is a desktop label workspace for **Windows, macOS, and Linux**. Create visual designs, open ZPL, EPL, TSPL/TSC, CPCL, and DPL files, preview labels side by side, and save the results as PDF or PNG. A multi-tab workspace keeps each document's edits, preview, and export settings together, with local drafts and session recovery.
 
 The optional **local virtual printer** adds **Labelize Printer** to the system print dialog. It can capture a job as one multipage PDF or one PNG per page while the Studio window is closed. Label processing stays on your computer. Optional software update checks contact GitHub.

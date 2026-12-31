@@ -1,0 +1,257 @@
+1
+00:00:00,342 --> 00:00:03,742
+Here's a shipping label for order 1042.
+
+2
+00:00:04,042 --> 00:00:06,022
+The order number shows up three times.
+
+3
+00:00:06,212 --> 00:00:10,092
+As text, as a barcode,
+and inside the QR code.
+
+4
+00:00:10,542 --> 00:00:13,862
+Let's use Labelize Studio and Labelize
+
+5
+00:00:14,002 --> 00:00:16,942
+to make the next label
+from the very same design.
+
+6
+00:00:18,322 --> 00:00:22,842
+In Studio, select the barcode
+and look at its variable.
+
+7
+00:00:23,192 --> 00:00:27,342
+The text and the QR code
+use that same field.
+
+8
+00:00:27,692 --> 00:00:32,492
+Open Parameter preview, enter
+1043, and change the product.
+
+9
+00:00:32,942 --> 00:00:35,522
+All three marks update together.
+
+10
+00:00:36,292 --> 00:00:40,142
+Match the label size
+and resolution to your printer.
+
+11
+00:00:40,642 --> 00:00:45,242
+Here, we're using eight dots per
+millimeter and exporting a ZPL template.
+
+12
+00:00:45,692 --> 00:00:49,592
+Studio can export four other
+printer languages, too.
+
+13
+00:00:50,022 --> 00:00:53,592
+Keep the design for edits,
+and give your app the template.
+
+14
+00:00:54,242 --> 00:00:58,902
+At the command line, start
+with the template and one order record.
+
+15
+00:00:59,142 --> 00:01:03,142
+template fill turns those
+values into printer commands.
+
+16
+00:01:03,512 --> 00:01:07,092
+Convert those same bytes
+to a PNG for review.
+
+17
+00:01:07,482 --> 00:01:11,542
+For a batch, combine both
+labels into one vector PDF.
+
+18
+00:01:12,262 --> 00:01:16,592
+For a web service, post the template
+and values to the fill endpoint.
+
+19
+00:01:16,982 --> 00:01:20,592
+Send the response straight
+to the conversion endpoint.
+
+20
+00:01:21,042 --> 00:01:25,642
+In Rust, you can fill
+and render in your own process.
+
+21
+00:01:26,042 --> 00:01:29,562
+Here, all three routes
+produced identical files.
+
+22
+00:01:30,332 --> 00:01:34,232
+Already have printer code?
+Open the file in the playground.
+
+23
+00:01:34,592 --> 00:01:38,952
+Set the width and height,
+then render to check the layout.
+
+24
+00:01:40,772 --> 00:01:43,822
+You can also embed
+the engine with WebAssembly.
+
+25
+00:01:44,092 --> 00:01:47,522
+This local render matches
+the command line, pixel for pixel.
+
+26
+00:01:48,982 --> 00:01:52,232
+What if all you have is the final image?
+
+27
+00:01:52,522 --> 00:01:57,192
+Encode the pixels as a printer
+graphic in ZPL or TSPL.
+
+28
+00:01:57,682 --> 00:02:01,242
+Here, rendering it again
+gives us the same dots.
+
+29
+00:02:01,662 --> 00:02:05,642
+For editable fields,
+keep the original Studio design.
+
+30
+00:02:06,322 --> 00:02:10,342
+Now let's test the connection
+without feeding a roll of labels.
+
+31
+00:02:10,702 --> 00:02:15,082
+Run the server on your computer
+with the printer port turned on.
+
+32
+00:02:15,332 --> 00:02:19,602
+Send the order to port 9100,
+then open the printer page.
+
+33
+00:02:20,002 --> 00:02:23,692
+This preview is temporary.
+Notice the warning on the latest job.
+
+34
+00:02:24,332 --> 00:02:28,712
+Back in Studio, open a batch
+of orders in one tab.
+
+35
+00:02:29,072 --> 00:02:33,082
+Select the second page
+and check the width in the file.
+
+36
+00:02:33,422 --> 00:02:37,472
+Switch to fixed paper
+and try 110 millimeters.
+
+37
+00:02:37,812 --> 00:02:41,572
+That gives us more space
+without stretching the artwork.
+
+38
+00:02:42,402 --> 00:02:46,852
+Here's the warning we saw earlier.
+A rectangle covers part of the barcode.
+
+39
+00:02:47,852 --> 00:02:50,662
+Cancel the export and open the source.
+
+40
+00:02:50,852 --> 00:02:55,072
+Remove the extra drawing command
+and check the preview again.
+
+41
+00:02:55,482 --> 00:02:59,592
+Now both codes in the exported
+file match our order.
+
+42
+00:03:00,342 --> 00:03:04,622
+The same check runs when an order comes
+in through the background service.
+
+43
+00:03:05,032 --> 00:03:09,342
+Studio puts this job on hold
+and continues with the next one.
+
+44
+00:03:09,662 --> 00:03:13,572
+The review panel highlights
+the damaged part of the barcode.
+
+45
+00:03:13,902 --> 00:03:17,592
+Meanwhile, the next two
+pages are ready to use.
+
+46
+00:03:18,262 --> 00:03:22,742
+For applications with a print menu,
+add the optional system printer.
+
+47
+00:03:23,092 --> 00:03:28,072
+Here on Linux, we sent a two-page
+document through the local print queue.
+
+48
+00:03:28,372 --> 00:03:31,642
+Studio saved both pages in one file.
+
+49
+00:03:32,002 --> 00:03:35,572
+These pages arrived as pixels,
+so check the result yourself.
+
+50
+00:03:37,202 --> 00:03:41,042
+You can update the rendering
+engine separately from Studio.
+
+51
+00:03:41,192 --> 00:03:45,102
+Try these orders yourself
+with the example linked below.
+
+52
+00:03:45,592 --> 00:03:49,522
+Use Studio to design,
+and Labelize to automate.
+
+53
+00:03:49,972 --> 00:03:53,582
+Before shipping, test a label
+on your actual printer.
