@@ -88,12 +88,13 @@ impl DesignDocument {
         let lang = labelize::Language::from_name(language.extension())
             .context("Unknown printer language")?;
         let target = Target::new_checked(lang, dpmm, render::canvas_extent(self.height_mm, dpmm))?;
+        let page = native::Page { dpmm, target };
         let writer = || match language {
             TemplateLanguage::Zpl => target.zpl_template_checked(),
             _ => target.template_checked(profile.encoding == TemplateEncoding::Utf8),
         };
         let fixed = if language == TemplateLanguage::Dpl {
-            dpl::native_background(self, &profile, dpmm, writer()?)
+            dpl::native_background(self, &profile, page, writer()?)?
         } else {
             None
         };
@@ -106,7 +107,7 @@ impl DesignDocument {
             if fixed_only {
                 Ok(())
             } else {
-                native::object(&mut job, language, &profile, self, i, o, dpmm)
+                native::object(&mut job, language, &profile, self, i, o, page)
             }
         })?;
         let media = match (language, profile.epl_gap_dots) {
@@ -181,7 +182,7 @@ impl DesignDocument {
                 render::paint(&mut canvas, o, self, dpmm)
             };
             if let Err(e) = result {
-                let e = location().attach(e);
+                let e = native::locate_error(self, language, i + 1, e);
                 let detail = format!("{label}: {e:#}");
                 if let Some(failure) = e.downcast_ref::<crate::engine::protocol::DeviceFailure>() {
                     device_failure = true;

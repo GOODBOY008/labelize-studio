@@ -229,7 +229,7 @@ fn layer(design: &DesignDocument, o: &DesignObject, dpmm: i32) -> Result<Layer> 
             if let Some(path) = symbol_path(&layout) {
                 ops.push(Op::Path(path, color, FillRule::Winding));
             }
-            if layout.text_height > 0 {
+            if let Some(line) = layout.geometry.caption {
                 let mut caption = o.clone();
                 caption.style.horizontal = HorizontalAlign::Center;
                 caption.style.vertical = VerticalAlign::Top;
@@ -239,9 +239,9 @@ fn layer(design: &DesignDocument, o: &DesignObject, dpmm: i32) -> Result<Layer> 
                     design,
                     &caption,
                     &layout.caption,
-                    w,
-                    layout.text_height,
-                    layout.text_y,
+                    line.width,
+                    line.height,
+                    line.y,
                     dpmm,
                     color,
                 )?;
@@ -426,13 +426,13 @@ fn symbol_path(layout: &symbols::SymbolLayout) -> Option<Path> {
     use std::collections::BTreeMap;
     let mut builder = PathBuilder::new();
     let mut active = BTreeMap::<(u32, u32), u32>::new();
-    let sx = layout.module as f32;
-    let sy = layout.target_h as f32 / layout.source.height() as f32;
+    let sx = layout.geometry.module_dots as f32;
+    let sy = layout.geometry.body.height as f32 / layout.source.height() as f32;
     let mut flush = |(x, width): (u32, u32), from: u32, to: u32| {
         builder.push_rect(
             Rect::from_xywh(
-                layout.x as f32 + x as f32 * sx,
-                layout.y as f32 + from as f32 * sy,
+                layout.geometry.body.x as f32 + x as f32 * sx,
+                layout.geometry.body.y as f32 + from as f32 * sy,
                 width as f32 * sx,
                 (to - from) as f32 * sy,
             )

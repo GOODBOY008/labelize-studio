@@ -1,28 +1,33 @@
 use super::*;
 use labelize::{
-    native::{Align, Command, InkBox, ZplText},
+    native::{Align, Command, InkBox, ResidentText, ZplText},
     template::FieldOrigin,
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct Page {
     pub dpmm: i32,
+    pub target: Target,
 }
 
-fn horizontal(value: HorizontalAlign) -> Align {
-    match value {
-        HorizontalAlign::Left => Align::Start,
-        HorizontalAlign::Center => Align::Center,
-        HorizontalAlign::Right => Align::End,
+// Keep the SDK cause in the error chain until the fixed-layer decision
+// is made. Location is attached only when returning the rejection.
+#[derive(Debug)]
+struct Caption;
+impl std::fmt::Display for Caption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Barcode caption")
     }
 }
 
-fn vertical(value: VerticalAlign) -> Align {
-    match value {
-        VerticalAlign::Top => Align::Start,
-        VerticalAlign::Middle => Align::Center,
-        VerticalAlign::Bottom => Align::End,
-    }
+pub(super) fn locate_error(
+    doc: &DesignDocument,
+    lang: TemplateLanguage,
+    index: usize,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    crate::feedback::Location::template(doc, lang.document_kind(), index, error.is::<Caption>())
+        .attach(error)
 }
 
 pub(super) fn object(
@@ -32,14 +37,12 @@ pub(super) fn object(
     doc: &DesignDocument,
     index: usize,
     o: &DesignObject,
-    dpmm: i32,
+    page: Page,
 ) -> Result<()> {
     if o.kind.is_shape() {
-        return dpl::shape(job, o, Page { dpmm });
+        return dpl::shape(job, o, page);
     }
-    let language =
-        labelize::Language::from_name(lang.extension()).context("Unknown printer language")?;
-    let target = Target::new_checked(language, dpmm, render::canvas_extent(doc.height_mm, dpmm))?;
+    let Page { dpmm, target } = page;
     let mut sample = o.clone();
     if o.variable {
         sample.text = o.sample_text(&doc.samples)?;
@@ -65,17 +68,15 @@ pub(super) fn object(
         let command = field.text(&sample.text, None)?;
         return write(command.kind(), command, &sample.text);
     }
-    let (layout, command) = symbols::native_field(&sample, target, dpmm)?;
+    let (caption, plan) = symbols::native_field(&sample, target, dpmm)?;
+    let command = plan.command;
     let name = command.kind();
     write(name, command, &sample.text)?;
-    if layout.text_height > 0 {
+    if let Some(line) = plan.measured.layout.caption {
         field
-            .text(&layout.caption, Some((layout.text_y, layout.text_height)))
-            .and_then(|command| write(&format!("{name}-caption"), command, &layout.caption))
-            .map_err(|e| {
-                crate::feedback::Location::template(doc, lang.document_kind(), index, true)
-                    .attach(e)
-            })?;
+            .text(&caption, Some((line.y, line.height)))
+            .and_then(|command| write(&format!("{name}-caption"), command, &caption))
+            .context(Caption)?;
     }
     Ok(())
 }
@@ -93,8 +94,8 @@ impl Field<'_> {
     fn text(&self, sample: &str, caption: Option<(u32, u32)>) -> Result<Command> {
         let style = &self.o.style;
         let font = &self.profile.font;
-        let x = horizontal(style.horizontal);
-        let y = vertical(style.vertical);
+        let x = symbols::horizontal(style.horizontal);
+        let y = symbols::vertical(style.vertical);
         if self.zpl {
             ensure!(
                 caption.is_some()
@@ -119,24 +120,23 @@ impl Field<'_> {
             });
         }
         ensure!(
-            style.background != Background::Black,
-            "Reverse-color fields are unavailable for this target"
-        );
-        ensure!(
             style.font == TextFont::Document || !font.is_empty(),
             "Choose Document font or configure a matching device font"
         );
-        ensure!(!style.wrap, "Use a single line for this printer text field");
         let font = self
             .target
             .font_checked(font, self.profile.encoding == TemplateEncoding::Utf8)?;
-        let extent = font.measure_checked(sample, self.size, caption.is_some())?;
-        Ok(font.aligned_command_checked(
+        Ok(font.plan_line(
             self.area,
-            extent,
-            if caption.is_some() { Align::Center } else { x },
-            y,
-            caption.map(|(top, _)| top),
+            sample,
+            ResidentText {
+                height_dots: self.size,
+                horizontal: if caption.is_some() { Align::Center } else { x },
+                vertical: y,
+                caption_top: caption.map(|(top, _)| top),
+                reverse: style.background == Background::Black,
+                wrap: style.wrap,
+            },
         )?)
     }
 }

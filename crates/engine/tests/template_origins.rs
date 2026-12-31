@@ -338,3 +338,138 @@ fn template_map_read_and_copy_share_the_metadata_budget() -> Result<()> {
     assert!(!out.exists() && !request.settings.output_dir.exists());
     Ok(())
 }
+
+#[test]
+fn dpl_fixed_alternatives_keep_the_mask_and_never_freeze_a_variable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    let mut doc: DesignDocument = serde_json::from_slice(&design(false, false, false)?)?;
+    let mut fixed = DesignObject::new(ObjectKind::DataMatrix);
+    fixed.x = 50.;
+    fixed.y = 3.;
+    fixed.width = 30.;
+    fixed.height = 30.;
+    fixed.text = "FIXED".into();
+    fixed.style.background = Background::Transparent;
+    doc.objects.insert(0, fixed);
+    let mut previous = None;
+    for (pitch, variable, ok, artwork) in [
+        (0., false, true, false),    // automatic pitch is on the native grid
+        (0.25, false, true, false),  // three dots at 12 dots/mm
+        (0.333, false, true, true),  // four dots need a verified bitmap
+        (0.333, true, false, false), // the same pitch cannot freeze live data
+        (0., true, true, false),
+    ] {
+        let fixed = &mut doc.objects[0];
+        fixed.style.module_mm = pitch;
+        fixed.variable = variable;
+        fixed.text = if variable { "{{code}}" } else { "FIXED" }.into();
+        let bytes = serde_json::to_vec(&doc)?;
+        let tmp = tempfile::tempdir_in(root.path())?;
+        let mut req = request(
+            tmp.path(),
+            TemplateLanguage::Dpl,
+            DocumentKind::Design,
+            &bytes,
+            "ABC123",
+        )?;
+        req.settings.dpmm = 12;
+        let out = tmp.path().join("out");
+        let preview = preview_detailed(&client, &req, &out, None);
+        if !ok {
+            let err = preview
+                .err()
+                .expect("Manual variable pitch was silently changed");
+            let failure = err
+                .downcast_ref::<DeviceFailure>()
+                .unwrap_or_else(|| panic!("{err:#}"));
+            let problem = &failure.issues[0];
+            assert_eq!(problem.issue.code, "barcode.module_unavailable");
+            assert_eq!(
+                (problem.object, problem.field, problem.issue.actual),
+                (Some(1), Some(1), Some(4))
+            );
+            assert!(!out.join(FILLED_JOB).exists());
+            continue;
+        }
+        let report = preview?.analysis.unwrap();
+        let map = out.join(TEMPLATE_MAP);
+        let bound = TemplateMap::load(&map, &engine::hash(&map)?)?;
+        let labels = bound.symbols.unwrap();
+        assert_eq!(labels.inventory.len(), 2);
+        assert!(labels.native.iter().any(|x| x.object == 2));
+        assert_eq!(labels.native.iter().any(|x| x.object == 1), !artwork);
+        let page = &report.coverage.as_ref().unwrap().pages[0];
+        let item = page.iter().find(|s| s.source.object == 1).unwrap();
+        assert_eq!(item.body, BodyStatus::Intact);
+        assert_eq!(item.element == Some(ARTWORK_BASE + 1), artwork);
+        assert_eq!(
+            item.inspection.as_ref().unwrap().status,
+            MarginStatus::Checked
+        );
+        assert_eq!(bytes, serde_json::to_vec(&doc)?);
+        if artwork {
+            assert_eq!(item.inspection.as_ref().unwrap().widths_dots, Some([4; 4]));
+            let mut changed = req;
+            changed
+                .template
+                .as_mut()
+                .unwrap()
+                .values
+                .insert("code".into(), "XYZ456".into());
+            let dir = tmp.path().join("next");
+            let second = preview_detailed(&client, &changed, &dir, None)?
+                .analysis
+                .unwrap();
+            assert_ne!(report.input_sha256, second.input_sha256);
+            assert_eq!(page[0], second.coverage.unwrap().pages[0][0]);
+        }
+        if let Some(hash) = previous.replace(report.input_sha256.clone()) {
+            assert_ne!(hash, report.input_sha256);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_fixed_ink_and_a_caption_that_leaves_no_room_stop_the_export() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Client::new(&AppPaths::new(root.path().join("profile"))?)?;
+    let mut doc: DesignDocument = serde_json::from_slice(&design(false, false, false)?)?;
+    let mut fixed = doc.objects[0].clone();
+    fixed.x = 50.;
+    fixed.variable = false;
+    fixed.text = "ABC123".into();
+    doc.objects.insert(0, fixed);
+    for (quiet, caption, code) in [
+        (9, false, "barcode.quiet_too_small"),
+        (0, true, "barcode.caption_height"),
+    ] {
+        doc.objects[0].style.quiet_modules = quiet;
+        doc.objects[0].style.human_readable = caption;
+        doc.objects[0].font_mm = 10.;
+        let bytes = serde_json::to_vec(&doc)?;
+        let tmp = tempfile::tempdir_in(root.path())?;
+        let req = request(
+            tmp.path(),
+            TemplateLanguage::Dpl,
+            DocumentKind::Design,
+            &bytes,
+            "ABC123",
+        )?;
+        let out = tmp.path().join("out");
+        let err = preview_detailed(&client, &req, &out, None)
+            .err()
+            .expect("Invalid artwork accepted");
+        let issue = &err
+            .downcast_ref::<DeviceFailure>()
+            .unwrap_or_else(|| panic!("{err:#}"))
+            .issues[0];
+        assert_eq!(
+            (issue.object, issue.field, issue.issue.code.as_str()),
+            (Some(1), None, code)
+        );
+        assert!(!out.join(FILLED_JOB).exists());
+    }
+    Ok(())
+}

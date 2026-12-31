@@ -28,10 +28,8 @@ pub(crate) fn intents(
         let area = symbols::area(o, dpmm);
         let layout = symbols::layout(o, area.width, area.height, dpmm)
             .map_err(|e| crate::feedback::Location::design(i + 1).attach(e))?;
-        let w = layout.source.width() * layout.module;
-        let h = layout.target_h;
-        let mask = |x: u32, y: u32, ink: GrayImage| -> Result<SymbolMask> {
-            let pos = area.locate(x, y, ink.width(), ink.height())?.displayed()?;
+        let geometry = layout.geometry;
+        let mask = |pos: labelize::native::Bounds, ink: GrayImage| -> Result<SymbolMask> {
             let pattern = match o.style.rotation {
                 90 => imageops::rotate90(&ink),
                 180 => imageops::rotate180(&ink),
@@ -44,29 +42,21 @@ pub(crate) fn intents(
                 &pattern,
             )?)
         };
-        let ink = imageops::resize(&layout.source, w, h, FilterType::Nearest);
-        let body = mask(layout.x.try_into()?, layout.y.try_into()?, ink)?;
+        let ink = imageops::resize(
+            &layout.source,
+            geometry.body.width,
+            geometry.body.height,
+            FilterType::Nearest,
+        );
+        let body = mask(geometry.ink.displayed()?, ink)?;
         remaining = remaining
             .checked_sub(body.bits().len())
             .context("Symbol mask budget exceeded")?;
         let mut intent = SymbolIntent::new(SymbolId::single(i + 1), body);
         intent.reversed = o.style.background == Background::Black;
-        let [left, top, right, bottom] = intent.body.bounds();
-        let margin = i64::from(symbols::barcode(o)?.resolve_quiet(o.style.quiet_modules)?)
-            * i64::from(layout.module);
-        let vertical = matches!(o.style.rotation, 90 | 270);
-        let mx = if !vertical || o.kind.is_matrix() {
-            margin
-        } else {
-            0
-        };
-        let my = if vertical || o.kind.is_matrix() {
-            margin
-        } else {
-            0
-        };
-        intent.quiet = Some([left - mx, top - my, right + mx, bottom + my]);
-        if layout.text_height > 0 {
+        let quiet = geometry.with_quiet;
+        intent.quiet = Some([quiet.left, quiet.top, quiet.right, quiet.bottom].map(i64::from));
+        if let Some(line) = geometry.caption {
             // Capture the isolated glyphs before any other layer. Rotation
             // and polarity affect vector glyph rasterization at the edges.
             let pixels = if vector {
@@ -75,11 +65,11 @@ pub(crate) fn intents(
                 local.y = 0.;
                 let rendered = scene::Scene::isolated(design, &local, dpmm, scale, antialias)?;
                 let n = scale * scale;
-                GrayImage::from_fn(area.width, layout.text_height, |x, y| {
+                GrayImage::from_fn(line.width, line.height, |x, y| {
                     let mut sum = 0u32;
                     for dy in 0..scale {
                         for dx in 0..scale {
-                            let (x, y) = (x * scale + dx, (layout.text_y + y) * scale + dy);
+                            let (x, y) = ((line.x + x) * scale + dx, (line.y + y) * scale + dy);
                             let (w, h) = rendered.dimensions();
                             let (u, v) = match o.style.rotation {
                                 90 => (w - 1 - y, x),
@@ -95,10 +85,13 @@ pub(crate) fn intents(
                 })
             } else {
                 let ink = render::object_pixels(o, design, dpmm)?;
-                imageops::crop_imm(&ink, 0, layout.text_y, area.width, layout.text_height)
-                    .to_image()
+                imageops::crop_imm(&ink, line.x, line.y, line.width, line.height).to_image()
             };
-            let caption = mask(0, layout.text_y, pixels)?;
+            let caption = mask(
+                area.locate(line.x, line.y, line.width, line.height)?
+                    .displayed()?,
+                pixels,
+            )?;
             remaining = remaining
                 .checked_sub(caption.bits().len())
                 .context("Caption mask budget exceeded")?;
