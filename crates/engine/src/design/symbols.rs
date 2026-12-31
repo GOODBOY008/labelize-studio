@@ -3,7 +3,7 @@ use ab_glyph::FontRef;
 use image::imageops::{self, FilterType};
 use labelize::{
     elements::{barcode_qr::QrErrorCorrectionLevel, field_orientation::FieldOrientation},
-    native::{Barcode, InkBox, Target},
+    native::{Align, Barcode, InkBox, ModuleSize, NativeField, Symbol, SymbolOptions, Target},
 };
 
 pub(super) fn barcode(o: &DesignObject) -> Result<Barcode> {
@@ -52,32 +52,55 @@ pub(super) fn area(o: &DesignObject, dpmm: i32) -> InkBox {
     }
 }
 
-/// Object alignment and layer order are editor choices. Device constraints
-/// and the corresponding printer command come from the same engine.
+pub(super) fn horizontal(value: HorizontalAlign) -> Align {
+    match value {
+        HorizontalAlign::Left => Align::Start,
+        HorizontalAlign::Center => Align::Center,
+        HorizontalAlign::Right => Align::End,
+    }
+}
+
+pub(super) fn vertical(value: VerticalAlign) -> Align {
+    match value {
+        VerticalAlign::Top => Align::Start,
+        VerticalAlign::Middle => Align::Center,
+        VerticalAlign::Bottom => Align::End,
+    }
+}
+
+// Studio supplies document choices. The SDK owns all fitting, caption
+// reservations, required quiet margins and device rounding.
+fn options(o: &DesignObject, symbol: &Symbol, dpmm: i32) -> SymbolOptions {
+    let style = &o.style;
+    let caption = if style.human_readable {
+        symbol.caption_space((o.font_mm * f64::from(dpmm)).ceil() as u32, dpmm as u32)
+    } else {
+        None
+    };
+    SymbolOptions {
+        caption,
+        horizontal: horizontal(style.horizontal),
+        vertical: vertical(style.vertical),
+        module: if style.module_mm == 0. {
+            ModuleSize::Automatic
+        } else {
+            ModuleSize::Millimeters(style.module_mm)
+        },
+        quiet_modules: style.quiet_modules,
+        reverse: style.background == Background::Black,
+    }
+}
+
 pub(super) fn native_field(
     o: &DesignObject,
     target: Target,
     dpmm: i32,
-) -> Result<(SymbolLayout, labelize::native::Command)> {
-    let spec = barcode(o)?;
-    let area = area(o, dpmm);
-    let (w, h) = (area.width, area.height);
-    let encoded = spec.encode_checked(&o.text)?;
-    let mut symbol = layout_encoded(o, w, h, dpmm, &encoded)?;
-    let module = target.module_checked(spec, symbol.module, o.style.module_mm == 0.)?;
-    if module != symbol.module {
-        let mut adjusted = o.clone();
-        adjusted.style.module_mm = f64::from(module) / f64::from(dpmm);
-        symbol = layout_encoded(&adjusted, w, h, dpmm, &encoded)?;
-    }
-    let (left, top) = (symbol.x as u32, symbol.y as u32);
-    let width = symbol.source.width() * module;
-    let height = symbol.target_h;
-    let ink = area.locate(left, top, width, height)?;
-    let kind = encoded.for_target(target);
-    let command =
-        target.barcode_checked(kind, ink, module, o.style.background == Background::Black)?;
-    Ok((symbol, command))
+) -> Result<(String, NativeField)> {
+    let symbol = barcode(o)?
+        .encode_checked(&o.text)
+        .map_err(|issue| issue.at(target))?;
+    let field = target.plan_native_field(&symbol, area(o, dpmm), options(o, &symbol, dpmm))?;
+    Ok((symbol.caption, field))
 }
 
 pub(super) fn draw(
@@ -87,21 +110,17 @@ pub(super) fn draw(
     dpmm: i32,
 ) -> Result<()> {
     let layout = layout(o, canvas.width(), canvas.height(), dpmm)?;
-    let scaled = imageops::resize(
-        &layout.source,
-        layout.source.width() * layout.module,
-        layout.target_h,
-        FilterType::Nearest,
-    );
-    imageops::overlay(canvas, &scaled, layout.x, layout.y);
-    if layout.text_height > 0 {
-        let mut text = GrayImage::from_pixel(canvas.width(), layout.text_height, Luma([255]));
+    let ink = layout.geometry.body;
+    let scaled = imageops::resize(&layout.source, ink.width, ink.height, FilterType::Nearest);
+    imageops::overlay(canvas, &scaled, ink.x.into(), ink.y.into());
+    if let Some(line) = layout.geometry.caption {
+        let mut text = GrayImage::from_pixel(line.width, line.height, Luma([255]));
         let mut text_object = o.clone();
         text_object.style.horizontal = HorizontalAlign::Center;
         text_object.style.vertical = VerticalAlign::Top;
         text_object.style.wrap = false;
         render::draw_text(&mut text, &layout.caption, &text_object, font, dpmm)?;
-        imageops::overlay(canvas, &text, 0, layout.text_y as i64);
+        imageops::overlay(canvas, &text, line.x.into(), line.y.into());
     }
     Ok(())
 }
@@ -109,89 +128,20 @@ pub(super) fn draw(
 pub(super) struct SymbolLayout {
     pub source: GrayImage,
     pub caption: String,
-    pub module: u32,
-    pub target_h: u32,
-    pub x: i64,
-    pub y: i64,
-    pub text_height: u32,
-    pub text_y: u32,
+    pub geometry: labelize::native::SymbolLayout,
 }
 
-/// The two backends share module sizing, quiet zones, caption and alignment.
 pub(super) fn layout(o: &DesignObject, width: u32, height: u32, dpmm: i32) -> Result<SymbolLayout> {
-    layout_encoded(
-        o,
+    let symbol = barcode(o)?.encode_checked(&o.text)?;
+    let area = InkBox {
         width,
         height,
-        dpmm,
-        &barcode(o)?.encode_checked(&o.text)?,
-    )
-}
-
-fn layout_encoded(
-    o: &DesignObject,
-    width: u32,
-    height: u32,
-    dpmm: i32,
-    encoded: &labelize::native::Symbol,
-) -> Result<SymbolLayout> {
-    let source = composite_white(&encoded.modules);
-    let caption = encoded.caption.clone();
-    let quiet = u32::from(
-        encoded
-            .resolved
-            .resolve_quiet_checked(o.style.quiet_modules)?,
-    );
-    let hri = o.style.human_readable && !o.kind.is_matrix();
-    let text_height = if hri {
-        (o.font_mm * dpmm as f64).ceil() as u32
-    } else {
-        0
+        ..area(o, dpmm)
     };
-    let gap = if hri {
-        (0.5 * dpmm as f64).round() as u32
-    } else {
-        0
-    };
-    ensure!(
-        text_height + gap < height,
-        "Barcode caption leaves no room for bars"
-    );
-    let available_h = height - text_height - gap;
-    let total_w = source.width() + quiet * 2;
-    let total_h = source.height() + quiet * 2;
-    let automatic = if o.kind.is_matrix() {
-        (width / total_w).min(available_h / total_h)
-    } else {
-        width / total_w
-    };
-    let module = if o.style.module_mm == 0. {
-        automatic
-    } else {
-        (o.style.module_mm * dpmm as f64).round() as u32
-    };
-    ensure!(module > 0 && module <= automatic, "Barcode does not fit at the selected module size; enlarge the object or use automatic sizing");
-    let target_h = if o.kind.is_matrix() {
-        source.height() * module
-    } else {
-        available_h
-    };
-    let x = render::horizontal((width - total_w * module) as i64, o.style.horizontal)
-        + (quiet * module) as i64;
-    let y = if o.kind.is_matrix() {
-        render::vertical((available_h - total_h * module) as i64, o.style.vertical)
-            + (quiet * module) as i64
-    } else {
-        0
-    };
+    let geometry = symbol.measure_symbol(area, dpmm as u32, options(o, &symbol, dpmm))?;
     Ok(SymbolLayout {
-        source,
-        caption,
-        module,
-        target_h,
-        x,
-        y,
-        text_height,
-        text_y: available_h + gap,
+        source: composite_white(&symbol.modules),
+        caption: symbol.caption,
+        geometry,
     })
 }
