@@ -6,7 +6,7 @@ under one application name. The system print dialog still lists **Labelize Print
 
 ## Upgrading a Studio workspace and print history
 
-This source build uses database schema 6. Before upgrading, finish active
+Studio v0.7.0 uses database schema 6. Before upgrading, finish active
 exports, quit all old Studio windows and stop the old background process.
 The local control socket is versioned so an old service cannot silently
 ignore new print settings. The explicit `stop` command can still ask a
@@ -134,7 +134,7 @@ package instead of installing a second copy. The application launcher displays
 
 | Item | Retained behavior |
 | --- | --- |
-| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files. Schema 3 upgrades the database in place after backup. |
+| User data | Same `LabelizePrinter` directory, SQLite database, settings, history, drafts, and session files. Studio v0.7.0 upgrades the database to schema 6 after verifying a backup. |
 | Output | Existing output folder and saved PDF/PNG files remain in place. |
 | System printer | Same queue identifier `LabelizePrinter` and display name **Labelize Printer**. |
 | Templates | Existing `.labelize.json` files, printer-language files, and embedded assets remain readable. |

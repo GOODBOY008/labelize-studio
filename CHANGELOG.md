@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.7.0] — 2026-12-31
+
+- Choose **Follow job** or **Fixed paper** in Page settings. New EPL files use the declared label size and exclude the gap. Existing drafts keep their settings. **Job copies** expands the quantities in EPL, TSPL, CPCL and DPL files when you need every copy.
+- Studio checks designs, filled templates and printer files for missing or damaged barcodes before export. Review the affected pages and fields before approving that output. A smaller sheet needs no confirmation when all the content fits.
+- The refreshed workspace shows printer limits and barcode margins in English and Simplified Chinese. The bundled Labelize 1.16.8 engine checks the actual record, so a longer order number can trigger a new warning even if the template sample fits.
+- Edit and preview without running a print service. Accepted exports finish in the background after you close the window. A job waiting for review leaves the queue free for other work. Studio resumes safe work after an interruption and asks you to verify uncertain deliveries before retrying.
+- Corrected inverted black and white pixels in EPL template graphics.
+
+**Before upgrading**, finish active exports, quit older Studio processes and leave room for a full database backup. Studio verifies the backup before upgrading your job history. Older versions cannot open the upgraded database. Keep the complete profile, including drafts, engine packages and job folders.
+
 ## [v0.6.1] — 2026-12-03
 
 - Added independent Labelize engine updates with verified downloads, compatible-version checks, switching after current rendering finishes, and previous/bundled engine recovery.
@@ -51,6 +61,7 @@
 - The IPP adapter converted sRGB pages from CUPS to grayscale while preserving their size and order.
 - Bundled the Windows runtime through static linking and updated the installer to stop the existing background service during upgrades.
 
+[v0.7.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.7.0
 [v0.6.1]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.6.1
 [v0.6.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.6.0
 [v0.5.0]: https://github.com/GOODBOY008/labelize-studio/releases/tag/v0.5.0

@@ -2,6 +2,15 @@
 
 [README](../README.md) · [Architecture](architecture.md) · [Development](development.md)
 
+## Upgrading to Studio v0.7.0
+
+The full installer includes Labelize 1.16.8. Installing an engine alone does
+not upgrade Studio's workspace or job history. Before using the installer,
+finish active exports and allow room for a full database backup. See the
+[upgrade guide](migration.md#upgrading-a-studio-workspace-and-print-history)
+for the backup location and recovery steps. Older Studio versions cannot open
+the upgraded database.
+
 ## Independent Labelize engines
 
 Starting with Studio v0.6.1, Settings → Software update contains separate application and **Labelize engine** sections. Engine checks use the automatic-check preference and their own 24-hour timestamp. Manual checks bypass the interval. Checking and downloading run in background workers. Labels and template values stay local.

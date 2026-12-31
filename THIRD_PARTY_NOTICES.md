@@ -12,7 +12,7 @@ See the [SIL Open Font License 1.1](crates/desktop/fonts/OFL.txt), included
 in application packages as `licenses/Studio-fonts-OFL.txt`.
 
 Labelize's Chinese device-font preview uses a GNU Unifont subset.
-Its OFL notice is bundled with the Labelize 1.13.0 licenses. [Unifont notice](https://github.com/GOODBOY008/labelize/blob/v1.13.0/licenses/Unifont-OFL.txt)
+Its OFL notice is bundled with the Labelize 1.16.8 licenses. [Unifont notice](https://github.com/GOODBOY008/labelize/blob/v1.16.8/licenses/Unifont-OFL.txt)
 Native packages link CUPS and operating-system frameworks as system libraries.
 The native build patches PAPPL to preserve client raster headers and accept
 sRGB input for grayscale conversion. See [the native build script](scripts/build/native.sh).
